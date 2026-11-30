@@ -19,13 +19,15 @@ try {
         try { $payload = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $payload = $null }
     }
     $message = ''
+    $eventToPlay = $Event
     if ($null -ne $payload) {
         foreach ($field in @('error', 'lastUserInput')) {
             $value = $payload.$field
             if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) { $message = [string]$value; break }
         }
+        if ($Event -eq 'done' -and -not [string]::IsNullOrWhiteSpace([string]$payload.error)) { $eventToPlay = 'error' }
     }
-    $arguments = @{ Client = 'Antigravity'; Event = $Event; Root = $Root }
+    $arguments = @{ Client = 'Antigravity'; Event = $eventToPlay; Root = $Root }
     if (-not [string]::IsNullOrWhiteSpace($message)) { $arguments['Message'] = $message }
     if ($LogOnly) { $arguments['LogOnly'] = $true }
     & (Join-Path $Root 'FleetNotify.ps1') @arguments | Out-Null

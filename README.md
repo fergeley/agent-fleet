@@ -90,7 +90,7 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 
 ## Notification sounds
 
-Agent Fleet can play a distinct sound when a client finishes, needs approval or a question, or fails. The feature is opt-in and Windows-only.
+Agent Fleet can play a distinct sound when a client finishes, needs approval or a question, or reports an error where the client exposes one. The feature is opt-in and Windows-only.
 
 ```powershell
 agent-fleet -InstallNotifications
@@ -101,28 +101,32 @@ agent-fleet -UnmuteNotifications
 agent-fleet -UninstallNotifications
 ```
 
-The installer merges hooks into the user configuration for Claude Code, Codex, Antigravity, and OpenCode. It backs up each file and writes a receipt under `%LOCALAPPDATA%\AgentFleet\notifications`. Uninstall restores the backups when the file has not changed since installation; otherwise it removes only the Fleet hooks.
+The installer merges hooks into the user configuration for Claude Code, Codex, Antigravity, and OpenCode. It backs up each file and writes a receipt under `%LOCALAPPDATA%\AgentFleet\notifications`. Uninstall restores the original file when you have not edited it since installation; otherwise it removes only the Fleet settings and keeps your edits. If a backup is missing, it removes the Fleet hooks instead of deleting the file.
 
 - **Claude Code**: `Stop`, `Notification` with `permission_prompt|idle_prompt`, and `StopFailure`.
-- **Codex**: `Stop` and `PermissionRequest`. Codex requires you to review and trust the hooks once with `/hooks`.
-- **Antigravity**: a `fleet-notify` hook entry with `PreToolUse` for `ask_permission|ask_question` and `Stop`. Restart Antigravity after installation.
-- **OpenCode**: the built-in `attention` settings in `~/.config/opencode/cli.json` or `tui.json`.
+- **Codex**: `Stop` and `PermissionRequest`. Codex requires you to review and trust the hooks once with `/hooks`. Codex has no error hook; its error matrix entry is for manual calls.
+- **Antigravity**: a `fleet-notify` hook entry with `PreToolUse` for `ask_permission|ask_question` and `Stop`. The Stop hook plays the error sound when the payload contains an error. Restart Antigravity after installation.
+- **OpenCode**: the built-in `attention` settings in `~/.config/opencode/cli.json` (or `tui.json` on older builds). Re-run `-InstallNotifications` after changing the OpenCode matrix or a local override; OpenCode reads the sound paths from its own configuration.
 
 The default sounds are Windows system sounds. `notifications.json` is the shipped matrix and is replaced on update. Add `notifications.local.json` in `%LOCALAPPDATA%\AgentFleet\notifications` to override a provider or job; it is preserved. The precedence is job override, provider override, default. `notifications.local.json` also accepts `"muted": true`. Set `"Focus": { "done": "unfocused" }` to skip the completion sound while Windows Terminal is in front; `attention` and `error` default to `always`.
 
-Each Fleet job receives `FLEET_CLIENT`, `FLEET_JOB_ID`, `FLEET_PROFILE`, and `FLEET_NOTIFY` in its environment. A client outside Fleet can call the notifier directly:
+The notifier plays sounds only by default. Pass `-Toast` to show a silent Windows toast with the job name and a short message; the toast never steals focus.
+
+Each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`. A named profile also receives `FLEET_PROFILE`. `-OpenTab` and `-Dispatch` sessions do not receive these variables, but the client hooks still use the provider sound. A client outside Fleet can call the notifier directly:
 
 ```powershell
 & "$env:LOCALAPPDATA\AgentFleet\notifications\FleetNotify.ps1" -Client Custom -Event attention -Message "Build failed"
 ```
 
-The notifier exits 0 and writes a JSONL log to `notify.log`. Use `-LogOnly` to test the resolution without playing a sound, and `-Force` to ignore mute and focus.
+The notifier exits 0 and writes a JSONL log to `notify.log`. Use `-LogOnly` to test the resolution without playing a sound, `-Force` to ignore mute and focus, and `-Toast` to show the toast.
 
 If Claude Ping or another notifier is installed, remove its hooks before installing these. Two owners for one event produce two sounds.
 
 Use `-Lock` on Windows or `--lock` on macOS and Linux when creating a reusable job worktree.
 Git applies the lock during creation. For an existing reusable worktree, run `git worktree lock <path>`.
 Check the lock with `git worktree list --porcelain`. Use separate worktrees for tasks that need cleanup.
+
+From 2.1.x, reinstall with `Install-AgentFleet.ps1` or the bootstrapper before using these commands. The new release uses update protocol 3, and a 2.1.x updater reports the protocol as incompatible instead of installing a partial runtime.
 
 ## How a Windows launch behaves
 

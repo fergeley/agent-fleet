@@ -9,6 +9,33 @@ function Get-FleetNotifyConfigRoot([string]$ConfigRoot) {
     [Environment]::GetFolderPath('UserProfile')
 }
 
+function Get-FleetNotifyClaudePath([string]$ConfigRoot) {
+    $base = [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'Process')
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path $ConfigRoot '.claude' }
+    Join-Path $base 'settings.json'
+}
+
+function Get-FleetNotifyCodexPath([string]$ConfigRoot) {
+    $base = [Environment]::GetEnvironmentVariable('CODEX_HOME', 'Process')
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path $ConfigRoot '.codex' }
+    Join-Path $base 'hooks.json'
+}
+
+function Get-FleetNotifyAntigravityPath([string]$ConfigRoot) {
+    Join-Path $ConfigRoot '.gemini/config/hooks.json'
+}
+
+function Get-FleetNotifyOpenCodePath([string]$ConfigRoot) {
+    $base = [Environment]::GetEnvironmentVariable('XDG_CONFIG_HOME', 'Process')
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path $ConfigRoot '.config' }
+    $directory = Join-Path $base 'opencode'
+    $cli = Join-Path $directory 'cli.json'
+    $tui = Join-Path $directory 'tui.json'
+    if (Test-Path -LiteralPath $cli -PathType Leaf) { return $cli }
+    if (Test-Path -LiteralPath $tui -PathType Leaf) { return $tui }
+    $cli
+}
+
 function Read-FleetNotifyJson([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     $text = [IO.File]::ReadAllText($Path)
@@ -22,7 +49,15 @@ function Write-FleetNotifyJson([string]$Path, $Value) {
     $temporary = Join-Path $directory ('.' + [IO.Path]::GetFileName($Path) + '.' + [Guid]::NewGuid().ToString('n') + '.tmp')
     try {
         [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
-        [IO.File]::Move($temporary, $Path, $true)
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                [IO.File]::Move($temporary, $Path, $true)
+                break
+            } catch [UnauthorizedAccessException], [IO.IOException] {
+                if ($attempt -ge 40) { throw }
+                Start-Sleep -Milliseconds 25
+            }
+        }
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
     }
@@ -102,7 +137,7 @@ function Get-FleetNotifyHooksMap($Settings) {
 
 function Test-FleetNotifySettings([string]$Path, [string[]]$Events) {
     $settings = Read-FleetNotifyJson $Path
-    if ($null -eq $settings -or -not $settings.Contains('hooks')) { return $false }
+    if ($null -eq $settings -or -not $settings.Contains('hooks') -or $settings['hooks'] -isnot [System.Collections.IDictionary]) { return $false }
     $hooks = $settings['hooks']
     foreach ($event in $Events) {
         if (-not $hooks.Contains($event)) { continue }
@@ -127,14 +162,14 @@ function Install-FleetNotifyClaude([string]$Path, [string]$PowerShell, [string]$
     $attention = New-FleetNotifyHookCommand $PowerShell $Notify @('-Client', 'Claude', '-Event', 'attention')
     $errorCommand = New-FleetNotifyHookCommand $PowerShell $Notify @('-Client', 'Claude', '-Event', 'error')
     $hooks['Stop'] = @($hooks['Stop'] | Where-Object { $null -ne $_ }) + @([ordered]@{
-        hooks = @([ordered]@{ type = 'command'; command = $stop; _id = 'fleet-notify-claude-stop'; async = $true; timeout = 10 })
+        hooks = @([ordered]@{ type = 'command'; command = $stop; async = $true; timeout = 10 })
     })
     $hooks['Notification'] = @($hooks['Notification'] | Where-Object { $null -ne $_ }) + @([ordered]@{
         matcher = 'permission_prompt|idle_prompt'
-        hooks = @([ordered]@{ type = 'command'; command = $attention; _id = 'fleet-notify-claude-attention'; async = $true; timeout = 10 })
+        hooks = @([ordered]@{ type = 'command'; command = $attention; async = $true; timeout = 10 })
     })
     $hooks['StopFailure'] = @($hooks['StopFailure'] | Where-Object { $null -ne $_ }) + @([ordered]@{
-        hooks = @([ordered]@{ type = 'command'; command = $errorCommand; _id = 'fleet-notify-claude-error'; async = $true; timeout = 10 })
+        hooks = @([ordered]@{ type = 'command'; command = $errorCommand; async = $true; timeout = 10 })
     })
     if (-not $DryRun) { Write-FleetNotifyJson $Path $settings }
     [pscustomobject]@{ Path = $Path; Hooks = @('Stop', 'Notification', 'StopFailure') }
@@ -207,14 +242,6 @@ function Install-FleetNotifyOpenCode([string]$Path, [string]$NotifyRoot, [switch
     [pscustomobject]@{ Path = $Path; Hooks = @('attention') }
 }
 
-function Get-FleetNotifyOpenCodePath([string]$ConfigRoot) {
-    $cli = Join-Path $ConfigRoot '.config/opencode/cli.json'
-    $tui = Join-Path $ConfigRoot '.config/opencode/tui.json'
-    if (Test-Path -LiteralPath $cli -PathType Leaf) { return $cli }
-    if (Test-Path -LiteralPath $tui -PathType Leaf) { return $tui }
-    $cli
-}
-
 function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = '', [switch]$DryRun) {
     $root = Get-FleetNotifyRoot $InstallRoot
     $configHome = Get-FleetNotifyConfigRoot $ConfigRoot
@@ -231,22 +258,21 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
         foreach ($entry in @($existing['Files'])) { $existingByPath[[string]$entry['Path']] = $entry }
     }
     $targets = @(
-        [pscustomobject]@{ Name = 'Claude'; Path = (Join-Path $configHome '.claude/settings.json') }
-        [pscustomobject]@{ Name = 'Codex'; Path = (Join-Path $configHome '.codex/hooks.json') }
-        [pscustomobject]@{ Name = 'Antigravity'; Path = (Join-Path $configHome '.gemini/config/hooks.json') }
+        [pscustomobject]@{ Name = 'Claude'; Path = (Get-FleetNotifyClaudePath $configHome) }
+        [pscustomobject]@{ Name = 'Codex'; Path = (Get-FleetNotifyCodexPath $configHome) }
+        [pscustomobject]@{ Name = 'Antigravity'; Path = (Get-FleetNotifyAntigravityPath $configHome) }
         [pscustomobject]@{ Name = 'OpenCode'; Path = (Get-FleetNotifyOpenCodePath $configHome) }
     )
     $files = [Collections.Generic.List[object]]::new()
     foreach ($target in $targets) {
         $currentHash = Get-FleetNotifyFileHash $target.Path
         $existingEntry = $existingByPath[$target.Path]
-        $reuseBackup = $null -ne $existingEntry -and $currentHash -eq [string]$existingEntry['Hash']
-        $backup = if ($reuseBackup) {
-            [string]$existingEntry['Backup']
-        } elseif ($DryRun) {
-            $null
+        $changed = $false
+        if ($null -ne $existingEntry) {
+            $backup = [string]$existingEntry['Backup']
+            $changed = [bool]$existingEntry['Changed'] -or ($currentHash -ne [string]$existingEntry['Hash'])
         } else {
-            Backup-FleetNotifyFile $target.Path $backupRoot
+            $backup = if ($DryRun) { $null } else { Backup-FleetNotifyFile $target.Path $backupRoot }
         }
         switch ($target.Name) {
             'Claude' { [void](Install-FleetNotifyClaude $target.Path $powerShell $notify -DryRun:$DryRun) }
@@ -258,6 +284,7 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
             Client = $target.Name
             Path = $target.Path
             Backup = $backup
+            Changed = $changed
             Hash = if ($DryRun) { '' } else { Get-FleetNotifyFileHash $target.Path }
         })
     }
@@ -268,6 +295,22 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
     }
     if (-not $DryRun) { Write-FleetNotifyJson (Join-Path $root 'install.json') $receipt }
     [pscustomobject]@{ Result = if ($DryRun) { 'planned' } else { 'installed' }; Files = $files.ToArray() }
+}
+
+function Remove-FleetNotifyOpenCodeSettings([string]$Path, [string]$NotifyRoot, [switch]$DryRun) {
+    $settings = Read-FleetNotifyJson $Path
+    if ($null -eq $settings -or -not $settings.Contains('attention') -or $settings['attention'] -isnot [System.Collections.IDictionary]) { return $false }
+    $matrix = Read-FleetNotifyJson (Join-Path $NotifyRoot 'notifications.json')
+    if ($null -eq $matrix -or -not $matrix.Contains('OpenCode')) { return $false }
+    $expectedDone = [Environment]::ExpandEnvironmentVariables([string]$matrix['OpenCode']['done'])
+    $attention = $settings['attention']
+    $sounds = $attention['sounds']
+    if ($sounds -isnot [System.Collections.IDictionary] -or -not $sounds.Contains('done') -or [string]$sounds['done'] -cne $expectedDone) {
+        return $false
+    }
+    $settings.Remove('attention')
+    if (-not $DryRun) { Write-FleetNotifyJson $Path $settings }
+    return $true
 }
 
 function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = '', [switch]$DryRun) {
@@ -287,19 +330,20 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
             $results.Add([pscustomobject]@{ Path = $path; Result = 'missing' })
             continue
         }
+        $changed = [bool]$file['Changed']
         $currentHash = Get-FleetNotifyFileHash $path
-        if ($currentHash -eq $installedHash) {
+        $backupExists = -not [string]::IsNullOrWhiteSpace($backup) -and (Test-Path -LiteralPath $backup -PathType Leaf)
+        $restore = $currentHash -eq $installedHash -and -not $changed -and ([string]::IsNullOrWhiteSpace($backup) -or $backupExists)
+        if ($restore) {
             if (-not $DryRun) {
-                if (-not [string]::IsNullOrWhiteSpace($backup) -and (Test-Path -LiteralPath $backup -PathType Leaf)) {
-                    Copy-Item -LiteralPath $backup -Destination $path -Force
-                } else {
-                    Remove-Item -LiteralPath $path -Force
-                }
+                if ([string]::IsNullOrWhiteSpace($backup)) { Remove-Item -LiteralPath $path -Force }
+                else { Copy-Item -LiteralPath $backup -Destination $path -Force }
             }
             $results.Add([pscustomobject]@{ Path = $path; Result = if ($DryRun) { 'would-restore' } else { 'restored' } })
             continue
         }
-        # The file changed after installation. Remove only the Fleet hooks and keep the other edits.
+        $missingBackup = $currentHash -eq $installedHash -and -not $changed -and -not [string]::IsNullOrWhiteSpace($backup) -and -not $backupExists
+        $removed = if ($missingBackup) { 'backup-missing' } elseif ($DryRun) { 'would-remove-hooks' } else { 'hooks-removed' }
         switch ([string]$file['Client']) {
             'Claude' {
                 $settings = Read-FleetNotifyJson $path
@@ -310,7 +354,7 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
                     }
                     if (-not $DryRun) { Write-FleetNotifyJson $path $settings }
                 }
-                $results.Add([pscustomobject]@{ Path = $path; Result = if ($DryRun) { 'would-remove-hooks' } else { 'hooks-removed' } })
+                $results.Add([pscustomobject]@{ Path = $path; Result = $removed })
             }
             'Codex' {
                 $settings = Read-FleetNotifyJson $path
@@ -321,7 +365,7 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
                     }
                     if (-not $DryRun) { Write-FleetNotifyJson $path $settings }
                 }
-                $results.Add([pscustomobject]@{ Path = $path; Result = if ($DryRun) { 'would-remove-hooks' } else { 'hooks-removed' } })
+                $results.Add([pscustomobject]@{ Path = $path; Result = $removed })
             }
             'Antigravity' {
                 $settings = Read-FleetNotifyJson $path
@@ -329,7 +373,14 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
                     $settings.Remove('fleet-notify')
                     if (-not $DryRun) { Write-FleetNotifyJson $path $settings }
                 }
-                $results.Add([pscustomobject]@{ Path = $path; Result = if ($DryRun) { 'would-remove-hooks' } else { 'hooks-removed' } })
+                $results.Add([pscustomobject]@{ Path = $path; Result = $removed })
+            }
+            'OpenCode' {
+                if (Remove-FleetNotifyOpenCodeSettings $path $root -DryRun:$DryRun) {
+                    $results.Add([pscustomobject]@{ Path = $path; Result = $removed })
+                } else {
+                    $results.Add([pscustomobject]@{ Path = $path; Result = 'kept-changed' })
+                }
             }
             default {
                 $results.Add([pscustomobject]@{ Path = $path; Result = 'kept-changed' })
@@ -352,9 +403,9 @@ function Get-FleetNotifyStatus([string]$InstallRoot, [string]$ConfigRoot = '') {
         Antigravity = $false
         OpenCode = $false
     }
-    $hooks.Claude = Test-FleetNotifySettings (Join-Path $configHome '.claude/settings.json') @('Stop', 'Notification', 'StopFailure')
-    $hooks.Codex = Test-FleetNotifySettings (Join-Path $configHome '.codex/hooks.json') @('Stop', 'PermissionRequest')
-    $antigravity = Read-FleetNotifyJson (Join-Path $configHome '.gemini/config/hooks.json')
+    $hooks.Claude = Test-FleetNotifySettings (Get-FleetNotifyClaudePath $configHome) @('Stop', 'Notification', 'StopFailure')
+    $hooks.Codex = Test-FleetNotifySettings (Get-FleetNotifyCodexPath $configHome) @('Stop', 'PermissionRequest')
+    $antigravity = Read-FleetNotifyJson (Get-FleetNotifyAntigravityPath $configHome)
     if ($null -ne $antigravity) { $hooks.Antigravity = $antigravity.Contains('fleet-notify') }
     $openCode = Read-FleetNotifyJson (Get-FleetNotifyOpenCodePath $configHome)
     if ($null -ne $openCode -and $openCode.Contains('attention') -and $openCode['attention'] -is [System.Collections.IDictionary]) {
@@ -372,14 +423,16 @@ function Get-FleetNotifyStatus([string]$InstallRoot, [string]$ConfigRoot = '') {
     }
 }
 
-function Set-FleetNotifyMuted([string]$InstallRoot, [bool]$Muted) {
+function Set-FleetNotifyMuted([string]$InstallRoot, [bool]$Muted, [switch]$DryRun) {
     $root = Get-FleetNotifyRoot $InstallRoot
     $path = Join-Path $root 'notifications.local.json'
-    $local = Read-FleetNotifyJson $path
-    if ($null -eq $local) { $local = [ordered]@{} }
-    $local['muted'] = $Muted
-    Write-FleetNotifyJson $path $local
-    [pscustomobject]@{ Muted = $Muted; Path = $path }
+    if (-not $DryRun) {
+        $local = Read-FleetNotifyJson $path
+        if ($null -eq $local) { $local = [ordered]@{} }
+        $local['muted'] = $Muted
+        Write-FleetNotifyJson $path $local
+    }
+    [pscustomobject]@{ Muted = $Muted; Path = $path; Result = if ($DryRun) { 'planned' } else { 'written' } }
 }
 
 function Test-FleetNotifySounds([string]$InstallRoot, [switch]$LogOnly) {
@@ -393,7 +446,7 @@ function Test-FleetNotifySounds([string]$InstallRoot, [switch]$LogOnly) {
             $entry = $matrix[$client]
             if ($null -eq $entry -or -not $entry.Contains($event)) { continue }
             $sound = [Environment]::ExpandEnvironmentVariables([string]$entry[$event])
-            $arguments = @{ Client = $client; Event = $event; Root = $root; Force = $true; NoToast = $true }
+            $arguments = @{ Client = $client; Event = $event; Root = $root; Force = $true }
             if ($LogOnly) { $arguments['LogOnly'] = $true }
             & $notify @arguments | Out-Null
             $played.Add([pscustomobject]@{ Client = $client; Event = $event; Sound = $sound })

@@ -56,7 +56,7 @@ function Invoke-FleetRemoteBootstrap {
 
     $relText = Invoke-FleetBootstrapFetch "https://api.github.com/repos/$Repo/contents/release.json?ref=$sha" 'application/vnd.github.raw+json'
     $rel = $relText | ConvertFrom-Json
-    if ([int]$rel.Protocol -ne 2) { throw "Unsupported release protocol: $($rel.Protocol)" }
+    if ([int]$rel.Protocol -notin @(2, 3)) { throw "Unsupported release protocol: $($rel.Protocol)" }
     if ([string]$rel.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
         throw "Invalid release version: $($rel.Version)"
     }
@@ -74,10 +74,10 @@ function Invoke-FleetRemoteBootstrap {
         [IO.File]::WriteAllText((Join-Path $runtimeDir $topFile), $txt, $utf8NoBom)
     }
 
-    $expectedFiles = @('Fleet.ps1', 'FleetJobs.ps1', 'FleetDispatch.ps1', 'FleetWindow.cs', 'FleetSources.ps1', 'Open-Fleet.ps1', 'README.md')
+    $expectedFiles = @($rel.Files.PSObject.Properties.Name)
+    if ($expectedFiles.Count -eq 0) { throw 'release.json has no file digests.' }
     foreach ($fileName in $expectedFiles) {
-        $prop = $rel.Files.PSObject.Properties.Match($fileName)
-        if ($prop.Count -eq 0) { throw "Missing digest in release.json for $fileName" }
+        if ($fileName -cnotmatch '^[A-Za-z0-9._-]+$') { throw "Invalid release file name: $fileName" }
         $expectedHash = [string]$rel.Files.$fileName
         if ($expectedHash -cnotmatch '^[A-F0-9]{64}$') { throw "Invalid digest format for $fileName" }
         $content = Invoke-FleetBootstrapFetch "https://api.github.com/repos/$Repo/contents/runtime/$fileName`?ref=$sha" 'application/vnd.github.raw+json'

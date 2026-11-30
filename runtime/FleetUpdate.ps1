@@ -1,11 +1,16 @@
 $ErrorActionPreference = 'Stop'
 
-function Get-FleetUpdateFiles([int]$Protocol = 2) {
-    if ($Protocol -ne 2) { throw "The Fleet update protocol is incompatible: $Protocol" }
-    @(
-        'Fleet.ps1', 'FleetJobs.ps1', 'FleetDispatch.ps1', 'FleetWindow.cs', 'FleetSources.ps1', 'Open-Fleet.ps1',
-        'FleetNotify.ps1', 'FleetNotifyInstall.ps1', 'FleetNotifyAntigravity.ps1', 'notifications.json', 'README.md'
-    )
+function Get-FleetUpdateFiles([int]$Protocol = 3) {
+    if ($Protocol -eq 2) {
+        return @('Fleet.ps1', 'FleetJobs.ps1', 'FleetDispatch.ps1', 'FleetWindow.cs', 'FleetSources.ps1', 'Open-Fleet.ps1', 'README.md')
+    }
+    if ($Protocol -eq 3) {
+        return @(
+            'Fleet.ps1', 'FleetJobs.ps1', 'FleetDispatch.ps1', 'FleetWindow.cs', 'FleetSources.ps1', 'Open-Fleet.ps1',
+            'FleetNotify.ps1', 'FleetNotifyInstall.ps1', 'FleetNotifyAntigravity.ps1', 'notifications.json', 'README.md'
+        )
+    }
+    throw "The Fleet update protocol is incompatible: $Protocol"
 }
 
 function Get-FleetEntryLockHash([string]$InstallRoot, [string]$Profile = '') {
@@ -62,7 +67,7 @@ function Get-FleetReleaseHash([string]$Path) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]](Get-FleetReleaseBytes $Path)))
 }
 
-function Remove-FleetPackageFiles([string]$Directory, [int]$Protocol = 2) {
+function Remove-FleetPackageFiles([string]$Directory, [int]$Protocol = 3) {
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
     foreach ($name in (@(Get-FleetUpdateFiles $Protocol) + 'release.json')) {
         $path = Join-Path $Directory $name
@@ -79,7 +84,7 @@ function Read-FleetRelease([string]$Path) {
         @($release.Keys | Where-Object { $_ -cnotin @('Protocol', 'Version', 'Files') }).Count -ne 0) {
         throw 'The Fleet release manifest has invalid fields.'
     }
-    if ($release.Protocol -isnot [long] -or $release.Protocol -ne 2) { throw 'The Fleet update protocol is incompatible.' }
+    if ($release.Protocol -isnot [long] -or $release.Protocol -notin @(2, 3)) { throw 'The Fleet update protocol is incompatible.' }
     if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
         throw 'The Fleet release version is invalid.'
     }
@@ -176,7 +181,15 @@ function Publish-FleetNotifyFiles([string]$InstallRoot, [string]$SourceRoot, [Sy
         $temporary = Join-Path $destination ('.' + $file + '.' + [Guid]::NewGuid().ToString('n') + '.tmp')
         try {
             [IO.File]::WriteAllBytes($temporary, $bytes)
-            [IO.File]::Move($temporary, (Join-Path $destination $file), $true)
+            for ($attempt = 1; ; $attempt++) {
+                try {
+                    [IO.File]::Move($temporary, (Join-Path $destination $file), $true)
+                    break
+                } catch [UnauthorizedAccessException], [IO.IOException] {
+                    if ($attempt -ge 40) { throw }
+                    Start-Sleep -Milliseconds 25
+                }
+            }
         } finally {
             if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
         }
@@ -188,7 +201,7 @@ function Resolve-FleetRuntime([string]$InstallRoot, $Receipt) {
     if ($relative -cnotmatch '^versions/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{32}$') {
         throw 'The Fleet runtime pointer is invalid.'
     }
-    if ($Receipt.UpdateProtocol -ne 2 -or $Receipt.ReleaseVersion -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+    if ($Receipt.UpdateProtocol -notin @(2, 3) -or $Receipt.ReleaseVersion -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
         throw 'The Fleet installation receipt is incompatible.'
     }
     $runtime = Join-Path $InstallRoot $relative

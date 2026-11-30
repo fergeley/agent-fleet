@@ -62,8 +62,10 @@ if ($Watch -and $Json) { Write-Error '-Watch cannot be combined with -Json.' -Er
 if ($Status) {
     $started = [DateTime]::UtcNow.ToString('o')
     try {
-        if ($PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $NoUpdate -or $Rollback) {
-            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet.'
+        if ($PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $NoUpdate -or $Rollback -or
+            $InstallNotifications -or $UninstallNotifications -or $TestNotifications -or $StatusNotifications -or
+            $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications) {
+            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet. It cannot be combined with a notification command.'
         }
         . (Join-Path $installRoot 'FleetUpdate.ps1')
         $receipt = Get-Content -LiteralPath (Join-Path $installRoot 'installation.json') -Raw | ConvertFrom-Json

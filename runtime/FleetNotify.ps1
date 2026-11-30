@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Claude', 'Codex', 'Antigravity', 'OpenCode', 'Fleet', 'Custom')]
     [string]$Client = 'Custom',
-    [ValidateSet('done', 'attention', 'error', 'idle')]
+    [ValidateSet('done', 'attention', 'error')]
     [string]$Event = 'done',
     [string]$Job = '',
     [string]$Profile = '',
@@ -10,7 +10,7 @@ param(
     [string]$Root = $PSScriptRoot,
     [switch]$LogOnly,
     [switch]$Force,
-    [switch]$NoToast,
+    [switch]$Toast,
     [switch]$Probe
 )
 
@@ -71,18 +71,27 @@ public static class FleetNotifyWindow
 
 function Show-FleetNotifyToast([string]$Title, [string]$Body) {
     try {
-        $safeTitle = [Security.SecurityElement]::Escape($Title)
-        $safeBody = [Security.SecurityElement]::Escape($Body)
-        $script = @"
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > `$null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > `$null
-`$x = New-Object Windows.Data.Xml.Dom.XmlDocument
-`$x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$safeTitle</text><text>$safeBody</text></binding></visual><audio silent='true'/></toast>")
-`$id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier(`$id).Show([Windows.UI.Notifications.ToastNotification]::new(`$x))
-"@
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -WindowStyle Hidden | Out-Null
+        $previousTitle = [Environment]::GetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', 'Process')
+        $previousBody = [Environment]::GetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', 'Process')
+        try {
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', $Title, 'Process')
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', $Body, 'Process')
+            $script = @'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+$title = [Security.SecurityElement]::Escape([string]$env:FLEET_NOTIFY_TOAST_TITLE)
+$body = [Security.SecurityElement]::Escape([string]$env:FLEET_NOTIFY_TOAST_BODY)
+$x = New-Object Windows.Data.Xml.Dom.XmlDocument
+$x.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$title</text><text>$body</text></binding></visual><audio silent='true'/></toast>")
+$id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))
+'@
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+            Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -WindowStyle Hidden | Out-Null
+        } finally {
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', $previousTitle, 'Process')
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', $previousBody, 'Process')
+        }
     } catch { }
 }
 
@@ -200,7 +209,7 @@ try {
                     try { [console]::Beep(880, 120) } catch { }
                 }
             }
-            if (-not $LogOnly -and -not $NoToast) {
+            if (-not $LogOnly -and $Toast) {
                 $title = 'Agent Fleet'
                 $parts = @($clientName)
                 if (-not [string]::IsNullOrWhiteSpace($jobName)) { $parts += $jobName }

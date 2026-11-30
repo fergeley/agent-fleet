@@ -59,7 +59,10 @@ class Program {
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "last-run.json"), JsonSerializer.Serialize(new {
             Args = args,
             CallerOnly = Environment.GetEnvironmentVariable("FLEET_CALLER_ONLY"),
-            UserProfile = Environment.GetEnvironmentVariable("USERPROFILE")
+            UserProfile = Environment.GetEnvironmentVariable("USERPROFILE"),
+            FleetClient = Environment.GetEnvironmentVariable("FLEET_CLIENT"),
+            FleetJobId = Environment.GetEnvironmentVariable("FLEET_JOB_ID"),
+            FleetNotify = Environment.GetEnvironmentVariable("FLEET_NOTIFY")
         }));
         if (args.Length == 3 && args[0] == "agents" && args[1] == "--json" && args[2] == "--all") {
             Console.WriteLine("[{\"id\":\"bg-1\",\"status\":\"working\",\"cwd\":\"C:\\\\work\"}]");
@@ -82,7 +85,7 @@ class Program {
     $installRoot = Join-Path $tmpRoot 'install'
     $stateDir = Join-Path $installRoot 'state'
     [void][IO.Directory]::CreateDirectory($stateDir)
-    foreach ($file in Get-FleetUpdateFiles 2) {
+    foreach ($file in Get-FleetUpdateFiles 3) {
         Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $installRoot $file) -Force
     }
     $pwshExe = (Get-Command pwsh.exe).Source
@@ -150,7 +153,11 @@ class Program {
     $ctx = [ordered]@{
         Nonce = $nonce; InstallationTag = $lockHash; Id = 'job-1'; Client = 'Codex'
         Directory = $workers[0]; GitDirectory = $gitDir; ObservedHead = $head0
-        NativeExecutable = $stubExe; NativeArguments = @('agents', '--no-daemon'); NativeEnv = @{ CUSTOM_PUBLIC_VAR = 'val-200' }
+        NativeExecutable = $stubExe; NativeArguments = @('agents', '--no-daemon')
+        NativeEnv = @{
+            CUSTOM_PUBLIC_VAR = 'val-200'; FLEET_CLIENT = 'Codex'; FLEET_JOB_ID = 'job-1'
+            FLEET_NOTIFY = (Join-Path $installRoot 'notifications/FleetNotify.ps1')
+        }
         WindowName = "AgentFleetJob-$lockHash-job-1-$nonce"
         Title = "Agent Fleet Job [job-1] | Codex | $lockHash/$nonce"
         TitleMode = 'Console'
@@ -163,6 +170,11 @@ class Program {
         $lines = Get-Content -LiteralPath $env:FLEET_PUBLIC_RECEIPT
         if ($lines[0] -ne $workers[0] -or $lines[1] -cne 'agents|--no-daemon' -or $lines[2] -cne 'val-200') {
             throw "Unexpected pane receipt: $($lines -join ' / ')"
+        }
+        $run = Wait-TestStubRun $stubExe
+        if ($run.FleetClient -cne 'Codex' -or $run.FleetJobId -cne 'job-1' -or
+            $run.FleetNotify -cne (Join-Path $installRoot 'notifications/FleetNotify.ps1')) {
+            throw "The pane did not receive the Fleet notification environment: $($run | ConvertTo-Json -Compress)"
         }
     } finally {
         Remove-Item Env:FLEET_PUBLIC_RECEIPT -ErrorAction SilentlyContinue
@@ -289,7 +301,7 @@ fi
         $initManifestFile = Join-Path $fakeLocal 'AgentFleet/manifest.json'
         $rec = Get-Content -LiteralPath $receiptFile -Raw | ConvertFrom-Json
         $releaseVersion = (Get-Content -LiteralPath (Join-Path $repoRoot 'release.json') -Raw | ConvertFrom-Json).Version
-        if ($rec.ReleaseVersion -cne $releaseVersion -or $rec.UpdateProtocol -ne 2 -or $rec.AutoUpdateEnabled -ne $false) {
+        if ($rec.ReleaseVersion -cne $releaseVersion -or $rec.UpdateProtocol -ne 3 -or $rec.AutoUpdateEnabled -ne $false) {
             throw "Install -Init receipt unexpected: $($rec | ConvertTo-Json)"
         }
         if (-not (Test-Path -LiteralPath (Join-Path $fakeLocal 'AgentFleet/notifications/FleetNotify.ps1') -PathType Leaf)) {
@@ -331,18 +343,18 @@ fi
     $pkg2 = Join-Path $tmpRoot 'pkg-220'
     foreach ($dir in @($pkg1, $pkg2)) {
         [void][IO.Directory]::CreateDirectory($dir)
-        foreach ($file in Get-FleetUpdateFiles 2) {
+        foreach ($file in Get-FleetUpdateFiles 3) {
             Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $dir $file) -Force
         }
     }
-    $h1 = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 2) { $h1[$f] = Get-FleetReleaseHash (Join-Path $pkg1 $f) }
-    Write-FleetUpdateJson (Join-Path $pkg1 'release.json') @{ Protocol = 2; Version = '2.1.0'; Files = $h1 }
-    $h2 = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 2) { $h2[$f] = Get-FleetReleaseHash (Join-Path $pkg2 $f) }
-    Write-FleetUpdateJson (Join-Path $pkg2 'release.json') @{ Protocol = 2; Version = '2.2.0'; Files = $h2 }
+    $h1 = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 3) { $h1[$f] = Get-FleetReleaseHash (Join-Path $pkg1 $f) }
+    Write-FleetUpdateJson (Join-Path $pkg1 'release.json') @{ Protocol = 3; Version = '2.1.0'; Files = $h1 }
+    $h2 = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 3) { $h2[$f] = Get-FleetReleaseHash (Join-Path $pkg2 $f) }
+    Write-FleetUpdateJson (Join-Path $pkg2 'release.json') @{ Protocol = 3; Version = '2.2.0'; Files = $h2 }
 
     $ptr210 = Publish-FleetGeneration $updRoot $pkg1 (Read-FleetRelease (Join-Path $pkg1 'release.json'))
     Write-FleetUpdateJson (Join-Path $updRoot 'installation.json') @{
-        InstallRoot = $updRoot; UpdateProtocol = 2; ReleaseVersion = '2.1.0'
+        InstallRoot = $updRoot; UpdateProtocol = 3; ReleaseVersion = '2.1.0'
         RuntimeDirectory = $ptr210; SourceCommit = ''; AutoUpdateEnabled = $true; InstalledAtUtc = [DateTime]::UtcNow.ToString('o')
     }
     $script:mockCalls = 0
@@ -355,9 +367,12 @@ fi
         return Get-Content -LiteralPath (Join-Path $pkg2 $name) -Raw
     }
     $updRes = Invoke-FleetUpdate $updRoot -Force
-    $expectedUpdateCalls = 2 + @(Get-FleetUpdateFiles 2).Count
+    $expectedUpdateCalls = 2 + @(Get-FleetUpdateFiles 3).Count
     if ($updRes.Result -cne 'updated' -or $script:mockCalls -ne $expectedUpdateCalls) {
         throw "Public HTTPS update failed (mockCalls=$($script:mockCalls), expected=$expectedUpdateCalls): $($updRes | ConvertTo-Json)"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $updRoot 'notifications/FleetNotify.ps1') -PathType Leaf)) {
+        throw 'The updater did not publish the notification files.'
     }
     foreach ($f in @('Start-Fleet.ps1', 'FleetUpdate.ps1')) {
         Copy-Item -LiteralPath (Join-Path $runtimeRoot $f) -Destination (Join-Path $updRoot $f) -Force
@@ -366,7 +381,23 @@ fi
     if ($LASTEXITCODE -ne 0) { throw "Rollback failed: $rbOut" }
     $rbRec = Get-Content -LiteralPath (Join-Path $updRoot 'installation.json') -Raw | ConvertFrom-Json
     if ($rbRec.ReleaseVersion -cne '2.1.0') { throw 'Rollback did not restore 2.1.0.' }
-    Write-Output 'PASS: Public HTTPS Protocol 2 update and -Rollback.'
+    Write-Output 'PASS: Public HTTPS Protocol 3 update and -Rollback.'
+
+    # 5a. A retained Protocol 2 runtime still resolves for rollback.
+    $pkgOld = Join-Path $tmpRoot 'pkg-211'
+    [void][IO.Directory]::CreateDirectory($pkgOld)
+    foreach ($file in Get-FleetUpdateFiles 2) {
+        Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $pkgOld $file) -Force
+    }
+    $hOld = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 2) { $hOld[$f] = Get-FleetReleaseHash (Join-Path $pkgOld $f) }
+    Write-FleetUpdateJson (Join-Path $pkgOld 'release.json') @{ Protocol = 2; Version = '2.1.1'; Files = $hOld }
+    $ptrOld = Publish-FleetGeneration $updRoot $pkgOld (Read-FleetRelease (Join-Path $pkgOld 'release.json'))
+    $oldReceipt = [pscustomobject]@{ UpdateProtocol = 2; RuntimeDirectory = $ptrOld; ReleaseVersion = '2.1.1' }
+    $resolvedOld = Resolve-FleetRuntime $updRoot $oldReceipt
+    if (-not (Test-Path -LiteralPath (Join-Path $resolvedOld 'Fleet.ps1') -PathType Leaf)) {
+        throw 'A Protocol 2 runtime did not resolve for rollback.'
+    }
+    Write-Output 'PASS: A retained Protocol 2 runtime resolves for rollback.'
 
     # 5b. A partial launch (Fleet.ps1 exits 1) still runs the daily update check, then returns the launch code.
     $partRoot = Join-Path $tmpRoot 'partial-install'
@@ -375,15 +406,15 @@ fi
     [void][IO.Directory]::CreateDirectory($partPkg)
     # An invalid UpdateRepo stops the check before any network call, after it records its attempt in status.json.
     [IO.File]::WriteAllText((Join-Path $partRoot 'manifest.json'), (@{ UpdateRepo = 'not a repository' } | ConvertTo-Json))
-    foreach ($file in Get-FleetUpdateFiles 2) {
+    foreach ($file in Get-FleetUpdateFiles 3) {
         Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $partPkg $file) -Force
     }
     [IO.File]::WriteAllText((Join-Path $partPkg 'Fleet.ps1'), "exit 1`n")
-    $hPart = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 2) { $hPart[$f] = Get-FleetReleaseHash (Join-Path $partPkg $f) }
-    Write-FleetUpdateJson (Join-Path $partPkg 'release.json') @{ Protocol = 2; Version = '2.1.0'; Files = $hPart }
+    $hPart = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 3) { $hPart[$f] = Get-FleetReleaseHash (Join-Path $partPkg $f) }
+    Write-FleetUpdateJson (Join-Path $partPkg 'release.json') @{ Protocol = 3; Version = '2.1.0'; Files = $hPart }
     $ptrPart = Publish-FleetGeneration $partRoot $partPkg (Read-FleetRelease (Join-Path $partPkg 'release.json'))
     Write-FleetUpdateJson (Join-Path $partRoot 'installation.json') @{
-        InstallRoot = $partRoot; UpdateProtocol = 2; ReleaseVersion = '2.1.0'
+        InstallRoot = $partRoot; UpdateProtocol = 3; ReleaseVersion = '2.1.0'
         RuntimeDirectory = $ptrPart; SourceCommit = ''; AutoUpdateEnabled = $true; InstalledAtUtc = [DateTime]::UtcNow.ToString('o')
     }
     foreach ($f in @('Start-Fleet.ps1', 'FleetUpdate.ps1')) {
@@ -740,8 +771,13 @@ public static class FleetTestWindows {
         return Get-Content -LiteralPath (Join-Path $runtimeRoot $relName) -Raw
     }
     $bootRes = Invoke-FleetRemoteBootstrap -Repo 'fergeley/agent-fleet' -Branch 'main' -StageRoot $bootStageGood -RunInstaller:$false
-    $releaseVersion = (Get-Content -LiteralPath $relJsonPath -Raw | ConvertFrom-Json).Version
-    if ($bootRes.Result -cne 'staged' -or $bootRes.Version -cne $releaseVersion) { throw 'install.ps1 valid verification failed.' }
+    $bootRelease = Get-Content -LiteralPath $relJsonPath -Raw | ConvertFrom-Json
+    if ($bootRes.Result -cne 'staged' -or $bootRes.Version -cne $bootRelease.Version) { throw 'install.ps1 valid verification failed.' }
+    foreach ($file in $bootRelease.Files.PSObject.Properties.Name) {
+        if (-not (Test-Path -LiteralPath (Join-Path $bootStageGood "runtime/$file") -PathType Leaf)) {
+            throw "install.ps1 did not stage $file."
+        }
+    }
 
     function Invoke-FleetBootstrapFetch([string]$Uri, [string]$Accept) {
         if ($Uri -like '*/commits/main') { return (@{ sha = ('d' * 40) } | ConvertTo-Json) }

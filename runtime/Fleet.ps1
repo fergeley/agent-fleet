@@ -60,6 +60,7 @@ $notificationCommands = @(
     [bool]$StatusNotifications, [bool]$MuteNotifications, [bool]$UnmuteNotifications, [bool]$ProbeNotifications
 ) | Where-Object { $_ }
 if ($notificationCommands.Count -gt 1) { throw 'Choose one notification command at a time.' }
+if ($notificationCommands.Count -eq 1 -and $Status) { throw '-Status cannot be combined with a notification command.' }
 if ($notificationCommands.Count -eq 1) {
     . (Join-Path $PSScriptRoot 'FleetNotifyInstall.ps1')
     $notifyRoot = Get-FleetNotifyRoot $InstallRoot
@@ -91,7 +92,7 @@ if ($notificationCommands.Count -eq 1) {
         exit 0
     }
     if ($MuteNotifications -or $UnmuteNotifications) {
-        $result = Set-FleetNotifyMuted -InstallRoot $InstallRoot -Muted:([bool]$MuteNotifications)
+        $result = Set-FleetNotifyMuted -InstallRoot $InstallRoot -Muted:([bool]$MuteNotifications) -DryRun:$DryRun
         $result | ConvertTo-Json -Depth 3
         exit 0
     }
@@ -228,6 +229,12 @@ if ($PrintPlan) {
 $outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile
 $outcome | ConvertTo-Json -Depth 8
 if ($outcome.Result -in @('partial', 'error')) {
+    try {
+        $notifyScript = Join-Path $InstallRoot 'notifications/FleetNotify.ps1'
+        if (Test-Path -LiteralPath $notifyScript -PathType Leaf) {
+            & $notifyScript -Client Fleet -Event error -Message (Format-FleetLaunchNotice $outcome $Profile) -Root (Join-Path $InstallRoot 'notifications') | Out-Null
+        }
+    } catch { }
     if ($Quiet) {
         # A quiet launch, such as the Startup shortcut, has no console. A separate process shows the notice,
         # so that the launch lock is not held while it waits for the person to close it.
