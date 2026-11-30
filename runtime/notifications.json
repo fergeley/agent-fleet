@@ -1,36 +1,61 @@
 {
-  "Version": 1,
+  "Version": 2,
   "Focus": {
-    "done": "always",
+    "done": "unfocused",
+    "permission": "always",
+    "question": "always",
     "attention": "always",
-    "error": "always"
+    "error": "always",
+    "subagent_done": "unfocused"
   },
-  "Claude": {
-    "done": "%SystemRoot%\\Media\\chimes.wav",
+  "Coalesce": {
+    "done": 2.0,
+    "permission": 0.6,
+    "question": 0.6,
+    "attention": 0.8,
+    "error": 0,
+    "subagent_done": 0
+  },
+  "Tones": {
+    "Claude": "bell",
+    "Codex": "pluck",
+    "Antigravity": "marimba",
+    "OpenCode": "glass",
+    "Fleet": "neutral",
+    "default": "neutral"
+  },
+  "Events": {
+    "done": {
+      "Notes": [[523.25, 110], [783.99, 420]],
+      "Gain": 0.55
+    },
+    "permission": {
+      "Notes": [[440, 70], [392, 90]],
+      "Gain": 0.5
+    },
+    "question": {
+      "Notes": [[523.25, 130], [622.25, 300]],
+      "Gain": 0.5
+    },
+    "attention": {
+      "Notes": [[523.25, 130], [622.25, 300]],
+      "Gain": 0.45
+    },
+    "error": {
+      "Notes": [[392, 150], [329.63, 380]],
+      "Gain": 0.6
+    },
+    "subagent_done": {
+      "Notes": [[659.25, 100]],
+      "Gain": 0.35
+    }
+  },
+  "Fallback": {
+    "done": "%SystemRoot%\\Media\\notify.wav",
+    "permission": "%SystemRoot%\\Media\\ding.wav",
+    "question": "%SystemRoot%\\Media\\Windows Balloon.wav",
     "attention": "%SystemRoot%\\Media\\Windows Balloon.wav",
-    "error": "%SystemRoot%\\Media\\Alarm03.wav"
-  },
-  "Codex": {
-    "done": "%SystemRoot%\\Media\\notify.wav",
-    "attention": "%SystemRoot%\\Media\\ding.wav",
-    "error": "%SystemRoot%\\Media\\Alarm05.wav"
-  },
-  "Antigravity": {
-    "done": "%SystemRoot%\\Media\\Windows Background.wav",
-    "attention": "%SystemRoot%\\Media\\Alarm02.wav",
-    "error": "%SystemRoot%\\Media\\Alarm07.wav"
-  },
-  "OpenCode": {
-    "done": "%SystemRoot%\\Media\\Windows Notify System Generic.wav",
-    "attention": "%SystemRoot%\\Media\\Alarm06.wav",
-    "error": "%SystemRoot%\\Media\\Alarm09.wav"
-  },
-  "Fleet": {
-    "error": "%SystemRoot%\\Media\\Alarm01.wav"
-  },
-  "default": {
-    "done": "%SystemRoot%\\Media\\notify.wav",
-    "attention": "%SystemRoot%\\Media\\chimes.wav",
-    "error": "%SystemRoot%\\Media\\Alarm03.wav"
+    "error": "%SystemRoot%\\Media\\Alarm03.wav",
+    "subagent_done": "%SystemRoot%\\Media\\notify.wav"
   }
 }
