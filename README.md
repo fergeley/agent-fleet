@@ -124,7 +124,7 @@ A local override can change the top-level `Events` or `Tones`, or set a provider
 
 The precedence is job override, provider override, top-level event, fallback. `notifications.local.json` also accepts `"muted": true`. The default `Focus` policy plays `done` and `subagent_done` only when the terminal is not focused; `permission`, `question`, `attention`, and `error` always play. The default `Coalesce` window is 2 seconds for `done`, 0.6 seconds for `permission` and `question`, 0.8 seconds for `attention`, and none for `error`. `-Force` bypasses mute, focus, and coalesce.
 
-`-MuteNotifications` writes the local mute flag and also sets OpenCode `attention.sound` to `false`. `-UnmuteNotifications` restores the original OpenCode value when the file still has the Fleet value, and leaves a user edit alone when it does not.
+`-MuteNotifications` writes the local mute flag and also sets OpenCode `attention.sound` to `false`. `-UnmuteNotifications` restores the original OpenCode value when the file still has the muted value, and leaves a different value alone.
 
 The notifier plays sounds only by default. Pass `-Toast` to show a silent Windows toast with the job name and a short message; the toast never steals focus.
 
