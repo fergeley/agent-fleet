@@ -917,7 +917,7 @@ function Get-FleetNotifyOpenCodeEntry([string]$InstallRoot, [string]$PreferredPa
         foreach ($key in @($history.Files.Keys)) {
             $entry = $history.Files[$key]
             if ($entry -is [System.Collections.IDictionary] -and [string]$entry['Client'] -ceq 'OpenCode') {
-                $entries.Add([pscustomobject]@{
+                $entries.Add([ordered]@{
                     Path = [string]$key
                     Client = 'OpenCode'
                     OriginalAttention = $entry['OriginalAttention']
