@@ -397,7 +397,7 @@ function Test-FleetNotifyOpenCodeFleetState([string]$Path, [string]$NotifyRoot) 
             if ($fullPath.StartsWith($generatedRoot, [StringComparison]::OrdinalIgnoreCase)) { $matches++ }
         } catch { }
     }
-    return $matches -ge 5
+    return $matches -ge 1
 }
 
 function Read-FleetNotifyHistory([string]$Root) {
@@ -424,12 +424,32 @@ function Write-FleetNotifyHistory([string]$Root, $History) {
     Write-FleetNotifyJson $path ([ordered]@{ Files = $files })
 }
 
-function Get-FleetNotifyPreservedAttention($Attention) {
+function Get-FleetNotifyPreservedAttention($Attention, [string]$NotifyRoot = '') {
     $preserved = [ordered]@{}
     if ($Attention -isnot [System.Collections.IDictionary]) { return $preserved }
     foreach ($key in @('enabled', 'notifications', 'sound', 'volume')) {
         if (-not $Attention.Contains($key)) { continue }
         if ($key -eq 'volume' -or -not [bool]$Attention[$key]) { $preserved[$key] = $Attention[$key] }
+    }
+    if ($Attention.Contains('sounds') -and $Attention['sounds'] -is [System.Collections.IDictionary]) {
+        $generatedRoot = ''
+        if (-not [string]::IsNullOrWhiteSpace($NotifyRoot)) {
+            $generatedRoot = [IO.Path]::GetFullPath((Join-Path $NotifyRoot 'sounds'))
+            $generatedRoot = $generatedRoot.TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)) + [IO.Path]::DirectorySeparatorChar
+        }
+        $preservedSounds = [ordered]@{}
+        foreach ($soundKey in @($Attention['sounds'].Keys)) {
+            $value = [string]$Attention['sounds'][$soundKey]
+            $isFleet = $false
+            if (-not [string]::IsNullOrWhiteSpace($generatedRoot)) {
+                try {
+                    $fullPath = [IO.Path]::GetFullPath($value)
+                    $isFleet = $fullPath.StartsWith($generatedRoot, [StringComparison]::OrdinalIgnoreCase)
+                } catch { }
+            }
+            if (-not $isFleet) { $preservedSounds[$soundKey] = $value }
+        }
+        if ($preservedSounds.Count -gt 0) { $preserved['sounds'] = $preservedSounds }
     }
     $preserved
 }
@@ -562,7 +582,7 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
                 $originalKnown = $true
             }
             if ($noReceiptContaminated -and -not $originalKnown) {
-                $originalAttention = Get-FleetNotifyPreservedAttention $currentAttention
+                $originalAttention = Get-FleetNotifyPreservedAttention $currentAttention $root
             }
             $priorEntry = if ($null -ne $existingEntry) {
                 $existingEntry
@@ -723,25 +743,32 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
     $receiptPath = Join-Path $root 'install.json'
     $receipt = Read-FleetNotifyJson $receiptPath
     $history = Read-FleetNotifyHistory $root
-    $receiptFiles = @()
+    $receiptFiles = [Collections.Generic.List[object]]::new()
+    $knownPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if ($null -ne $receipt -and $receipt['Files'] -is [Array]) {
-        $receiptFiles = @($receipt['Files'])
-    } else {
-        foreach ($key in @($history.Files.Keys)) {
-            $entry = $history.Files[$key]
-            if ($entry -isnot [System.Collections.IDictionary]) { continue }
-            $receiptFiles += [ordered]@{
-                Client = [string]$entry['Client']
-                Path = [string]$key
-                Backup = ''
-                Changed = $true
-                Hash = ''
-                OriginalAttention = $entry['OriginalAttention']
-                InstalledAttention = $entry['InstalledAttention']
-            }
+        foreach ($file in @($receipt['Files'])) {
+            $receiptFiles.Add($file)
+            $filePath = [string]$file['Path']
+            if (-not [string]::IsNullOrWhiteSpace($filePath)) { [void]$knownPaths.Add((ConvertTo-FleetNotifyPathKey $filePath)) }
         }
     }
-    if (@($receiptFiles).Count -eq 0) {
+    foreach ($key in @($history.Files.Keys)) {
+        $keyPath = ConvertTo-FleetNotifyPathKey ([string]$key)
+        if ($knownPaths.Contains($keyPath)) { continue }
+        $entry = $history.Files[$key]
+        if ($entry -isnot [System.Collections.IDictionary]) { continue }
+        $receiptFiles.Add([ordered]@{
+            Client = [string]$entry['Client']
+            Path = $keyPath
+            Backup = ''
+            Changed = $true
+            Hash = ''
+            OriginalAttention = $entry['OriginalAttention']
+            InstalledAttention = $entry['InstalledAttention']
+        })
+        [void]$knownPaths.Add($keyPath)
+    }
+    if ($receiptFiles.Count -eq 0) {
         return [pscustomobject]@{ Result = 'not-installed'; Files = @() }
     }
     $results = [Collections.Generic.List[object]]::new()

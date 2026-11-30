@@ -510,17 +510,17 @@ try {
         throw 'A reinstall reverted the user volume edit.'
     }
 
-    # 10e. A user sound equal to the same key's Fleet sound is restored.
+    # 10e. A user sound outside the Fleet cache is restored under the same key.
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
     $sameHome = Join-Path $tmpRoot 'same-sound-home'
     $samePath = Join-Path $sameHome '.config/opencode/cli.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $samePath))
-    (@{ attention = @{ sounds = @{ done = $fleetDone } } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $samePath -NoNewline
+    (@{ attention = @{ sounds = @{ done = 'C:\user-sounds\done.wav' } } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $samePath -NoNewline
     [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $sameHome -IgnoreEnvironment)
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $sameHome)
     $sameAfter = Get-Content -LiteralPath $samePath -Raw | ConvertFrom-Json -AsHashtable
     if (-not $sameAfter.Contains('attention') -or -not $sameAfter['attention'].Contains('sounds') -or
-        [string]$sameAfter['attention']['sounds']['done'] -ine $fleetDone) {
+        [string]$sameAfter['attention']['sounds']['done'] -ine 'C:\user-sounds\done.wav') {
         throw 'A same-key user sound was deleted.'
     }
 
@@ -939,6 +939,10 @@ try {
     $lostMoveAfterB = Get-Content -LiteralPath $lostMovePathB -Raw | ConvertFrom-Json -AsHashtable
     if (-not [bool]$lostMoveAfterA['attention']['sound']) { throw 'A lost receipt and moved root left the old OpenCode file muted.' }
     if ([bool]$lostMoveAfterB['attention']['sound']) { throw 'A lost receipt and moved root left the new OpenCode file unmuted.' }
+    $lostMoveClaudeA = Join-Path $lostMoveA '.claude/settings.json'
+    $lostMoveResult = Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lostMoveB -IgnoreEnvironment
+    if ($lostMoveResult.Result -cne 'uninstalled') { throw "A moved-root uninstall returned $($lostMoveResult.Result)." }
+    if ((Get-NotifyHandlerCount $lostMoveClaudeA 'Stop') -ne 0) { throw 'A moved-root uninstall left the old Claude hook.' }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
 
     # 15k. Uninstall with a lost receipt uses history to remove Fleet state.
@@ -954,6 +958,33 @@ try {
         $historyOpen = Get-Content -LiteralPath $historyOpencode -Raw | ConvertFrom-Json -AsHashtable
         if ($historyOpen.Contains('attention') -and $historyOpen['attention'].Contains('sounds')) {
             throw 'A history-only uninstall left OpenCode sounds.'
+        }
+    }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
+    # 15l. A mixed OpenCode map keeps the user key and drops generated keys after uninstall.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'history.json') -Force -ErrorAction SilentlyContinue
+    $mixedHome = Join-Path $tmpRoot 'mixed-sounds-home'
+    $mixedPath = Join-Path $mixedHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $mixedPath))
+    $mixedSounds = [ordered]@{
+        done = 'C:\user-sounds\done.wav'
+        permission = $overrideSounds.done
+        question = $overrideSounds.done
+        error = $overrideSounds.done
+        subagent_done = $overrideSounds.done
+    }
+    (@{ attention = @{ sounds = $mixedSounds } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $mixedPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $mixedHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $mixedHome -IgnoreEnvironment)
+    $mixedAfter = Get-Content -LiteralPath $mixedPath -Raw | ConvertFrom-Json -AsHashtable
+    if ([string]$mixedAfter['attention']['sounds']['done'] -cne 'C:\user-sounds\done.wav') {
+        throw 'A mixed OpenCode map lost the user sound.'
+    }
+    foreach ($key in @('permission', 'question', 'error', 'subagent_done')) {
+        if ($mixedAfter['attention']['sounds'].Contains($key)) {
+            throw "A mixed OpenCode map kept the generated $key sound."
         }
     }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
