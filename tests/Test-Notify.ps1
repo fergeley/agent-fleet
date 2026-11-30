@@ -157,6 +157,9 @@ try {
     $editedAfter = Get-Content -LiteralPath $editClaude -Raw | ConvertFrom-Json -AsHashtable
     if (-not $editedAfter['hooks'].Contains('SessionStart')) { throw 'The user SessionStart hook was lost.' }
     if ((Get-NotifyHandlerCount $editClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after an edited-file uninstall.' }
+    if ($editedAfter['hooks'].Contains('Stop') -or $editedAfter['hooks'].Contains('Notification') -or $editedAfter['hooks'].Contains('StopFailure')) {
+        throw 'Empty Fleet event arrays remained after uninstall.'
+    }
 
     # 9. A missing backup removes Fleet hooks instead of deleting the settings file.
     $missingHome = Join-Path $tmpRoot 'missing-backup-home'
@@ -174,17 +177,34 @@ try {
     if ((Get-NotifyHandlerCount $missingClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a missing-backup uninstall.' }
 
     # 9a. A corrupt backup is not copied over the live settings.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
     $corruptHome = Join-Path $tmpRoot 'corrupt-backup-home'
     $corruptClaude = Join-Path $corruptHome '.claude/settings.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $corruptClaude))
     '{"model":"opus"}' | Set-Content -LiteralPath $corruptClaude -NoNewline
     [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $corruptHome -IgnoreEnvironment)
     $corruptReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
-    $corruptEntry = @($corruptReceipt['Files'] | Where-Object { $_.Client -eq 'Claude' })[0]
+    $corruptEntry = @($corruptReceipt['Files'] | Where-Object { [string]$_['Path'] -ceq $corruptClaude })[0]
+    if ($null -eq $corruptEntry) { throw 'The corrupt-backup receipt entry was not found.' }
     '{' | Set-Content -LiteralPath ([string]$corruptEntry['Backup']) -NoNewline
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $corruptHome)
     if ((Get-Content -LiteralPath $corruptClaude -Raw).Trim() -eq '{') { throw 'A corrupt backup replaced the live settings.' }
     if ((Get-NotifyHandlerCount $corruptClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a corrupt-backup uninstall.' }
+
+    # 9a2. A valid scalar backup is not restored over the live settings.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $scalarHome = Join-Path $tmpRoot 'scalar-backup-home'
+    $scalarClaude = Join-Path $scalarHome '.claude/settings.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $scalarClaude))
+    '{"model":"opus"}' | Set-Content -LiteralPath $scalarClaude -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $scalarHome -IgnoreEnvironment)
+    $scalarReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
+    $scalarEntry = @($scalarReceipt['Files'] | Where-Object { [string]$_['Path'] -ceq $scalarClaude })[0]
+    if ($null -eq $scalarEntry) { throw 'The scalar-backup receipt entry was not found.' }
+    '42' | Set-Content -LiteralPath ([string]$scalarEntry['Backup']) -NoNewline
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $scalarHome)
+    if ((Get-Content -LiteralPath $scalarClaude -Raw).Trim() -eq '42') { throw 'A scalar backup replaced the live settings.' }
+    if ((Get-NotifyHandlerCount $scalarClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a scalar-backup uninstall.' }
 
     # 9b. Uninstall does not throw when hooks is null.
     $nullHome = Join-Path $tmpRoot 'null-hooks-home'
@@ -242,6 +262,50 @@ try {
     if ($openAfter['theme']['name'] -cne 'light') { throw 'The OpenCode edit was lost.' }
     if (-not $openAfter.Contains('attention') -or $openAfter['attention']['volume'] -ne 0.5) { throw 'The post-install OpenCode volume edit was lost.' }
     if ($openAfter['attention'].Contains('sounds')) { throw 'The Fleet OpenCode sounds remained after uninstall.' }
+
+    # 10b. A user-owned Media sound survives uninstall.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $mediaHome = Join-Path $tmpRoot 'media-home'
+    $mediaPath = Join-Path $mediaHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $mediaPath))
+    '{"attention":{"sounds":{"done":"C:\\Windows\\Media\\chimes.wav"}}}' | Set-Content -LiteralPath $mediaPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $mediaHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $mediaHome)
+    $mediaAfter = Get-Content -LiteralPath $mediaPath -Raw | ConvertFrom-Json -AsHashtable
+    if (-not $mediaAfter.Contains('attention') -or -not $mediaAfter['attention'].Contains('sounds') -or
+        [string]$mediaAfter['attention']['sounds']['done'] -cne 'C:\Windows\Media\chimes.wav') {
+        throw 'A user-owned Media sound was deleted.'
+    }
+
+    # 10c. A Fleet Media sound in the original is contamination and is removed.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $contamHome = Join-Path $tmpRoot 'contam-home'
+    $contamPath = Join-Path $contamHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $contamPath))
+    '{"attention":{"sounds":{"done":"C:\\Windows\\Media\\Alarm06.wav"}}}' | Set-Content -LiteralPath $contamPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $contamHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $contamHome)
+    $contamAfter = Get-Content -LiteralPath $contamPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($contamAfter.Contains('attention') -and $contamAfter['attention'].Contains('sounds') -and $contamAfter['attention']['sounds'].Contains('done')) {
+        throw 'A Fleet Media sound remained after uninstall.'
+    }
+
+    # 10d. A reinstall after a volume edit keeps the edited volume on uninstall.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $reinstallHome = Join-Path $tmpRoot 'reinstall-home'
+    $reinstallPath = Join-Path $reinstallHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $reinstallPath))
+    '{"attention":{"volume":0.9}}' | Set-Content -LiteralPath $reinstallPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $reinstallHome -IgnoreEnvironment)
+    $reinstallSettings = Get-Content -LiteralPath $reinstallPath -Raw | ConvertFrom-Json -AsHashtable
+    $reinstallSettings['attention']['volume'] = 0.5
+    Write-FleetNotifyJson $reinstallPath $reinstallSettings
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $reinstallHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $reinstallHome)
+    $reinstallAfter = Get-Content -LiteralPath $reinstallPath -Raw | ConvertFrom-Json -AsHashtable
+    if (-not $reinstallAfter.Contains('attention') -or $reinstallAfter['attention']['volume'] -ne 0.5) {
+        throw 'A reinstall reverted the user volume edit.'
+    }
 
     # 11. A dry-run mute does not write the local settings file.
     $dryLocal = Join-Path $notifyRoot 'notifications.local.json'

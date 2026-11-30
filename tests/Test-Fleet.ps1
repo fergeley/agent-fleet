@@ -343,6 +343,17 @@ fi
         if ($LASTEXITCODE -ne 0 -or (($notifyStatus | Out-String) -notmatch 'Notifications: installed=')) {
             throw "Start-Fleet -StatusNotifications failed: $notifyStatus"
         }
+        $seedClaude = Join-Path $tmpRoot 'seed-claude'
+        [void][IO.Directory]::CreateDirectory($seedClaude)
+        '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"FleetNotify.ps1"}]}]}}' | Set-Content -LiteralPath (Join-Path $seedClaude 'settings.json') -NoNewline
+        $oldEnvClaude = $env:CLAUDE_CONFIG_DIR
+        try {
+            $env:CLAUDE_CONFIG_DIR = $seedClaude
+            $isolatedStatus = (& $pwshExe -NoLogo -NoProfile -File (Join-Path $fakeLocal 'AgentFleet/Start-Fleet.ps1') -StatusNotifications -ConfigRoot $notifyConfig -IgnoreEnvironment 2>&1) | Out-String
+            if ($isolatedStatus -notmatch 'Claude hooks: False') { throw '-IgnoreEnvironment read the real Claude config.' }
+        } finally {
+            $env:CLAUDE_CONFIG_DIR = $oldEnvClaude
+        }
     } finally {
         $env:USERPROFILE = $oldProfile; $env:LOCALAPPDATA = $oldLocal; $env:PATH = $oldPath
     }
@@ -413,6 +424,18 @@ fi
         throw 'A Protocol 2 runtime did not resolve for rollback.'
     }
     Write-Output 'PASS: A retained Protocol 2 runtime resolves for rollback.'
+
+    $updReceiptPath = Join-Path $updRoot 'installation.json'
+    $updReceipt = Get-Content -LiteralPath $updReceiptPath -Raw | ConvertFrom-Json
+    $updReceipt.UpdateProtocol = 2
+    $updReceipt.ReleaseVersion = '2.1.1'
+    $updReceipt.RuntimeDirectory = $ptrOld
+    [IO.File]::WriteAllText($updReceiptPath, ($updReceipt | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    $refused = & $pwshExe -NoLogo -NoProfile -File (Join-Path $updRoot 'Start-Fleet.ps1') -StatusNotifications 2>&1
+    if ($LASTEXITCODE -eq 0 -or (($refused | Out-String) -notmatch 'Notification commands need the current runtime')) {
+        throw "A Protocol 2 notification command was not refused: $refused"
+    }
+    Write-Output 'PASS: A Protocol 2 runtime refuses notification commands with a clear message.'
 
     # 5b. A partial launch (Fleet.ps1 exits 1) still runs the daily update check, then returns the launch code.
     $partRoot = Join-Path $tmpRoot 'partial-install'
