@@ -68,7 +68,7 @@ $receipts = Join-Path $root 'receipts'
 $stateDirectory = Join-Path $installRoot 'state'
 [void][IO.Directory]::CreateDirectory($receipts)
 [void][IO.Directory]::CreateDirectory($stateDirectory)
-foreach ($file in Get-FleetUpdateFiles 2) { Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $installRoot $file) }
+foreach ($file in Get-FleetUpdateFiles 3) { Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $installRoot $file) }
 $lockHash = Get-FleetLaunchLockHash $installRoot ''
 $currentBoot = Get-FleetBootId
 $checks = [Collections.Generic.List[string]]::new()

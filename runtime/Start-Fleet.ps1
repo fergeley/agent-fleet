@@ -38,7 +38,16 @@ param(
     [string]$Name = '',
     [string]$Thread = '',
     [string]$Message = '',
-    [switch]$Resume
+    [switch]$Resume,
+    [switch]$InstallNotifications,
+    [switch]$UninstallNotifications,
+    [switch]$TestNotifications,
+    [switch]$StatusNotifications,
+    [switch]$MuteNotifications,
+    [switch]$UnmuteNotifications,
+    [switch]$ProbeNotifications,
+    [string]$ConfigRoot = '',
+    [switch]$IgnoreEnvironment
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,8 +63,10 @@ if ($Watch -and $Json) { Write-Error '-Watch cannot be combined with -Json.' -Er
 if ($Status) {
     $started = [DateTime]::UtcNow.ToString('o')
     try {
-        if ($PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $NoUpdate -or $Rollback) {
-            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet.'
+        if ($PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $NoUpdate -or $Rollback -or
+            $InstallNotifications -or $UninstallNotifications -or $TestNotifications -or $StatusNotifications -or
+            $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications) {
+            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet. It cannot be combined with a notification command.'
         }
         . (Join-Path $installRoot 'FleetUpdate.ps1')
         $receipt = Get-Content -LiteralPath (Join-Path $installRoot 'installation.json') -Raw | ConvertFrom-Json
@@ -131,6 +142,25 @@ try {
             $result | ConvertTo-Json -Depth 4
             if ($result.Result -eq 'error') { exit 1 }
             return
+        }
+        $notificationArgs = @{}
+        if ($InstallNotifications) { $notificationArgs.InstallNotifications = $true }
+        if ($UninstallNotifications) { $notificationArgs.UninstallNotifications = $true }
+        if ($TestNotifications) { $notificationArgs.TestNotifications = $true }
+        if ($StatusNotifications) { $notificationArgs.StatusNotifications = $true }
+        if ($MuteNotifications) { $notificationArgs.MuteNotifications = $true }
+        if ($UnmuteNotifications) { $notificationArgs.UnmuteNotifications = $true }
+        if ($ProbeNotifications) { $notificationArgs.ProbeNotifications = $true }
+        if ($notificationArgs.Count -gt 0) {
+            if ([int]$receipt.UpdateProtocol -lt 3) {
+                throw 'Notification commands need the current runtime. Run agent-fleet -Rollback to select the newer runtime or reinstall Agent Fleet.'
+            }
+            if ($ConfigRoot) { $notificationArgs.ConfigRoot = $ConfigRoot }
+            if ($Profile) { $notificationArgs.Profile = $Profile }
+            if ($IgnoreEnvironment) { $notificationArgs.IgnoreEnvironment = $true }
+            if ($DryRun) { $notificationArgs.DryRun = $true }
+            & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @notificationArgs
+            exit $LASTEXITCODE
         }
         if ($NewWorktree -or $CleanWorktree -or $OpenTab -or $Dispatch -or $Queue) {
             $opArgs = @{}
