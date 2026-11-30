@@ -118,12 +118,33 @@ try {
         throw 'The status did not report every installed hook.'
     }
 
+    # 4b. A media-only user config is not reported as a Fleet hook.
+    $mediaStatusHome = Join-Path $tmpRoot 'media-status-home'
+    $mediaStatusPath = Join-Path $mediaStatusHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $mediaStatusPath))
+    '{"attention":{"sounds":{"done":"C:\\Windows\\Media\\chimes.wav"}}}' | Set-Content -LiteralPath $mediaStatusPath -NoNewline
+    $mediaStatus = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $mediaStatusHome -IgnoreEnvironment
+    if ($mediaStatus.Hooks.OpenCode) { throw 'A media-only user config was reported as a Fleet hook.' }
+
     $removed = Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $configHome
     if ($removed.Result -cne 'uninstalled') { throw 'The uninstaller did not report uninstalled.' }
     if ((Get-Content -LiteralPath $claudePath -Raw).Trim() -cne $claudeOriginal) { throw 'Claude settings were not restored.' }
     if ((Get-Content -LiteralPath $codexPath -Raw).Trim() -cne $codexOriginal) { throw 'Codex hooks were not restored.' }
     if ((Get-Content -LiteralPath $antigravityPath -Raw).Trim() -cne $antigravityOriginal) { throw 'Antigravity hooks were not restored.' }
     if ((Get-Content -LiteralPath $openCodePath -Raw).Trim() -cne $openCodeOriginal) { throw 'OpenCode settings were not restored.' }
+
+    # 4c. A local override install is reported as installed.
+    $overrideHome = Join-Path $tmpRoot 'override-status-home'
+    $overrideLocal = Join-Path $notifyRoot 'notifications.local.json'
+    '{"OpenCode":{"done":"C:\\sounds\\done.wav","attention":"C:\\sounds\\ask.wav","error":"C:\\sounds\\err.wav"}}' | Set-Content -LiteralPath $overrideLocal -NoNewline
+    try {
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $overrideHome -IgnoreEnvironment)
+        $overrideStatus = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $overrideHome -IgnoreEnvironment
+        if (-not $overrideStatus.Hooks.OpenCode) { throw 'A local override install was not reported as installed.' }
+    } finally {
+        Remove-Item -LiteralPath $overrideLocal -Force
+        Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    }
 
     # 5. The Antigravity wrapper returns the decision that each hook expects.
     $payload = '{"error":"boom","workspacePaths":["C:\\work\\job-3"]}'
@@ -175,9 +196,16 @@ try {
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $missingHome)
     if (-not (Test-Path -LiteralPath $missingClaude -PathType Leaf)) { throw 'A missing backup deleted the settings file.' }
     if ((Get-NotifyHandlerCount $missingClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a missing-backup uninstall.' }
+    $missingAfter = Get-Content -LiteralPath $missingClaude -Raw | ConvertFrom-Json -AsHashtable
+    if ($missingAfter.Contains('hooks')) { throw 'An empty hooks container remained after uninstall.' }
 
     # 9a. A corrupt backup is not copied over the live settings.
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $staleHome = Join-Path $tmpRoot 'stale-backup-home'
+    $staleClaude = Join-Path $staleHome '.claude/settings.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $staleClaude))
+    '{"model":"old"}' | Set-Content -LiteralPath $staleClaude -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $staleHome -IgnoreEnvironment)
     $corruptHome = Join-Path $tmpRoot 'corrupt-backup-home'
     $corruptClaude = Join-Path $corruptHome '.claude/settings.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $corruptClaude))
@@ -186,10 +214,12 @@ try {
     $corruptReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
     $corruptEntry = @($corruptReceipt['Files'] | Where-Object { [string]$_['Path'] -ceq $corruptClaude })[0]
     if ($null -eq $corruptEntry) { throw 'The corrupt-backup receipt entry was not found.' }
+    if ([string]$corruptEntry['Path'] -cne $corruptClaude) { throw 'The corrupt-backup test selected another path.' }
     '{' | Set-Content -LiteralPath ([string]$corruptEntry['Backup']) -NoNewline
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $corruptHome)
     if ((Get-Content -LiteralPath $corruptClaude -Raw).Trim() -eq '{') { throw 'A corrupt backup replaced the live settings.' }
     if ((Get-NotifyHandlerCount $corruptClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a corrupt-backup uninstall.' }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
 
     # 9a2. A valid scalar backup is not restored over the live settings.
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
@@ -245,6 +275,27 @@ try {
         if (Test-Path -LiteralPath $badClaude) { throw 'Install modified a config before validating the local override.' }
     } finally {
         Remove-Item -LiteralPath $badLocal -Force
+    }
+
+    # 9e. A valid scalar local override fails before any config is modified.
+    $scalarLocal = Join-Path $notifyRoot 'notifications.local.json'
+    $scalarLocalHome = Join-Path $tmpRoot 'scalar-local-home'
+    $scalarLocalClaude = Join-Path $scalarLocalHome '.claude/settings.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $scalarLocalClaude))
+    '42' | Set-Content -LiteralPath $scalarLocal -NoNewline
+    try {
+        $threw = $false
+        try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $scalarLocalHome -IgnoreEnvironment) } catch { $threw = $true }
+        if (-not $threw) { throw 'Install accepted a scalar local override.' }
+        if (Test-Path -LiteralPath $scalarLocalClaude) { throw 'Install modified a config before validating the scalar local override.' }
+        $statusThrew = $false
+        try { [void](Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $scalarLocalHome -IgnoreEnvironment) } catch { $statusThrew = $true }
+        if (-not $statusThrew) { throw 'Status accepted a scalar local override.' }
+        $muteThrew = $false
+        try { [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true) } catch { $muteThrew = $true }
+        if (-not $muteThrew) { throw 'Mute accepted a scalar local override.' }
+    } finally {
+        Remove-Item -LiteralPath $scalarLocal -Force
     }
 
     # 10. OpenCode uninstall removes Fleet attention settings after an unrelated edit.
@@ -306,6 +357,34 @@ try {
     if (-not $reinstallAfter.Contains('attention') -or $reinstallAfter['attention']['volume'] -ne 0.5) {
         throw 'A reinstall reverted the user volume edit.'
     }
+
+    # 10e. A user sound equal to the same key's Fleet sound is restored.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $sameHome = Join-Path $tmpRoot 'same-sound-home'
+    $samePath = Join-Path $sameHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $samePath))
+    '{"attention":{"sounds":{"done":"C:\\Windows\\Media\\Windows Notify System Generic.wav"}}}' | Set-Content -LiteralPath $samePath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $sameHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $sameHome)
+    $sameAfter = Get-Content -LiteralPath $samePath -Raw | ConvertFrom-Json -AsHashtable
+    if (-not $sameAfter.Contains('attention') -or -not $sameAfter['attention'].Contains('sounds') -or
+        [string]$sameAfter['attention']['sounds']['done'] -ine 'C:\Windows\Media\Windows Notify System Generic.wav') {
+        throw 'A same-key user sound was deleted.'
+    }
+
+    # 10f. An empty Fleet-created attention object is removed.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $emptyHome = Join-Path $tmpRoot 'empty-attention-home'
+    $emptyPath = Join-Path $emptyHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $emptyPath))
+    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"}}' | Set-Content -LiteralPath $emptyPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $emptyHome -IgnoreEnvironment)
+    $emptySettings = Get-Content -LiteralPath $emptyPath -Raw | ConvertFrom-Json -AsHashtable
+    $emptySettings['theme']['name'] = 'light'
+    Write-FleetNotifyJson $emptyPath $emptySettings
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $emptyHome)
+    $emptyAfter = Get-Content -LiteralPath $emptyPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($emptyAfter.Contains('attention')) { throw 'An empty attention container remained.' }
 
     # 11. A dry-run mute does not write the local settings file.
     $dryLocal = Join-Path $notifyRoot 'notifications.local.json'

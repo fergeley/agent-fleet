@@ -344,15 +344,29 @@ fi
             throw "Start-Fleet -StatusNotifications failed: $notifyStatus"
         }
         $seedClaude = Join-Path $tmpRoot 'seed-claude'
+        $seedCodex = Join-Path $tmpRoot 'seed-codex'
+        $seedXdg = Join-Path $tmpRoot 'seed-xdg'
         [void][IO.Directory]::CreateDirectory($seedClaude)
+        [void][IO.Directory]::CreateDirectory($seedCodex)
+        [void][IO.Directory]::CreateDirectory((Join-Path $seedXdg 'opencode'))
         '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"FleetNotify.ps1"}]}]}}' | Set-Content -LiteralPath (Join-Path $seedClaude 'settings.json') -NoNewline
+        '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"FleetNotify.ps1"}]}]}}' | Set-Content -LiteralPath (Join-Path $seedCodex 'hooks.json') -NoNewline
+        '{"attention":{"sounds":{"done":"C:\\Windows\\Media\\Windows Notify System Generic.wav"}}}' | Set-Content -LiteralPath (Join-Path $seedXdg 'opencode\cli.json') -NoNewline
         $oldEnvClaude = $env:CLAUDE_CONFIG_DIR
+        $oldEnvCodex = $env:CODEX_HOME
+        $oldEnvXdg = $env:XDG_CONFIG_HOME
         try {
             $env:CLAUDE_CONFIG_DIR = $seedClaude
+            $env:CODEX_HOME = $seedCodex
+            $env:XDG_CONFIG_HOME = $seedXdg
             $isolatedStatus = (& $pwshExe -NoLogo -NoProfile -File (Join-Path $fakeLocal 'AgentFleet/Start-Fleet.ps1') -StatusNotifications -ConfigRoot $notifyConfig -IgnoreEnvironment 2>&1) | Out-String
-            if ($isolatedStatus -notmatch 'Claude hooks: False') { throw '-IgnoreEnvironment read the real Claude config.' }
+            if ($isolatedStatus -notmatch 'Claude hooks: False' -or $isolatedStatus -notmatch 'Codex hooks: False' -or $isolatedStatus -notmatch 'OpenCode hooks: False') {
+                throw '-IgnoreEnvironment read a real client config.'
+            }
         } finally {
             $env:CLAUDE_CONFIG_DIR = $oldEnvClaude
+            $env:CODEX_HOME = $oldEnvCodex
+            $env:XDG_CONFIG_HOME = $oldEnvXdg
         }
     } finally {
         $env:USERPROFILE = $oldProfile; $env:LOCALAPPDATA = $oldLocal; $env:PATH = $oldPath
