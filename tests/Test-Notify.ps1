@@ -298,6 +298,21 @@ try {
         Remove-Item -LiteralPath $scalarLocal -Force
     }
 
+    # 9f. A malformed later config fails before any client is modified.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $partialHome = Join-Path $tmpRoot 'partial-home'
+    $partialClaude = Join-Path $partialHome '.claude/settings.json'
+    $partialCodex = Join-Path $partialHome '.codex/hooks.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $partialClaude))
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $partialCodex))
+    '{"model":"opus"}' | Set-Content -LiteralPath $partialClaude -NoNewline
+    '{bad' | Set-Content -LiteralPath $partialCodex -NoNewline
+    $threw = $false
+    try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $partialHome -IgnoreEnvironment) } catch { $threw = $true }
+    if (-not $threw) { throw 'Install accepted a malformed Codex config.' }
+    if ((Get-Content -LiteralPath $partialClaude -Raw).Trim() -cne '{"model":"opus"}') { throw 'Claude was modified before the malformed Codex config failed.' }
+    if (Test-Path -LiteralPath (Join-Path $notifyRoot 'install.json')) { throw 'A partial install wrote a receipt.' }
+
     # 10. OpenCode uninstall removes Fleet attention settings after an unrelated edit.
     $openHome = Join-Path $tmpRoot 'open-home'
     $openPath = Join-Path $openHome '.config/opencode/cli.json'
@@ -386,6 +401,51 @@ try {
     $emptyAfter = Get-Content -LiteralPath $emptyPath -Raw | ConvertFrom-Json -AsHashtable
     if ($emptyAfter.Contains('attention')) { throw 'An empty attention container remained.' }
 
+    # 10g. A lost receipt reinstall cleans Fleet settings instead of treating them as original.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $lostHome = Join-Path $tmpRoot 'lost-receipt-home'
+    $lostPath = Join-Path $lostHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $lostPath))
+    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"}}' | Set-Content -LiteralPath $lostPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lostHome -IgnoreEnvironment)
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lostHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lostHome)
+    $lostAfter = Get-Content -LiteralPath $lostPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($lostAfter.Contains('attention')) { throw 'A lost-receipt reinstall left Fleet attention settings.' }
+    $lostClaude = Join-Path $lostHome '.claude/settings.json'
+    if ((Test-Path -LiteralPath $lostClaude -PathType Leaf) -and (Get-NotifyHandlerCount $lostClaude 'Stop') -ne 0) {
+        throw 'A lost-receipt reinstall left Fleet Claude hooks.'
+    }
+
+    # 10h. A .. path alias reuses the receipt entry.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $aliasHome = Join-Path $tmpRoot 'alias-home'
+    $aliasPath = Join-Path $aliasHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $aliasPath))
+    '{"attention":{"volume":0.8}}' | Set-Content -LiteralPath $aliasPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $aliasHome -IgnoreEnvironment)
+    $aliasSpelling = Join-Path (Join-Path $aliasHome '..') (Split-Path -Leaf $aliasHome)
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $aliasSpelling -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $aliasHome)
+    $aliasAfter = Get-Content -LiteralPath $aliasPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($aliasAfter.Contains('attention') -and $aliasAfter['attention'].Contains('sounds')) {
+        throw 'A path alias left Fleet OpenCode sounds after uninstall.'
+    }
+
+    # 10i. A different-key Fleet sound with forward slashes is removed.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $slashHome = Join-Path $tmpRoot 'slash-home'
+    $slashPath = Join-Path $slashHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $slashPath))
+    '{"attention":{"sounds":{"done":"C:/Windows/Media/Alarm06.wav"}}}' | Set-Content -LiteralPath $slashPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $slashHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $slashHome)
+    $slashAfter = Get-Content -LiteralPath $slashPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($slashAfter.Contains('attention') -and $slashAfter['attention'].Contains('sounds') -and $slashAfter['attention']['sounds'].Contains('done')) {
+        throw 'A forward-slash Fleet sound remained after uninstall.'
+    }
+
     # 11. A dry-run mute does not write the local settings file.
     $dryLocal = Join-Path $notifyRoot 'notifications.local.json'
     if (Test-Path -LiteralPath $dryLocal) { Remove-Item -LiteralPath $dryLocal -Force }
@@ -450,6 +510,12 @@ try {
         $env:CODEX_HOME = $oldCodex
         $env:XDG_CONFIG_HOME = $oldXdg
     }
+
+    # 12c. A profile manifest supplies the PowerShell path.
+    $profileRoot = Join-Path $tmpRoot 'profile-install'
+    [void][IO.Directory]::CreateDirectory((Join-Path $profileRoot 'profiles/work'))
+    '{"PowerShell":"C:\\profile-pwsh.exe"}' | Set-Content -LiteralPath (Join-Path $profileRoot 'profiles/work/manifest.json') -NoNewline
+    if ((Get-FleetNotifyPowerShellPath $profileRoot 'work') -cne 'C:\profile-pwsh.exe') { throw 'The profile manifest PowerShell path was ignored.' }
 
     # 13. The Fleet error entry resolves.
     & $notify -Client Fleet -Event error -Root $notifyRoot -LogOnly -Force | Out-Null

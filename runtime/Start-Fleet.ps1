@@ -156,6 +156,7 @@ try {
                 throw 'Notification commands need the current runtime. Run agent-fleet -Rollback to select the newer runtime or reinstall Agent Fleet.'
             }
             if ($ConfigRoot) { $notificationArgs.ConfigRoot = $ConfigRoot }
+            if ($Profile) { $notificationArgs.Profile = $Profile }
             if ($IgnoreEnvironment) { $notificationArgs.IgnoreEnvironment = $true }
             if ($DryRun) { $notificationArgs.DryRun = $true }
             & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @notificationArgs

@@ -66,7 +66,7 @@ if ($notificationCommands.Count -eq 1) {
     . (Join-Path $PSScriptRoot 'FleetNotifyInstall.ps1')
     $notifyRoot = Get-FleetNotifyRoot $InstallRoot
     if ($InstallNotifications) {
-        $result = Install-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment -DryRun:$DryRun
+        $result = Install-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -Profile $Profile -IgnoreEnvironment:$IgnoreEnvironment -DryRun:$DryRun
         $result | ConvertTo-Json -Depth 8
         exit 0
     }
