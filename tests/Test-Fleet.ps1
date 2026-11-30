@@ -339,7 +339,7 @@ fi
 
         $notifyConfig = Join-Path $tmpRoot 'notify-home'
         [void][IO.Directory]::CreateDirectory($notifyConfig)
-        $notifyStatus = & $pwshExe -NoLogo -NoProfile -File (Join-Path $fakeLocal 'AgentFleet/Start-Fleet.ps1') -StatusNotifications -ConfigRoot $notifyConfig 2>&1
+        $notifyStatus = & $pwshExe -NoLogo -NoProfile -File (Join-Path $fakeLocal 'AgentFleet/Start-Fleet.ps1') -StatusNotifications -ConfigRoot $notifyConfig -IgnoreEnvironment 2>&1
         if ($LASTEXITCODE -ne 0 -or (($notifyStatus | Out-String) -notmatch 'Notifications: installed=')) {
             throw "Start-Fleet -StatusNotifications failed: $notifyStatus"
         }
@@ -348,7 +348,7 @@ fi
     }
     Write-Output 'PASS: Install-AgentFleet -Init, -ForceTakeover, -ImportManifest, zero-arg reinstall, and -Profile.'
 
-    # 5. Protocol 2 public HTTPS Invoke-FleetUpdate + -Rollback using mocked Invoke-FleetPublicGitHubApi.
+    # 5. Protocol 3 public HTTPS Invoke-FleetUpdate + -Rollback using mocked Invoke-FleetPublicGitHubApi.
     $updRoot = Join-Path $tmpRoot 'upd-install'
     [void][IO.Directory]::CreateDirectory($updRoot)
     [IO.File]::WriteAllText((Join-Path $updRoot 'manifest.json'), (@{ UpdateRepo = 'fergeley/agent-fleet' } | ConvertTo-Json))

@@ -290,7 +290,9 @@ if (-not $ownedInstall) { Write-FleetUpdateJson $receiptPath $receipt }
 New-Item -ItemType Directory -Path $stateTarget -Force | Out-Null
 New-Item -ItemType Directory -Path $commandDirectory -Force | Out-Null
 $receipt.RuntimeDirectory = Publish-FleetGeneration -InstallRoot $installRoot -SourceRoot $sourceRoot -Release $release
-Publish-FleetNotifyFiles -InstallRoot $installRoot -SourceRoot $sourceRoot -Release $release
+if ([int]$release.Protocol -ge 3) {
+    Publish-FleetNotifyFiles -InstallRoot $installRoot -SourceRoot $sourceRoot -Release $release
+}
 foreach ($file in @('FleetUpdate.ps1','Start-Fleet.ps1')) {
     $source = Join-Path $sourceRoot $file
     $target = Join-Path $installRoot $file

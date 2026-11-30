@@ -11,11 +11,13 @@ Unlike heavy Electron or custom-TUI wrappers, Agent Fleet stays out of your way:
 
 Requirements: Windows 10/11, PowerShell 7 (`pwsh`), Windows Terminal (`wt`), Git, and one or more supported CLIs.
 
-One-line verified bootstrapper (fetches the pinned commit and verifies the runtime files' SHA-256 digests against `release.json` before execution):
+One-line bootstrapper (fetches the pinned commit and verifies the files listed in `release.json` by SHA-256 before execution):
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/fergeley/agent-fleet/main/install.ps1))) -Init -AddToPath -EnableStartup
 ```
+
+`Start-Fleet.ps1`, `FleetUpdate.ps1`, and `Install-AgentFleet.ps1` come from the same pinned commit but are not in the `release.json` digest list.
 
 Or install from a local clone:
 

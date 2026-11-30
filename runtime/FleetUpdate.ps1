@@ -424,7 +424,9 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
             }
             Assert-FleetReleaseFiles $download $release
             $relative = Publish-FleetGeneration $InstallRoot $download $release
-            Publish-FleetNotifyFiles -InstallRoot $InstallRoot -SourceRoot $download -Release $release
+            if ([int]$release.Protocol -ge 3) {
+                Publish-FleetNotifyFiles -InstallRoot $InstallRoot -SourceRoot $download -Release $release
+            }
             $previousRuntime = [ordered]@{
                 UpdateProtocol = $receipt.UpdateProtocol
                 RuntimeDirectory = $receipt.RuntimeDirectory

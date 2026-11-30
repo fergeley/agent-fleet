@@ -173,6 +173,19 @@ try {
     if (-not (Test-Path -LiteralPath $missingClaude -PathType Leaf)) { throw 'A missing backup deleted the settings file.' }
     if ((Get-NotifyHandlerCount $missingClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a missing-backup uninstall.' }
 
+    # 9a. A corrupt backup is not copied over the live settings.
+    $corruptHome = Join-Path $tmpRoot 'corrupt-backup-home'
+    $corruptClaude = Join-Path $corruptHome '.claude/settings.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $corruptClaude))
+    '{"model":"opus"}' | Set-Content -LiteralPath $corruptClaude -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $corruptHome -IgnoreEnvironment)
+    $corruptReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
+    $corruptEntry = @($corruptReceipt['Files'] | Where-Object { $_.Client -eq 'Claude' })[0]
+    '{' | Set-Content -LiteralPath ([string]$corruptEntry['Backup']) -NoNewline
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $corruptHome)
+    if ((Get-Content -LiteralPath $corruptClaude -Raw).Trim() -eq '{') { throw 'A corrupt backup replaced the live settings.' }
+    if ((Get-NotifyHandlerCount $corruptClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a corrupt-backup uninstall.' }
+
     # 9b. Uninstall does not throw when hooks is null.
     $nullHome = Join-Path $tmpRoot 'null-hooks-home'
     $nullClaude = Join-Path $nullHome '.claude/settings.json'
@@ -199,6 +212,21 @@ try {
         Move-Item -LiteralPath $matrixOff -Destination $matrixPath
     }
 
+    # 9d. A malformed local override fails before any config is modified.
+    $badLocal = Join-Path $notifyRoot 'notifications.local.json'
+    $badHome = Join-Path $tmpRoot 'bad-local-home'
+    $badClaude = Join-Path $badHome '.claude/settings.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $badClaude))
+    '{bad json' | Set-Content -LiteralPath $badLocal -NoNewline
+    try {
+        $threw = $false
+        try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $badHome -IgnoreEnvironment) } catch { $threw = $true }
+        if (-not $threw) { throw 'Install accepted a malformed local override.' }
+        if (Test-Path -LiteralPath $badClaude) { throw 'Install modified a config before validating the local override.' }
+    } finally {
+        Remove-Item -LiteralPath $badLocal -Force
+    }
+
     # 10. OpenCode uninstall removes Fleet attention settings after an unrelated edit.
     $openHome = Join-Path $tmpRoot 'open-home'
     $openPath = Join-Path $openHome '.config/opencode/cli.json'
@@ -207,11 +235,12 @@ try {
     [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $openHome -IgnoreEnvironment)
     $openSettings = Get-Content -LiteralPath $openPath -Raw | ConvertFrom-Json -AsHashtable
     $openSettings['theme']['name'] = 'light'
+    $openSettings['attention']['volume'] = 0.5
     Write-FleetNotifyJson $openPath $openSettings
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $openHome)
     $openAfter = Get-Content -LiteralPath $openPath -Raw | ConvertFrom-Json -AsHashtable
     if ($openAfter['theme']['name'] -cne 'light') { throw 'The OpenCode edit was lost.' }
-    if (-not $openAfter.Contains('attention') -or $openAfter['attention']['volume'] -ne 0.9) { throw 'The user OpenCode attention settings were lost.' }
+    if (-not $openAfter.Contains('attention') -or $openAfter['attention']['volume'] -ne 0.5) { throw 'The post-install OpenCode volume edit was lost.' }
     if ($openAfter['attention'].Contains('sounds')) { throw 'The Fleet OpenCode sounds remained after uninstall.' }
 
     # 11. A dry-run mute does not write the local settings file.
@@ -220,7 +249,7 @@ try {
     $dryResult = Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -DryRun
     if ($dryResult.Result -cne 'planned' -or (Test-Path -LiteralPath $dryLocal)) { throw 'A dry-run mute wrote the local settings file.' }
 
-    # 12. The path helpers honor config-directory variables, and -ConfigRoot wins.
+    # 12. The path helpers honor config-directory variables; -ConfigRoot is the fallback home.
     $envHome = Join-Path $tmpRoot 'env-home'
     $claudeEnv = Join-Path $tmpRoot 'claude-env'
     $codexEnv = Join-Path $tmpRoot 'codex-env'

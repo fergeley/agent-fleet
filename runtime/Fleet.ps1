@@ -42,6 +42,7 @@ param(
     [switch]$UnmuteNotifications,
     [switch]$ProbeNotifications,
     [string]$ConfigRoot = '',
+    [switch]$IgnoreEnvironment,
     [string]$InstallRoot = $PSScriptRoot
 )
 
@@ -65,7 +66,7 @@ if ($notificationCommands.Count -eq 1) {
     . (Join-Path $PSScriptRoot 'FleetNotifyInstall.ps1')
     $notifyRoot = Get-FleetNotifyRoot $InstallRoot
     if ($InstallNotifications) {
-        $result = Install-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -DryRun:$DryRun
+        $result = Install-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment -DryRun:$DryRun
         $result | ConvertTo-Json -Depth 8
         exit 0
     }
@@ -80,7 +81,7 @@ if ($notificationCommands.Count -eq 1) {
         exit 0
     }
     if ($StatusNotifications) {
-        $notificationStatus = Get-FleetNotifyStatus -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot
+        $notificationStatus = Get-FleetNotifyStatus -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment
         Write-Output "Notifications: installed=$($notificationStatus.Installed), muted=$($notificationStatus.Muted), root=$($notificationStatus.Root)"
         foreach ($name in @('Claude', 'Codex', 'Antigravity', 'OpenCode')) {
             Write-Output "  $name hooks: $($notificationStatus.Hooks.$name)"
@@ -231,7 +232,8 @@ $outcome | ConvertTo-Json -Depth 8
 if ($outcome.Result -in @('partial', 'error')) {
     try {
         $notifyScript = Join-Path $InstallRoot 'notifications/FleetNotify.ps1'
-        if (Test-Path -LiteralPath $notifyScript -PathType Leaf) {
+        $notifyReceipt = Join-Path $InstallRoot 'notifications/install.json'
+        if ((Test-Path -LiteralPath $notifyScript -PathType Leaf) -and (Test-Path -LiteralPath $notifyReceipt -PathType Leaf)) {
             & $notifyScript -Client Fleet -Event error -Message (Format-FleetLaunchNotice $outcome $Profile) -Root (Join-Path $InstallRoot 'notifications') | Out-Null
         }
     } catch { }

@@ -46,7 +46,8 @@ param(
     [switch]$MuteNotifications,
     [switch]$UnmuteNotifications,
     [switch]$ProbeNotifications,
-    [string]$ConfigRoot = ''
+    [string]$ConfigRoot = '',
+    [switch]$IgnoreEnvironment
 )
 
 $ErrorActionPreference = 'Stop'
@@ -151,7 +152,11 @@ try {
         if ($UnmuteNotifications) { $notificationArgs.UnmuteNotifications = $true }
         if ($ProbeNotifications) { $notificationArgs.ProbeNotifications = $true }
         if ($notificationArgs.Count -gt 0) {
+            if ([int]$receipt.UpdateProtocol -lt 3) {
+                throw 'Notification commands need the current runtime. Run agent-fleet -Rollback to select the newer runtime or reinstall Agent Fleet.'
+            }
             if ($ConfigRoot) { $notificationArgs.ConfigRoot = $ConfigRoot }
+            if ($IgnoreEnvironment) { $notificationArgs.IgnoreEnvironment = $true }
             if ($DryRun) { $notificationArgs.DryRun = $true }
             & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @notificationArgs
             exit $LASTEXITCODE

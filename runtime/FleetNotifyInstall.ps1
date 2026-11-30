@@ -4,6 +4,8 @@ function Get-FleetNotifyRoot([string]$InstallRoot) {
     Join-Path $InstallRoot 'notifications'
 }
 
+# ConfigRoot is the base home for clients without a config-directory variable.
+# CLAUDE_CONFIG_DIR, CODEX_HOME, and XDG_CONFIG_HOME override it, matching each client's own resolution.
 function Get-FleetNotifyClaudePath([string]$ConfigRoot, [switch]$IgnoreEnvironment) {
     if (-not $IgnoreEnvironment) {
         $base = [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'Process')
@@ -267,6 +269,8 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
     $matrixPath = Join-Path $root 'notifications.json'
     $matrix = Read-FleetNotifyJson $matrixPath
     if ($null -eq $matrix -or -not $matrix.Contains('OpenCode')) { throw 'The notification matrix is missing the OpenCode entry.' }
+    $localPath = Join-Path $root 'notifications.local.json'
+    if (Test-Path -LiteralPath $localPath -PathType Leaf) { [void](Read-FleetNotifyJson $localPath) }
     $targets = @(
         [pscustomobject]@{ Name = 'Claude'; Path = (Get-FleetNotifyClaudePath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) }
         [pscustomobject]@{ Name = 'Codex'; Path = (Get-FleetNotifyCodexPath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) }
@@ -308,12 +312,20 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
             'Antigravity' { [void](Install-FleetNotifyAntigravity $target.Path $powerShell $wrapper -DryRun:$DryRun) }
             'OpenCode' { [void](Install-FleetNotifyOpenCode $target.Path $root -DryRun:$DryRun) }
         }
+        $installedAttention = $null
+        if ($target.Name -eq 'OpenCode') {
+            $installedSettings = Read-FleetNotifyJson $target.Path
+            if ($null -ne $installedSettings -and $installedSettings.Contains('attention') -and $installedSettings['attention'] -is [System.Collections.IDictionary]) {
+                $installedAttention = $installedSettings['attention']
+            }
+        }
         $files.Add([ordered]@{
             Client = $target.Name
             Path = $target.Path
             Backup = $backup
             Changed = $changed
             OriginalAttention = $originalAttention
+            InstalledAttention = $installedAttention
             Hash = if ($DryRun) { '' } else { Get-FleetNotifyFileHash $target.Path }
         })
     }
@@ -326,23 +338,31 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
     [pscustomobject]@{ Result = if ($DryRun) { 'planned' } else { 'installed' }; Files = $files.ToArray() }
 }
 
-function Remove-FleetNotifyOpenCodeSettings([string]$Path, $OriginalAttention, [switch]$DryRun) {
+function Remove-FleetNotifyOpenCodeSettings([string]$Path, $OriginalAttention, $InstalledAttention, [switch]$DryRun) {
     $settings = Read-FleetNotifyJson $Path
     if ($null -eq $settings -or -not $settings.Contains('attention') -or $settings['attention'] -isnot [System.Collections.IDictionary]) { return $false }
     $attention = $settings['attention']
-    if ($OriginalAttention -is [System.Collections.IDictionary]) {
-        foreach ($key in @('enabled', 'notifications', 'sound', 'volume')) {
-            if ($OriginalAttention.Contains($key)) { $attention[$key] = $OriginalAttention[$key] } else { $attention.Remove($key) }
-        }
-        $originalSounds = if ($OriginalAttention.Contains('sounds') -and $OriginalAttention['sounds'] -is [System.Collections.IDictionary]) { $OriginalAttention['sounds'] } else { [ordered]@{} }
-        $sounds = if ($attention.Contains('sounds') -and $attention['sounds'] -is [System.Collections.IDictionary]) { $attention['sounds'] } else { [ordered]@{} }
-        foreach ($key in @('done', 'permission', 'question', 'error', 'subagent_done')) {
-            if ($originalSounds.Contains($key)) { $sounds[$key] = $originalSounds[$key] } else { $sounds.Remove($key) }
-        }
-        if ($sounds.Count -gt 0) { $attention['sounds'] = $sounds } else { $attention.Remove('sounds') }
-    } else {
-        $settings.Remove('attention')
+    $original = if ($OriginalAttention -is [System.Collections.IDictionary]) { $OriginalAttention } else { [ordered]@{} }
+    $installed = if ($InstalledAttention -is [System.Collections.IDictionary]) { $InstalledAttention } else { [ordered]@{} }
+    foreach ($key in @('enabled', 'notifications', 'sound', 'volume')) {
+        if (-not $installed.Contains($key) -or -not $attention.Contains($key)) { continue }
+        if ([string]$attention[$key] -cne [string]$installed[$key]) { continue }
+        if ($original.Contains($key)) { $attention[$key] = $original[$key] } else { $attention.Remove($key) }
     }
+    $installedSounds = if ($installed.Contains('sounds') -and $installed['sounds'] -is [System.Collections.IDictionary]) { $installed['sounds'] } else { [ordered]@{} }
+    $originalSounds = if ($original.Contains('sounds') -and $original['sounds'] -is [System.Collections.IDictionary]) { $original['sounds'] } else { [ordered]@{} }
+    $sounds = if ($attention.Contains('sounds') -and $attention['sounds'] -is [System.Collections.IDictionary]) { $attention['sounds'] } else { [ordered]@{} }
+    foreach ($key in @('done', 'permission', 'question', 'error', 'subagent_done')) {
+        if (-not $installedSounds.Contains($key) -or -not $sounds.Contains($key)) { continue }
+        if ([string]$sounds[$key] -cne [string]$installedSounds[$key]) { continue }
+        if ($originalSounds.Contains($key) -and [string]$originalSounds[$key] -notmatch '\\Media\\') { $sounds[$key] = $originalSounds[$key] }
+        else { $sounds.Remove($key) }
+    }
+    # Do not leave a Fleet sound path behind, even if it was in the original file.
+    foreach ($key in @($sounds.Keys)) {
+        if ([string]$sounds[$key] -match '\\Media\\') { $sounds.Remove($key) }
+    }
+    if ($sounds.Count -gt 0) { $attention['sounds'] = $sounds } else { $attention.Remove('sounds') }
     if (-not $DryRun) { Write-FleetNotifyJson $Path $settings }
     return $true
 }
@@ -385,8 +405,15 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
         $changed = [bool]$file['Changed']
         $currentHash = Get-FleetNotifyFileHash $path
         $backupExists = -not [string]::IsNullOrWhiteSpace($backup) -and (Test-Path -LiteralPath $backup -PathType Leaf)
+        $backupValid = $true
+        if (-not [string]::IsNullOrWhiteSpace($backup) -and $backupExists) {
+            try {
+                $backupData = Read-FleetNotifyJson $backup
+                if ($null -eq $backupData) { $backupValid = $false }
+            } catch { $backupValid = $false }
+        }
         $restore = $currentHash -eq $installedHash -and -not $changed -and ([string]::IsNullOrWhiteSpace($backup) -or $backupExists)
-        if ($restore -and -not [string]::IsNullOrWhiteSpace($backup) -and (Test-FleetNotifyFileHasFleetHooks $backup ([string]$file['Client']))) {
+        if ($restore -and (-not $backupValid -or (Test-FleetNotifyFileHasFleetHooks $backup ([string]$file['Client'])))) {
             $restore = $false
         }
         if ($restore) {
@@ -413,7 +440,10 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
                 if ($null -ne $settings -and $settings.Contains('hooks') -and $settings['hooks'] -is [System.Collections.IDictionary]) {
                     $hooks = $settings['hooks']
                     foreach ($event in @('Stop', 'Notification', 'StopFailure')) {
-                        if ($hooks.Contains($event)) { $hooks[$event] = @(Remove-FleetNotifyHandlers $hooks[$event]) }
+                        if ($hooks.Contains($event)) {
+                            $hooks[$event] = @(Remove-FleetNotifyHandlers $hooks[$event])
+                            if (@($hooks[$event]).Count -eq 0) { $hooks.Remove($event) }
+                        }
                     }
                     if (-not $DryRun) { Write-FleetNotifyJson $path $settings }
                 }
@@ -424,7 +454,10 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
                 if ($null -ne $settings -and $settings.Contains('hooks') -and $settings['hooks'] -is [System.Collections.IDictionary]) {
                     $hooks = $settings['hooks']
                     foreach ($event in @('Stop', 'PermissionRequest')) {
-                        if ($hooks.Contains($event)) { $hooks[$event] = @(Remove-FleetNotifyHandlers $hooks[$event]) }
+                        if ($hooks.Contains($event)) {
+                            $hooks[$event] = @(Remove-FleetNotifyHandlers $hooks[$event])
+                            if (@($hooks[$event]).Count -eq 0) { $hooks.Remove($event) }
+                        }
                     }
                     if (-not $DryRun) { Write-FleetNotifyJson $path $settings }
                 }
@@ -439,7 +472,7 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
                 $results.Add([pscustomobject]@{ Path = $path; Result = $removed })
             }
             'OpenCode' {
-                if (Remove-FleetNotifyOpenCodeSettings $path $file['OriginalAttention'] -DryRun:$DryRun) {
+                if (Remove-FleetNotifyOpenCodeSettings $path $file['OriginalAttention'] $file['InstalledAttention'] -DryRun:$DryRun) {
                     $results.Add([pscustomobject]@{ Path = $path; Result = $removed })
                 } else {
                     $results.Add([pscustomobject]@{ Path = $path; Result = 'kept-changed' })
@@ -471,10 +504,7 @@ function Get-FleetNotifyStatus([string]$InstallRoot, [string]$ConfigRoot = '', [
     $hooks.Codex = Test-FleetNotifySettings (Get-FleetNotifyCodexPath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) @('Stop', 'PermissionRequest')
     $antigravity = Read-FleetNotifyJson (Get-FleetNotifyAntigravityPath $ConfigRoot)
     if ($null -ne $antigravity) { $hooks.Antigravity = $antigravity.Contains('fleet-notify') }
-    $openCode = Read-FleetNotifyJson (Get-FleetNotifyOpenCodePath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment)
-    if ($null -ne $openCode -and $openCode.Contains('attention') -and $openCode['attention'] -is [System.Collections.IDictionary]) {
-        $hooks.OpenCode = [bool]$openCode['attention']['enabled']
-    }
+    $hooks.OpenCode = Test-FleetNotifyFileHasFleetHooks (Get-FleetNotifyOpenCodePath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) 'OpenCode'
     $log = @()
     $logPath = Join-Path $root 'notify.log'
     if (Test-Path -LiteralPath $logPath -PathType Leaf) { $log = @(Get-Content -LiteralPath $logPath -Tail 20) }
