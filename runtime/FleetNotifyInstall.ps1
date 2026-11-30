@@ -722,12 +722,30 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
     }
     $receiptPath = Join-Path $root 'install.json'
     $receipt = Read-FleetNotifyJson $receiptPath
-    if ($null -eq $receipt) {
+    $history = Read-FleetNotifyHistory $root
+    $receiptFiles = @()
+    if ($null -ne $receipt -and $receipt['Files'] -is [Array]) {
+        $receiptFiles = @($receipt['Files'])
+    } else {
+        foreach ($key in @($history.Files.Keys)) {
+            $entry = $history.Files[$key]
+            if ($entry -isnot [System.Collections.IDictionary]) { continue }
+            $receiptFiles += [ordered]@{
+                Client = [string]$entry['Client']
+                Path = [string]$key
+                Backup = ''
+                Changed = $true
+                Hash = ''
+                OriginalAttention = $entry['OriginalAttention']
+                InstalledAttention = $entry['InstalledAttention']
+            }
+        }
+    }
+    if (@($receiptFiles).Count -eq 0) {
         return [pscustomobject]@{ Result = 'not-installed'; Files = @() }
     }
-    $history = Read-FleetNotifyHistory $root
     $results = [Collections.Generic.List[object]]::new()
-    foreach ($file in @($receipt['Files'])) {
+    foreach ($file in $receiptFiles) {
         $path = [string]$file['Path']
         $pathKey = ConvertTo-FleetNotifyPathKey $path
         $backup = [string]$file['Backup']
@@ -932,6 +950,24 @@ function Get-FleetNotifyOpenCodeEntry([string]$InstallRoot, [string]$PreferredPa
             if ($entry -is [System.Collections.IDictionary] -and [string]$entry['Client'] -ceq 'OpenCode') { $entries.Add($entry) }
         }
     }
+    $preferredKey = if ([string]::IsNullOrWhiteSpace($PreferredPath)) { '' } else { ConvertTo-FleetNotifyPathKey $PreferredPath }
+    if (-not [string]::IsNullOrWhiteSpace($preferredKey)) {
+        foreach ($entry in $entries) {
+            if ((ConvertTo-FleetNotifyPathKey ([string]$entry['Path'])) -ieq $preferredKey) { return $entry }
+        }
+        $history = Read-FleetNotifyHistory $root
+        if ($history.Files.ContainsKey($preferredKey)) {
+            $historyEntry = $history.Files[$preferredKey]
+            if ($historyEntry -is [System.Collections.IDictionary]) {
+                return [ordered]@{
+                    Path = $preferredKey
+                    Client = 'OpenCode'
+                    OriginalAttention = $historyEntry['OriginalAttention']
+                    InstalledAttention = $historyEntry['InstalledAttention']
+                }
+            }
+        }
+    }
     if ($entries.Count -eq 0) {
         $history = Read-FleetNotifyHistory $root
         foreach ($key in @($history.Files.Keys)) {
@@ -947,8 +983,7 @@ function Get-FleetNotifyOpenCodeEntry([string]$InstallRoot, [string]$PreferredPa
         }
     }
     if ($entries.Count -eq 0) { return $null }
-    if (-not [string]::IsNullOrWhiteSpace($PreferredPath)) {
-        $preferredKey = ConvertTo-FleetNotifyPathKey $PreferredPath
+    if (-not [string]::IsNullOrWhiteSpace($preferredKey)) {
         foreach ($entry in $entries) {
             if ((ConvertTo-FleetNotifyPathKey ([string]$entry['Path'])) -ieq $preferredKey) { return $entry }
         }

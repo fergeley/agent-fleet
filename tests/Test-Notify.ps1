@@ -926,6 +926,38 @@ try {
     }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
 
+    # 15j. A lost receipt plus a moved config root restores the old file and mutes the new one.
+    $lostMoveA = Join-Path $tmpRoot 'lost-move-a'
+    $lostMoveB = Join-Path $tmpRoot 'lost-move-b'
+    $lostMovePathA = Join-Path $lostMoveA '.config/opencode/cli.json'
+    $lostMovePathB = Join-Path $lostMoveB '.config/opencode/cli.json'
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lostMoveA -IgnoreEnvironment)
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -ConfigRoot $lostMoveA -IgnoreEnvironment)
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lostMoveB -IgnoreEnvironment)
+    $lostMoveAfterA = Get-Content -LiteralPath $lostMovePathA -Raw | ConvertFrom-Json -AsHashtable
+    $lostMoveAfterB = Get-Content -LiteralPath $lostMovePathB -Raw | ConvertFrom-Json -AsHashtable
+    if (-not [bool]$lostMoveAfterA['attention']['sound']) { throw 'A lost receipt and moved root left the old OpenCode file muted.' }
+    if ([bool]$lostMoveAfterB['attention']['sound']) { throw 'A lost receipt and moved root left the new OpenCode file unmuted.' }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
+    # 15k. Uninstall with a lost receipt uses history to remove Fleet state.
+    $historyHome = Join-Path $tmpRoot 'history-uninstall-home'
+    $historyClaude = Join-Path $historyHome '.claude/settings.json'
+    $historyOpencode = Join-Path $historyHome '.config/opencode/cli.json'
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $historyHome -IgnoreEnvironment)
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $historyResult = Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $historyHome -IgnoreEnvironment
+    if ($historyResult.Result -cne 'uninstalled') { throw "A history-only uninstall returned $($historyResult.Result)." }
+    if ((Get-NotifyHandlerCount $historyClaude 'Stop') -ne 0) { throw 'A history-only uninstall left a Claude hook.' }
+    if (Test-Path -LiteralPath $historyOpencode -PathType Leaf) {
+        $historyOpen = Get-Content -LiteralPath $historyOpencode -Raw | ConvertFrom-Json -AsHashtable
+        if ($historyOpen.Contains('attention') -and $historyOpen['attention'].Contains('sounds')) {
+            throw 'A history-only uninstall left OpenCode sounds.'
+        }
+    }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
     # 16. Claude Watch hooks are reported as a conflict instead of being removed.
     $conflictHome = Join-Path $tmpRoot 'conflict-home'
     $conflictClaude = Join-Path $conflictHome '.claude/settings.json'
