@@ -763,6 +763,12 @@ try {
     $coalesceLog = @(Read-NotifyLog (Join-Path $coalesceRoot 'notify.log'))
     if ($coalesceLog[0].result -cne 'played') { throw "The first coalesced event was not played: $($coalesceLog[0].result)" }
     if ($coalesceLog[1].result -cne 'skipped-coalesce') { throw "The second coalesced event was not skipped: $($coalesceLog[1].result)" }
+    '{"Focus":{"attention":"always"},"Coalesce":{"attention":2}}' | Set-Content -LiteralPath (Join-Path $coalesceRoot 'notifications.local.json') -NoNewline
+    & (Join-Path $coalesceRoot 'FleetNotify.ps1') -Client Claude -Event permission -Root $coalesceRoot -Force | Out-Null
+    & (Join-Path $coalesceRoot 'FleetNotify.ps1') -Client Claude -Event permission -Root $coalesceRoot | Out-Null
+    $fallbackLog = @(Read-NotifyLog (Join-Path $coalesceRoot 'notify.log'))
+    if ($fallbackLog[-2].result -cne 'played') { throw 'The attention coalesce fallback did not play the first permission.' }
+    if ($fallbackLog[-1].result -cne 'skipped-coalesce') { throw 'The attention coalesce fallback did not skip the second permission.' }
 
     Write-Output 'PASS: notification sounds, event-first motifs, mute, installer merge, idempotence, uninstall, toast safety, config variables, Antigravity decisions, OpenCode mute, conflicts, and coalescing.'
 } finally {

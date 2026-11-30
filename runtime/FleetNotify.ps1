@@ -355,20 +355,36 @@ function Resolve-FleetNotifySound($Config, $Local, [string]$ClientName, [string]
 }
 
 function Get-FleetNotifyFocusPolicy($Config, $Local, [string]$EventName) {
+    $eventNames = switch ($EventName) {
+        'permission' { @('permission', 'attention') }
+        'question' { @('question', 'attention') }
+        'subagent_done' { @('subagent_done', 'done') }
+        default { @($EventName) }
+    }
     foreach ($node in @($Local, $Config)) {
         $focus = Get-FleetNotifyProperty $node 'Focus'
         if ($focus -isnot [System.Collections.IDictionary]) { continue }
-        $value = [string](Get-FleetNotifyProperty $focus $EventName)
-        if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+        foreach ($name in $eventNames) {
+            $value = [string](Get-FleetNotifyProperty $focus $name)
+            if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+        }
     }
     'always'
 }
 
 function Get-FleetNotifyCoalesceSeconds($Config, $Local, [string]$EventName) {
+    $eventNames = switch ($EventName) {
+        'permission' { @('permission', 'attention') }
+        'question' { @('question', 'attention') }
+        'subagent_done' { @('subagent_done', 'done') }
+        default { @($EventName) }
+    }
     foreach ($node in @($Local, $Config)) {
         $coalesce = Get-FleetNotifyProperty $node 'Coalesce'
-        if ($coalesce -isnot [System.Collections.IDictionary] -or -not $coalesce.Contains($EventName)) { continue }
-        return [double]$coalesce[$EventName]
+        if ($coalesce -isnot [System.Collections.IDictionary]) { continue }
+        foreach ($name in $eventNames) {
+            if ($coalesce.Contains($name)) { return [double]$coalesce[$name] }
+        }
     }
     0
 }
