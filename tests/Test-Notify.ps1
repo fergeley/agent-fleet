@@ -146,6 +146,14 @@ try {
         Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
     }
 
+    # 4d. A single user sound equal to a Fleet default is not reported as installed.
+    $singleHome = Join-Path $tmpRoot 'single-status-home'
+    $singlePath = Join-Path $singleHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $singlePath))
+    '{"attention":{"sounds":{"done":"C:\\Windows\\Media\\Windows Notify System Generic.wav"}}}' | Set-Content -LiteralPath $singlePath -NoNewline
+    $singleStatus = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $singleHome -IgnoreEnvironment
+    if ($singleStatus.Hooks.OpenCode) { throw 'A single user sound was reported as an installed Fleet hook.' }
+
     # 5. The Antigravity wrapper returns the decision that each hook expects.
     $payload = '{"error":"boom","workspacePaths":["C:\\work\\job-3"]}'
     $stopOutput = $payload | powershell.exe -NoLogo -NoProfile -File $wrapper -Event done -Root $notifyRoot -LogOnly
@@ -313,6 +321,26 @@ try {
     if ((Get-Content -LiteralPath $partialClaude -Raw).Trim() -cne '{"model":"opus"}') { throw 'Claude was modified before the malformed Codex config failed.' }
     if (Test-Path -LiteralPath (Join-Path $notifyRoot 'install.json')) { throw 'A partial install wrote a receipt.' }
 
+    # 9g. A locked later config fails before any client is modified.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $lockedHome = Join-Path $tmpRoot 'locked-home'
+    $lockedClaude = Join-Path $lockedHome '.claude/settings.json'
+    $lockedCodex = Join-Path $lockedHome '.codex/hooks.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $lockedClaude))
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $lockedCodex))
+    '{"model":"opus"}' | Set-Content -LiteralPath $lockedClaude -NoNewline
+    '{"hooks":{}}' | Set-Content -LiteralPath $lockedCodex -NoNewline
+    $lockStream = [IO.File]::Open($lockedCodex, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $threw = $false
+        try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lockedHome -IgnoreEnvironment) } catch { $threw = $true }
+        if (-not $threw) { throw 'Install accepted a locked Codex config.' }
+        if ((Get-Content -LiteralPath $lockedClaude -Raw).Trim() -cne '{"model":"opus"}') { throw 'Claude was modified before the locked Codex config failed.' }
+        if (Test-Path -LiteralPath (Join-Path $notifyRoot 'install.json')) { throw 'A locked-config install wrote a receipt.' }
+    } finally {
+        $lockStream.Dispose()
+    }
+
     # 10. OpenCode uninstall removes Fleet attention settings after an unrelated edit.
     $openHome = Join-Path $tmpRoot 'open-home'
     $openPath = Join-Path $openHome '.config/opencode/cli.json'
@@ -418,6 +446,28 @@ try {
         throw 'A lost-receipt reinstall left Fleet Claude hooks.'
     }
 
+    # 10j. A lost receipt with a removed local override still cleans the old Fleet state.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $oldOverride = Join-Path $notifyRoot 'notifications.local.json'
+    '{"OpenCode":{"done":"C:\\sounds\\done.wav","attention":"C:\\sounds\\ask.wav","error":"C:\\sounds\\err.wav"}}' | Set-Content -LiteralPath $oldOverride -NoNewline
+    $oldHome = Join-Path $tmpRoot 'old-override-home'
+    $oldPath = Join-Path $oldHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $oldPath))
+    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"}}' | Set-Content -LiteralPath $oldPath -NoNewline
+    try {
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $oldHome -IgnoreEnvironment)
+        Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force
+        Remove-Item -LiteralPath $oldOverride -Force
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $oldHome -IgnoreEnvironment)
+        [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $oldHome)
+    } finally {
+        if (Test-Path -LiteralPath $oldOverride) { Remove-Item -LiteralPath $oldOverride -Force }
+    }
+    $oldAfter = Get-Content -LiteralPath $oldPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($oldAfter.Contains('attention') -and $oldAfter['attention'].Contains('sounds')) {
+        throw 'A lost-receipt override install left Fleet OpenCode sounds.'
+    }
+
     # 10h. A .. path alias reuses the receipt entry.
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
     $aliasHome = Join-Path $tmpRoot 'alias-home'
@@ -431,6 +481,29 @@ try {
     $aliasAfter = Get-Content -LiteralPath $aliasPath -Raw | ConvertFrom-Json -AsHashtable
     if ($aliasAfter.Contains('attention') -and $aliasAfter['attention'].Contains('sounds')) {
         throw 'A path alias left Fleet OpenCode sounds after uninstall.'
+    }
+
+    # 10k. A junction alias reuses the receipt entry.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $realHome = Join-Path $tmpRoot 'real-home'
+    $realPath = Join-Path $realHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $realPath))
+    '{"attention":{"volume":0.9}}' | Set-Content -LiteralPath $realPath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $realHome -IgnoreEnvironment)
+    $linkHome = Join-Path $tmpRoot 'link-home'
+    New-Item -ItemType Junction -Path $linkHome -Target $realHome | Out-Null
+    try {
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $linkHome -IgnoreEnvironment)
+        [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $realHome)
+        $realAfter = Get-Content -LiteralPath $realPath -Raw | ConvertFrom-Json -AsHashtable
+        if ($realAfter.Contains('attention') -and $realAfter['attention'].Contains('sounds')) {
+            throw 'A junction alias left Fleet OpenCode sounds after uninstall.'
+        }
+        if (-not $realAfter.Contains('attention') -or $realAfter['attention']['volume'] -ne 0.9) {
+            throw 'A junction alias lost the user OpenCode volume.'
+        }
+    } finally {
+        try { [IO.Directory]::Delete($linkHome) } catch { }
     }
 
     # 10i. A different-key Fleet sound with forward slashes is removed.

@@ -1,5 +1,37 @@
 $ErrorActionPreference = 'Stop'
 
+if (-not ('FleetNotifyPath' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FleetNotifyPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFinalPathNameByHandleW(IntPtr file, StringBuilder path, uint size, uint flags);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    public static string FinalPath(string path) {
+        IntPtr handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) return null;
+        try {
+            var builder = new StringBuilder(2048);
+            uint length = GetFinalPathNameByHandleW(handle, builder, (uint)builder.Capacity, 0);
+            if (length == 0 || length >= builder.Capacity) return null;
+            string text = builder.ToString();
+            if (text.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) return @"\\" + text.Substring(8);
+            if (text.StartsWith(@"\\?\", StringComparison.Ordinal)) return text.Substring(4);
+            return text;
+        } finally { CloseHandle(handle); }
+    }
+    public static bool CanReplace(string path) {
+        IntPtr handle = CreateFileW(path, 0x00010000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) return false;
+        CloseHandle(handle);
+        return true;
+    }
+}
+'@
+}
+
 function Get-FleetNotifyRoot([string]$InstallRoot) {
     Join-Path $InstallRoot 'notifications'
 }
@@ -7,8 +39,14 @@ function Get-FleetNotifyRoot([string]$InstallRoot) {
 function ConvertTo-FleetNotifyPathKey([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
     try {
+        if (Test-Path -LiteralPath $Path) {
+            $final = [FleetNotifyPath]::FinalPath($Path)
+            if (-not [string]::IsNullOrWhiteSpace($final)) {
+                return $final.TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar))
+            }
+        }
         $full = [IO.Path]::GetFullPath($Path)
-        return $full.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+        return $full.TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar))
     } catch {
         return $Path.Replace('/', '\')
     }
@@ -264,19 +302,16 @@ function Install-FleetNotifyOpenCode([string]$Path, [string]$NotifyRoot, [switch
     [pscustomobject]@{ Path = $Path; Hooks = @('attention') }
 }
 
-function Test-FleetNotifyOpenCodeFleetState([string]$Path, [string[]]$FleetPaths) {
+function Test-FleetNotifyOpenCodeFleetState([string]$Path) {
     $settings = Read-FleetNotifyJson $Path
     if ($null -eq $settings -or $settings -isnot [System.Collections.IDictionary] -or -not $settings.Contains('attention') -or $settings['attention'] -isnot [System.Collections.IDictionary]) { return $false }
-    $attention = $settings['attention']
-    if (-not $attention.Contains('enabled') -or -not [bool]$attention['enabled']) { return $false }
-    $sounds = $attention['sounds']
+    $sounds = $settings['attention']['sounds']
     if ($sounds -isnot [System.Collections.IDictionary]) { return $false }
-    $fleetKeys = @($FleetPaths | ForEach-Object { ConvertTo-FleetNotifyPathKey $_ })
-    $matches = 0
+    $present = 0
     foreach ($key in @('done', 'permission', 'question', 'error', 'subagent_done')) {
-        if ($sounds.Contains($key) -and $fleetKeys -contains (ConvertTo-FleetNotifyPathKey ([string]$sounds[$key]))) { $matches++ }
+        if ($sounds.Contains($key)) { $present++ }
     }
-    return $matches -ge 3
+    return $present -ge 5
 }
 
 function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = '', [string]$Profile = '', [switch]$IgnoreEnvironment, [switch]$DryRun) {
@@ -335,6 +370,9 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
             if ($null -ne $existingConfig -and $existingConfig -isnot [System.Collections.IDictionary]) {
                 throw "The notification config must be a JSON object: $($target.Path)"
             }
+            if (-not $DryRun -and -not [FleetNotifyPath]::CanReplace($target.Path)) {
+                throw "The notification config cannot be replaced now: $($target.Path)"
+            }
         }
         if (-not $DryRun -and -not [string]::IsNullOrWhiteSpace($targetDirectory)) {
             $probe = Join-Path $targetDirectory ('.fleet-notify-probe-' + [Guid]::NewGuid().ToString('n'))
@@ -359,24 +397,8 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
         } else {
             $backup = if ($DryRun) { $null } else { Backup-FleetNotifyFile $target.Path $backupRoot }
         }
-        $openFleetPaths = @()
-        if ($target.Name -eq 'OpenCode') {
-            $openFleetPaths = @(
-                [Environment]::ExpandEnvironmentVariables([string]$openMatrix['done'])
-                [Environment]::ExpandEnvironmentVariables([string]$openMatrix['attention'])
-                [Environment]::ExpandEnvironmentVariables([string]$openMatrix['error'])
-            )
-            if ($null -ne $localData -and $localData -is [System.Collections.IDictionary] -and
-                $localData.Contains('OpenCode') -and $localData['OpenCode'] -is [System.Collections.IDictionary]) {
-                foreach ($key in @('done', 'attention', 'error')) {
-                    if ($localData['OpenCode'].Contains($key)) {
-                        $openFleetPaths += [Environment]::ExpandEnvironmentVariables([string]$localData['OpenCode'][$key])
-                    }
-                }
-            }
-        }
         $noReceiptContaminated = if ($null -eq $existingEntry) {
-            if ($target.Name -eq 'OpenCode') { Test-FleetNotifyOpenCodeFleetState $target.Path $openFleetPaths }
+            if ($target.Name -eq 'OpenCode') { Test-FleetNotifyOpenCodeFleetState $target.Path }
             else { Test-FleetNotifyFileHasFleetHooks $target.Path $target.Name }
         } else { $false }
         if ($noReceiptContaminated) { $changed = $true }
@@ -656,13 +678,14 @@ function Test-FleetNotifyOpenCodeInstalled([string]$Path, [string]$InstallRoot) 
         }
     }
     if ($null -eq $expected) { return $false }
+    $matches = 0
     foreach ($key in @('done', 'permission', 'question', 'error', 'subagent_done')) {
         if ($expected.Contains($key) -and $sounds.Contains($key) -and
             (ConvertTo-FleetNotifyPathKey ([string]$sounds[$key])) -ieq (ConvertTo-FleetNotifyPathKey ([string]$expected[$key]))) {
-            return $true
+            $matches++
         }
     }
-    return $false
+    return $matches -ge 3
 }
 
 function Get-FleetNotifyStatus([string]$InstallRoot, [string]$ConfigRoot = '', [switch]$IgnoreEnvironment) {
