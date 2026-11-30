@@ -9,5 +9,6 @@ The shorter `fleet` command is an alias.
 - `-Profile <name>` isolates `profiles/<name>/manifest.json`, state, and window identity per workspace.
 - `-Status [-Watch]`, `-NewWorktree`, `-OpenTab`, `-CleanWorktree`, `-Dispatch`, and `-Queue` manage sessions and worktrees safely.
 - `-InstallNotifications` adds optional per-provider sounds. The notifier lives in `%LOCALAPPDATA%\AgentFleet\notifications`; each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`, and a named profile also receives `FLEET_PROFILE`. `-OpenTab` does not receive these variables; `-Dispatch` inherits the calling shell's environment.
+- Maintainers: the notification tests use `-ConfigRoot` and `-IgnoreEnvironment`. `-ConfigRoot` is the base home; `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_CONFIG_HOME` override it.
 - Panes start with your Windows sign-in environment plus the `Env` of their job, not with the variables of the shell that ran Fleet.
 - A pending launch that Fleet 2.1.1 or later recorded before a restart no longer blocks its job. A blocked job names the `-ResetPending` command when that command can clear it.
