@@ -80,7 +80,7 @@ try {
     $antigravityOriginal | Set-Content -LiteralPath $antigravityPath -NoNewline
     $openCodeOriginal | Set-Content -LiteralPath $openCodePath -NoNewline
 
-    $first = Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $configHome
+    $first = Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $configHome -IgnoreEnvironment
     if ($first.Result -cne 'installed') { throw 'The installer did not report installed.' }
     if ((Get-NotifyHandlerCount $claudePath 'Stop') -ne 1) { throw 'Claude Stop was not installed exactly once.' }
     if ((Get-NotifyHandlerCount $claudePath 'Notification') -ne 1) { throw 'Claude Notification was not installed exactly once.' }
@@ -109,11 +109,11 @@ try {
         throw 'OpenCode installer did not preserve the theme or enable attention.'
     }
 
-    $second = Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $configHome
+    $second = Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $configHome -IgnoreEnvironment
     if ((Get-NotifyHandlerCount $claudePath 'Stop') -ne 1) { throw 'The second install duplicated the Claude Stop hook.' }
     if ((Get-NotifyHandlerCount $codexPath 'Stop') -ne 1) { throw 'The second install duplicated the Codex Stop hook.' }
 
-    $status = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $configHome
+    $status = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $configHome -IgnoreEnvironment
     if (-not $status.Installed -or -not $status.Hooks.Claude -or -not $status.Hooks.Codex -or -not $status.Hooks.Antigravity -or -not $status.Hooks.OpenCode) {
         throw 'The status did not report every installed hook.'
     }
@@ -148,11 +148,11 @@ try {
     $editClaude = Join-Path $editHome '.claude/settings.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $editClaude))
     '{"model":"opus"}' | Set-Content -LiteralPath $editClaude -NoNewline
-    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $editHome)
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $editHome -IgnoreEnvironment)
     $edited = Get-Content -LiteralPath $editClaude -Raw | ConvertFrom-Json -AsHashtable
     $edited['hooks']['SessionStart'] = @([ordered]@{ hooks = @([ordered]@{ type = 'command'; command = 'echo user' }) })
     Write-FleetNotifyJson $editClaude $edited
-    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $editHome)
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $editHome -IgnoreEnvironment)
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $editHome)
     $editedAfter = Get-Content -LiteralPath $editClaude -Raw | ConvertFrom-Json -AsHashtable
     if (-not $editedAfter['hooks'].Contains('SessionStart')) { throw 'The user SessionStart hook was lost.' }
@@ -163,7 +163,7 @@ try {
     $missingClaude = Join-Path $missingHome '.claude/settings.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $missingClaude))
     '{"model":"opus"}' | Set-Content -LiteralPath $missingClaude -NoNewline
-    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $missingHome)
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $missingHome -IgnoreEnvironment)
     $missingReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
     foreach ($entry in @($missingReceipt['Files'])) {
         $backup = [string]$entry['Backup']
@@ -178,7 +178,7 @@ try {
     $nullClaude = Join-Path $nullHome '.claude/settings.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $nullClaude))
     '{"model":"opus"}' | Set-Content -LiteralPath $nullClaude -NoNewline
-    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $nullHome)
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $nullHome -IgnoreEnvironment)
     '{"model":"opus","hooks":null}' | Set-Content -LiteralPath $nullClaude -NoNewline
     try { [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $nullHome) } catch { throw "Uninstall threw on null hooks: $($_.Exception.Message)" }
     if ((Get-Content -LiteralPath $nullClaude -Raw).Trim() -cne '{"model":"opus","hooks":null}') { throw 'Null-hooks uninstall changed the file unexpectedly.' }
@@ -192,7 +192,7 @@ try {
     Move-Item -LiteralPath $matrixPath -Destination $matrixOff
     try {
         $threw = $false
-        try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $guardHome) } catch { $threw = $true }
+        try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $guardHome -IgnoreEnvironment) } catch { $threw = $true }
         if (-not $threw) { throw 'Install accepted a missing notification matrix.' }
         if (Test-Path -LiteralPath $guardClaude) { throw 'Install modified a config before validating the matrix.' }
     } finally {
@@ -204,7 +204,7 @@ try {
     $openPath = Join-Path $openHome '.config/opencode/cli.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $openPath))
     '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"},"attention":{"volume":0.9}}' | Set-Content -LiteralPath $openPath -NoNewline
-    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $openHome)
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $openHome -IgnoreEnvironment)
     $openSettings = Get-Content -LiteralPath $openPath -Raw | ConvertFrom-Json -AsHashtable
     $openSettings['theme']['name'] = 'light'
     Write-FleetNotifyJson $openPath $openSettings
@@ -240,8 +240,39 @@ try {
         if ((Get-FleetNotifyCodexPath '') -cne (Join-Path $codexEnv 'hooks.json')) { throw 'CODEX_HOME was ignored.' }
         if ((Get-FleetNotifyOpenCodePath '') -cne (Join-Path $xdgEnv 'opencode/cli.json')) { throw 'XDG_CONFIG_HOME was ignored.' }
         [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $envHome)
-        if (Test-Path -LiteralPath (Join-Path $claudeEnv 'settings.json') -PathType Leaf) { throw '-ConfigRoot did not override CLAUDE_CONFIG_DIR.' }
-        if (-not (Test-Path -LiteralPath (Join-Path $envHome '.claude/settings.json') -PathType Leaf)) { throw '-ConfigRoot was not used.' }
+        if (-not (Test-Path -LiteralPath (Join-Path $claudeEnv 'settings.json') -PathType Leaf)) { throw 'CLAUDE_CONFIG_DIR was ignored by the installer.' }
+        if (-not (Test-Path -LiteralPath (Join-Path $codexEnv 'hooks.json') -PathType Leaf)) { throw 'CODEX_HOME was ignored by the installer.' }
+        if (-not (Test-Path -LiteralPath (Join-Path $xdgEnv 'opencode/cli.json') -PathType Leaf)) { throw 'XDG_CONFIG_HOME was ignored by the installer.' }
+        if (Test-Path -LiteralPath (Join-Path $envHome '.claude/settings.json') -PathType Leaf) { throw 'CLAUDE_CONFIG_DIR did not override the home root.' }
+        if (-not (Test-Path -LiteralPath (Join-Path $envHome '.gemini/config/hooks.json') -PathType Leaf)) { throw 'The Antigravity hook did not use the home root.' }
+    } finally {
+        $env:CLAUDE_CONFIG_DIR = $oldClaude
+        $env:CODEX_HOME = $oldCodex
+        $env:XDG_CONFIG_HOME = $oldXdg
+    }
+
+    # 12b. Changing a config-directory variable keeps the old receipt entry for uninstall.
+    $orphanBase = Join-Path $tmpRoot 'orphan-base'
+    $claudeA = Join-Path $tmpRoot 'claude-a'
+    $claudeB = Join-Path $tmpRoot 'claude-b'
+    $codexA = Join-Path $tmpRoot 'codex-a'
+    $xdgA = Join-Path $tmpRoot 'xdg-a'
+    foreach ($dir in @($orphanBase, $claudeA, $claudeB, $codexA, $xdgA)) { [void][IO.Directory]::CreateDirectory($dir) }
+    $oldClaude = $env:CLAUDE_CONFIG_DIR
+    $oldCodex = $env:CODEX_HOME
+    $oldXdg = $env:XDG_CONFIG_HOME
+    try {
+        $env:CODEX_HOME = $codexA
+        $env:XDG_CONFIG_HOME = $xdgA
+        $env:CLAUDE_CONFIG_DIR = $claudeA
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $orphanBase)
+        $env:CLAUDE_CONFIG_DIR = $claudeB
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $orphanBase)
+        [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $orphanBase)
+        $oldClaudeFile = Join-Path $claudeA 'settings.json'
+        if ((Test-Path -LiteralPath $oldClaudeFile -PathType Leaf) -and (Get-NotifyHandlerCount $oldClaudeFile 'Stop') -ne 0) {
+            throw 'The old Claude config kept Fleet hooks after uninstall.'
+        }
     } finally {
         $env:CLAUDE_CONFIG_DIR = $oldClaude
         $env:CODEX_HOME = $oldCodex

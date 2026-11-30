@@ -4,18 +4,22 @@ function Get-FleetNotifyRoot([string]$InstallRoot) {
     Join-Path $InstallRoot 'notifications'
 }
 
-function Get-FleetNotifyClaudePath([string]$ConfigRoot) {
+function Get-FleetNotifyClaudePath([string]$ConfigRoot, [switch]$IgnoreEnvironment) {
+    if (-not $IgnoreEnvironment) {
+        $base = [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($base)) { return Join-Path $base 'settings.json' }
+    }
     if (-not [string]::IsNullOrWhiteSpace($ConfigRoot)) { return Join-Path $ConfigRoot '.claude/settings.json' }
-    $base = [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'Process')
-    if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude' }
-    Join-Path $base 'settings.json'
+    Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude/settings.json'
 }
 
-function Get-FleetNotifyCodexPath([string]$ConfigRoot) {
+function Get-FleetNotifyCodexPath([string]$ConfigRoot, [switch]$IgnoreEnvironment) {
+    if (-not $IgnoreEnvironment) {
+        $base = [Environment]::GetEnvironmentVariable('CODEX_HOME', 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($base)) { return Join-Path $base 'hooks.json' }
+    }
     if (-not [string]::IsNullOrWhiteSpace($ConfigRoot)) { return Join-Path $ConfigRoot '.codex/hooks.json' }
-    $base = [Environment]::GetEnvironmentVariable('CODEX_HOME', 'Process')
-    if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex' }
-    Join-Path $base 'hooks.json'
+    Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex/hooks.json'
 }
 
 function Get-FleetNotifyAntigravityPath([string]$ConfigRoot) {
@@ -23,13 +27,15 @@ function Get-FleetNotifyAntigravityPath([string]$ConfigRoot) {
     Join-Path ([Environment]::GetFolderPath('UserProfile')) '.gemini/config/hooks.json'
 }
 
-function Get-FleetNotifyOpenCodePath([string]$ConfigRoot) {
-    if (-not [string]::IsNullOrWhiteSpace($ConfigRoot)) {
-        $directory = Join-Path $ConfigRoot '.config/opencode'
-    } else {
+function Get-FleetNotifyOpenCodePath([string]$ConfigRoot, [switch]$IgnoreEnvironment) {
+    $directory = ''
+    if (-not $IgnoreEnvironment) {
         $base = [Environment]::GetEnvironmentVariable('XDG_CONFIG_HOME', 'Process')
-        if ([string]::IsNullOrWhiteSpace($base)) { $base = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.config' }
-        $directory = Join-Path $base 'opencode'
+        if (-not [string]::IsNullOrWhiteSpace($base)) { $directory = Join-Path $base 'opencode' }
+    }
+    if ([string]::IsNullOrWhiteSpace($directory)) {
+        if (-not [string]::IsNullOrWhiteSpace($ConfigRoot)) { $directory = Join-Path $ConfigRoot '.config/opencode' }
+        else { $directory = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.config/opencode' }
     }
     $cli = Join-Path $directory 'cli.json'
     $tui = Join-Path $directory 'tui.json'
@@ -244,7 +250,7 @@ function Install-FleetNotifyOpenCode([string]$Path, [string]$NotifyRoot, [switch
     [pscustomobject]@{ Path = $Path; Hooks = @('attention') }
 }
 
-function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = '', [switch]$DryRun) {
+function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = '', [switch]$IgnoreEnvironment, [switch]$DryRun) {
     $root = Get-FleetNotifyRoot $InstallRoot
     $notify = Join-Path $root 'FleetNotify.ps1'
     $wrapper = Join-Path $root 'FleetNotifyAntigravity.ps1'
@@ -262,12 +268,19 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
     $matrix = Read-FleetNotifyJson $matrixPath
     if ($null -eq $matrix -or -not $matrix.Contains('OpenCode')) { throw 'The notification matrix is missing the OpenCode entry.' }
     $targets = @(
-        [pscustomobject]@{ Name = 'Claude'; Path = (Get-FleetNotifyClaudePath $ConfigRoot) }
-        [pscustomobject]@{ Name = 'Codex'; Path = (Get-FleetNotifyCodexPath $ConfigRoot) }
+        [pscustomobject]@{ Name = 'Claude'; Path = (Get-FleetNotifyClaudePath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) }
+        [pscustomobject]@{ Name = 'Codex'; Path = (Get-FleetNotifyCodexPath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) }
         [pscustomobject]@{ Name = 'Antigravity'; Path = (Get-FleetNotifyAntigravityPath $ConfigRoot) }
-        [pscustomobject]@{ Name = 'OpenCode'; Path = (Get-FleetNotifyOpenCodePath $ConfigRoot) }
+        [pscustomobject]@{ Name = 'OpenCode'; Path = (Get-FleetNotifyOpenCodePath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) }
     )
+    $targetPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($target in $targets) { [void]$targetPaths.Add([IO.Path]::GetFullPath($target.Path)) }
     $files = [Collections.Generic.List[object]]::new()
+    foreach ($entry in @($existingByPath.Values)) {
+        $entryPath = [string]$entry['Path']
+        if ([string]::IsNullOrWhiteSpace($entryPath)) { continue }
+        if (-not $targetPaths.Contains([IO.Path]::GetFullPath($entryPath))) { $files.Add($entry) }
+    }
     foreach ($target in $targets) {
         $currentHash = Get-FleetNotifyFileHash $target.Path
         $existingEntry = $existingByPath[$target.Path]
@@ -443,7 +456,7 @@ function Uninstall-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = 
     [pscustomobject]@{ Result = $overall; Files = $results.ToArray() }
 }
 
-function Get-FleetNotifyStatus([string]$InstallRoot, [string]$ConfigRoot = '') {
+function Get-FleetNotifyStatus([string]$InstallRoot, [string]$ConfigRoot = '', [switch]$IgnoreEnvironment) {
     $root = Get-FleetNotifyRoot $InstallRoot
     $local = Read-FleetNotifyJson (Join-Path $root 'notifications.local.json')
     $muted = (Test-Path -LiteralPath (Join-Path $root 'mute')) -or ($null -ne $local -and $local.Contains('muted') -and [bool]$local['muted'])
@@ -454,11 +467,11 @@ function Get-FleetNotifyStatus([string]$InstallRoot, [string]$ConfigRoot = '') {
         Antigravity = $false
         OpenCode = $false
     }
-    $hooks.Claude = Test-FleetNotifySettings (Get-FleetNotifyClaudePath $ConfigRoot) @('Stop', 'Notification', 'StopFailure')
-    $hooks.Codex = Test-FleetNotifySettings (Get-FleetNotifyCodexPath $ConfigRoot) @('Stop', 'PermissionRequest')
+    $hooks.Claude = Test-FleetNotifySettings (Get-FleetNotifyClaudePath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) @('Stop', 'Notification', 'StopFailure')
+    $hooks.Codex = Test-FleetNotifySettings (Get-FleetNotifyCodexPath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment) @('Stop', 'PermissionRequest')
     $antigravity = Read-FleetNotifyJson (Get-FleetNotifyAntigravityPath $ConfigRoot)
     if ($null -ne $antigravity) { $hooks.Antigravity = $antigravity.Contains('fleet-notify') }
-    $openCode = Read-FleetNotifyJson (Get-FleetNotifyOpenCodePath $ConfigRoot)
+    $openCode = Read-FleetNotifyJson (Get-FleetNotifyOpenCodePath $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment)
     if ($null -ne $openCode -and $openCode.Contains('attention') -and $openCode['attention'] -is [System.Collections.IDictionary]) {
         $hooks.OpenCode = [bool]$openCode['attention']['enabled']
     }
