@@ -202,13 +202,16 @@ try {
     if ([string]$matrix['Focus']['done'] -cne 'unfocused') { throw 'The default done focus policy is not unfocused.' }
 
     # 6c. -Prepare writes a PCM WAV and -PathOnly leaves the cache alone.
-    $prepared = [string](& $notify -Client Claude -Event done -Root $notifyRoot -Prepare | Select-Object -Last 1)
+    $pathOnlyRoot = Join-Path $tmpRoot 'path-only'
+    [void][IO.Directory]::CreateDirectory($pathOnlyRoot)
+    Copy-Item -LiteralPath (Join-Path $notifyRoot 'FleetNotify.ps1'), (Join-Path $notifyRoot 'notifications.json') -Destination $pathOnlyRoot -Force
+    $prepared = [string](& (Join-Path $pathOnlyRoot 'FleetNotify.ps1') -Client Claude -Event done -Root $pathOnlyRoot -Prepare | Select-Object -Last 1)
     if (-not (Test-Path -LiteralPath $prepared -PathType Leaf)) { throw 'The prepared sound was not written.' }
     $header = [IO.File]::ReadAllBytes($prepared)
     if ($header.Length -lt 44 -or [Text.Encoding]::ASCII.GetString($header, 0, 4) -cne 'RIFF' -or [Text.Encoding]::ASCII.GetString($header, 8, 4) -cne 'WAVE') {
         throw 'The prepared sound is not a RIFF WAVE file.'
     }
-    $pathOnly = [string](& $notify -Client Claude -Event subagent_done -Root $notifyRoot -PathOnly | Select-Object -Last 1)
+    $pathOnly = [string](& (Join-Path $pathOnlyRoot 'FleetNotify.ps1') -Client Claude -Event subagent_done -Root $pathOnlyRoot -PathOnly | Select-Object -Last 1)
     if (Test-Path -LiteralPath $pathOnly -PathType Leaf) { throw '-PathOnly wrote a sound file.' }
 
     # 7. A toast message is data, not PowerShell code.

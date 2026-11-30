@@ -40,6 +40,12 @@ function Get-FleetNotifyEventNames {
     @('done', 'permission', 'question', 'attention', 'error', 'subagent_done')
 }
 
+function Prepare-FleetNotifyDefaults([string]$NotifyRoot) {
+    $notify = Join-Path $NotifyRoot 'FleetNotify.ps1'
+    if (-not (Test-Path -LiteralPath $notify -PathType Leaf)) { throw "The notification script is missing: $notify" }
+    & $notify -Root $NotifyRoot -PrepareAll | Out-Null
+}
+
 function Get-FleetNotifyOpenCodeSounds([string]$NotifyRoot, [switch]$DryRun) {
     $notify = Join-Path $NotifyRoot 'FleetNotify.ps1'
     if (-not (Test-Path -LiteralPath $notify -PathType Leaf)) { throw "The notification script is missing: $notify" }
@@ -482,6 +488,7 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
             try { [IO.File]::WriteAllText($probe, '') } finally { if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force } }
         }
     }
+    if (-not $DryRun) { Prepare-FleetNotifyDefaults $root }
     $openCodeSounds = Get-FleetNotifyOpenCodeSounds $root -DryRun:$DryRun
     $targetPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($target in $targets) { [void]$targetPaths.Add((ConvertTo-FleetNotifyPathKey $target.Path)) }

@@ -13,14 +13,16 @@ param(
     [switch]$Toast,
     [switch]$Probe,
     [switch]$Prepare,
+    [switch]$PrepareAll,
     [switch]$PathOnly
 )
 
 $ErrorActionPreference = 'Stop'
 
-try {
-    if (-not ('FleetNotifySynth' -as [type])) {
-        Add-Type -TypeDefinition @'
+function Initialize-FleetNotifySynth {
+    try {
+        if (-not ('FleetNotifySynth' -as [type])) {
+            Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -127,8 +129,9 @@ public static class FleetNotifySynth
     }
 }
 '@
-    }
-} catch { }
+        }
+    } catch { }
+}
 
 function Test-FleetNotifyProperty($Object, [string]$Name) {
     if ($null -eq $Object) { return $false }
@@ -456,6 +459,28 @@ try {
     if (Test-Path -LiteralPath $configPath -PathType Leaf) { $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -AsHashtable }
     if (Test-Path -LiteralPath $localPath -PathType Leaf) { $local = Get-Content -LiteralPath $localPath -Raw | ConvertFrom-Json -AsHashtable }
 
+    if ($PrepareAll) {
+        foreach ($prepareClient in @('Claude', 'Codex', 'Antigravity', 'OpenCode', 'Fleet')) {
+            foreach ($prepareEvent in @('done', 'permission', 'question', 'attention', 'error', 'subagent_done')) {
+                $item = Resolve-FleetNotifySound $config $local $prepareClient $prepareEvent ''
+                if ($null -eq $item) { continue }
+                $itemTone = [string]$item.Tone
+                if (-not [string]::IsNullOrWhiteSpace([string]$item.Sound)) {
+                    $itemPath = [Environment]::ExpandEnvironmentVariables([string]$item.Sound)
+                } elseif ($null -ne $item.Notes) {
+                    $itemPath = Get-FleetNotifyWavePath $rootFull $prepareClient $prepareEvent $itemTone $item.Notes ([double]$item.Gain)
+                    if (-not (Test-Path -LiteralPath $itemPath -PathType Leaf)) {
+                        Initialize-FleetNotifySynth
+                        [FleetNotifySynth]::Write($itemPath, [double[]]$item.Notes, $itemTone, [double]$item.Gain)
+                    }
+                } else {
+                    continue
+                }
+                Write-Output $itemPath
+            }
+        }
+        $result = 'prepared-all'
+    } else {
     $resolved = Resolve-FleetNotifySound $config $local $clientName $Event $jobName
     if ($null -ne $resolved) { $tone = [string]$resolved.Tone; $source = [string]$resolved.Source }
     if ($null -ne $resolved -and -not [string]::IsNullOrWhiteSpace([string]$resolved.Sound)) {
@@ -471,6 +496,7 @@ try {
             $result = 'prepared'
         } else {
             if (-not (Test-Path -LiteralPath $soundPath -PathType Leaf)) {
+                Initialize-FleetNotifySynth
                 [FleetNotifySynth]::Write($soundPath, [double[]]$resolved.Notes, $tone, [double]$resolved.Gain)
             }
             $result = if ($resolved.Notes) { 'prepared' } else { 'prepared-path' }
@@ -504,6 +530,7 @@ try {
                     } else {
                         try {
                             if (-not (Test-Path -LiteralPath $soundPath -PathType Leaf)) {
+                                Initialize-FleetNotifySynth
                                 [FleetNotifySynth]::Write($soundPath, [double[]]$resolved.Notes, $tone, [double]$resolved.Gain)
                             }
                             $player = New-Object -TypeName System.Media.SoundPlayer -ArgumentList $soundPath
@@ -536,6 +563,7 @@ try {
                 Show-FleetNotifyToast $title $body
             }
         }
+    }
     }
 } catch {
     $result = 'error'
