@@ -821,6 +821,32 @@ try {
     }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
 
+    # 15c. Mute and unmute follow the installed path when the config root changes.
+    $changedA = Join-Path $tmpRoot 'mute-root-a'
+    $changedB = Join-Path $tmpRoot 'mute-root-b'
+    $changedPath = Join-Path $changedA '.config/opencode/cli.json'
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $changedA -IgnoreEnvironment)
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -ConfigRoot $changedA -IgnoreEnvironment)
+    $changedMuted = Get-Content -LiteralPath $changedPath -Raw | ConvertFrom-Json -AsHashtable
+    if ([bool]$changedMuted['attention']['sound']) { throw 'The changed-root mute did not disable the installed OpenCode sound.' }
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $false -ConfigRoot $changedB -IgnoreEnvironment)
+    $changedUnmuted = Get-Content -LiteralPath $changedPath -Raw | ConvertFrom-Json -AsHashtable
+    if (-not [bool]$changedUnmuted['attention']['sound']) { throw 'Unmute from another config root did not restore the installed OpenCode sound.' }
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $changedB -IgnoreEnvironment)
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
+    # 15d. Unmute still restores the installed file after the receipt and history are lost.
+    $lostMuteHome = Join-Path $tmpRoot 'lost-mute-home'
+    $lostMutePath = Join-Path $lostMuteHome '.config/opencode/cli.json'
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $lostMuteHome -IgnoreEnvironment)
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -ConfigRoot $lostMuteHome -IgnoreEnvironment)
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'history.json') -Force -ErrorAction SilentlyContinue
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $false -ConfigRoot $lostMuteHome -IgnoreEnvironment)
+    $lostMuteAfter = Get-Content -LiteralPath $lostMutePath -Raw | ConvertFrom-Json -AsHashtable
+    if (-not [bool]$lostMuteAfter['attention']['sound']) { throw 'Unmute after a lost receipt did not restore the OpenCode sound.' }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
     # 16. Claude Watch hooks are reported as a conflict instead of being removed.
     $conflictHome = Join-Path $tmpRoot 'conflict-home'
     $conflictClaude = Join-Path $conflictHome '.claude/settings.json'
