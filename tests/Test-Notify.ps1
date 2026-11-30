@@ -154,6 +154,14 @@ try {
     $singleStatus = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $singleHome -IgnoreEnvironment
     if ($singleStatus.Hooks.OpenCode) { throw 'A single user sound was reported as an installed Fleet hook.' }
 
+    # 4e. Three user sounds equal to Fleet defaults are not reported as installed.
+    $threeHome = Join-Path $tmpRoot 'three-status-home'
+    $threePath = Join-Path $threeHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $threePath))
+    '{"attention":{"sounds":{"done":"C:\\Windows\\Media\\Windows Notify System Generic.wav","permission":"C:\\Windows\\Media\\Alarm06.wav","question":"C:\\Windows\\Media\\Alarm06.wav"}}}' | Set-Content -LiteralPath $threePath -NoNewline
+    $threeStatus = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $threeHome -IgnoreEnvironment
+    if ($threeStatus.Hooks.OpenCode) { throw 'Three user sounds were reported as an installed Fleet hook.' }
+
     # 5. The Antigravity wrapper returns the decision that each hook expects.
     $payload = '{"error":"boom","workspacePaths":["C:\\work\\job-3"]}'
     $stopOutput = $payload | powershell.exe -NoLogo -NoProfile -File $wrapper -Event done -Root $notifyRoot -LogOnly
@@ -453,7 +461,7 @@ try {
     $oldHome = Join-Path $tmpRoot 'old-override-home'
     $oldPath = Join-Path $oldHome '.config/opencode/cli.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $oldPath))
-    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"}}' | Set-Content -LiteralPath $oldPath -NoNewline
+    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"},"attention":{"volume":0.9}}' | Set-Content -LiteralPath $oldPath -NoNewline
     try {
         [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $oldHome -IgnoreEnvironment)
         Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force
@@ -466,6 +474,9 @@ try {
     $oldAfter = Get-Content -LiteralPath $oldPath -Raw | ConvertFrom-Json -AsHashtable
     if ($oldAfter.Contains('attention') -and $oldAfter['attention'].Contains('sounds')) {
         throw 'A lost-receipt override install left Fleet OpenCode sounds.'
+    }
+    if (-not $oldAfter.Contains('attention') -or $oldAfter['attention']['volume'] -ne 0.9) {
+        throw 'A lost-receipt override install lost the user OpenCode volume.'
     }
 
     # 10h. A .. path alias reuses the receipt entry.
@@ -504,6 +515,58 @@ try {
         }
     } finally {
         try { [IO.Directory]::Delete($linkHome) } catch { }
+    }
+
+    # 10l. A junction removed before uninstall does not hide the real config.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $goneHome = Join-Path $tmpRoot 'junction-gone-home'
+    $gonePath = Join-Path $goneHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $gonePath))
+    '{"attention":{"volume":0.7}}' | Set-Content -LiteralPath $gonePath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $goneHome -IgnoreEnvironment)
+    $goneLink = Join-Path $tmpRoot 'junction-gone-link'
+    New-Item -ItemType Junction -Path $goneLink -Target $goneHome | Out-Null
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $goneLink -IgnoreEnvironment)
+    [IO.Directory]::Delete($goneLink)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $goneHome)
+    $goneAfter = Get-Content -LiteralPath $gonePath -Raw | ConvertFrom-Json -AsHashtable
+    if ($goneAfter.Contains('attention') -and $goneAfter['attention'].Contains('sounds')) {
+        throw 'A removed junction left Fleet OpenCode sounds after uninstall.'
+    }
+    if (-not $goneAfter.Contains('attention') -or $goneAfter['attention']['volume'] -ne 0.7) {
+        throw 'A removed junction lost the user OpenCode volume.'
+    }
+
+    # 10m. A lost receipt with one Fleet sound removed still cleans the old override.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $fourOverride = Join-Path $notifyRoot 'notifications.local.json'
+    '{"OpenCode":{"done":"C:\\sounds\\done.wav","attention":"C:\\sounds\\ask.wav","error":"C:\\sounds\\err.wav"}}' | Set-Content -LiteralPath $fourOverride -NoNewline
+    $fourHome = Join-Path $tmpRoot 'four-sound-home'
+    $fourPath = Join-Path $fourHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $fourPath))
+    '{"attention":{"volume":0.6}}' | Set-Content -LiteralPath $fourPath -NoNewline
+    try {
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $fourHome -IgnoreEnvironment)
+        $fourSettings = Get-Content -LiteralPath $fourPath -Raw | ConvertFrom-Json -AsHashtable
+        $fourSettings['attention']['enabled'] = $false
+        $fourSettings['attention']['sounds'].Remove('subagent_done')
+        Write-FleetNotifyJson $fourPath $fourSettings
+        Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force
+        Remove-Item -LiteralPath $fourOverride -Force
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $fourHome -IgnoreEnvironment)
+        [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $fourHome)
+    } finally {
+        if (Test-Path -LiteralPath $fourOverride) { Remove-Item -LiteralPath $fourOverride -Force }
+    }
+    $fourAfter = Get-Content -LiteralPath $fourPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($fourAfter.Contains('attention') -and $fourAfter['attention'].Contains('sounds')) {
+        throw 'A four-key lost-receipt install left Fleet OpenCode sounds.'
+    }
+    if ($fourAfter.Contains('attention') -and $fourAfter['attention'].Contains('enabled') -and [bool]$fourAfter['attention']['enabled']) {
+        throw 'A four-key lost-receipt install lost the user disabled state.'
+    }
+    if (-not $fourAfter.Contains('attention') -or $fourAfter['attention']['volume'] -ne 0.6) {
+        throw 'A four-key lost-receipt install lost the user OpenCode volume.'
     }
 
     # 10i. A different-key Fleet sound with forward slashes is removed.

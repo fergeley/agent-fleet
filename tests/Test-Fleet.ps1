@@ -480,6 +480,98 @@ fi
     if ($partStatus.Message -cne 'The UpdateRepo manifest field is invalid.') { throw "The update check did not run as set up: $($partStatus | ConvertTo-Json)" }
     Write-Output 'PASS: A partial launch still runs the daily update check.'
 
+    # 5c. The Fleet error gate notifies only with a receipt.
+    $gateRoot = Join-Path $tmpRoot 'gate-install'
+    $gateState = Join-Path $gateRoot 'state'
+    [void][IO.Directory]::CreateDirectory($gateState)
+    foreach ($file in Get-FleetUpdateFiles 3) {
+        Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $gateRoot $file) -Force
+    }
+    $gateManifest = [ordered]@{
+        DefaultMode = 'Jobs'
+        PowerShell = $pwshExe
+        Terminal = $stubExe
+        Codex = $stubExe
+        Claude = $stubExe
+        Antigravity = $stubExe
+        OpenCode = $stubExe
+        Jobs = @(@{ Id = 'gate-job'; Client = 'Codex'; Directory = $workers[0] })
+    }
+    [IO.File]::WriteAllText((Join-Path $gateRoot 'manifest.json'), ($gateManifest | ConvertTo-Json -Depth 7))
+    '{bad' | Set-Content -LiteralPath (Join-Path $gateState 'job-gate-job.pending.json') -NoNewline
+    $gateNotify = Join-Path $gateRoot 'notifications'
+    [void][IO.Directory]::CreateDirectory($gateNotify)
+    @'
+param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
+[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'played.txt'), "$Client|$Event`n")
+'@ | Set-Content -LiteralPath (Join-Path $gateNotify 'FleetNotify.ps1') -NoNewline
+    '{}' | Set-Content -LiteralPath (Join-Path $gateNotify 'install.json') -NoNewline
+    $gateOut = & $pwshExe -NoLogo -NoProfile -File (Join-Path $gateRoot 'Fleet.ps1') -Job gate-job 2>&1
+    if ($LASTEXITCODE -ne 1) { throw "The gate scenario did not return a partial launch: $gateOut" }
+    $gatePlayed = if (Test-Path -LiteralPath (Join-Path $gateNotify 'played.txt')) { Get-Content -LiteralPath (Join-Path $gateNotify 'played.txt') -Raw } else { '' }
+    if ($gatePlayed -notmatch 'Fleet\|error') { throw 'The Fleet error gate did not call the notifier with a receipt.' }
+    Remove-Item -LiteralPath (Join-Path $gateNotify 'install.json') -Force
+    Remove-Item -LiteralPath (Join-Path $gateNotify 'played.txt') -Force
+    $gateOutNoReceipt = & $pwshExe -NoLogo -NoProfile -File (Join-Path $gateRoot 'Fleet.ps1') -Job gate-job 2>&1
+    if ($LASTEXITCODE -ne 1) { throw "The gate scenario without a receipt returned ${LASTEXITCODE}: $gateOutNoReceipt" }
+    if (Test-Path -LiteralPath (Join-Path $gateNotify 'played.txt')) { throw 'The Fleet error gate called the notifier without a receipt.' }
+    Write-Output 'PASS: The Fleet error gate requires the notification receipt.'
+
+    # 5d. Start-Fleet forwards every notification command and the profile manifest.
+    $startPkg = Join-Path $tmpRoot 'pkg-start'
+    $startRoot = Join-Path $tmpRoot 'start-install'
+    [void][IO.Directory]::CreateDirectory($startPkg)
+    [void][IO.Directory]::CreateDirectory($startRoot)
+    foreach ($file in Get-FleetUpdateFiles 3) {
+        Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $startPkg $file) -Force
+    }
+    $hStart = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 3) { $hStart[$f] = Get-FleetReleaseHash (Join-Path $startPkg $f) }
+    Write-FleetUpdateJson (Join-Path $startPkg 'release.json') @{ Protocol = 3; Version = '2.2.0'; Files = $hStart }
+    $ptrStart = Publish-FleetGeneration $startRoot $startPkg (Read-FleetRelease (Join-Path $startPkg 'release.json'))
+    Write-FleetUpdateJson (Join-Path $startRoot 'installation.json') @{
+        InstallRoot = $startRoot; UpdateProtocol = 3; ReleaseVersion = '2.2.0'
+        RuntimeDirectory = $ptrStart; SourceCommit = ''; AutoUpdateEnabled = $false; InstalledAtUtc = [DateTime]::UtcNow.ToString('o')
+    }
+    foreach ($f in @('Start-Fleet.ps1', 'FleetUpdate.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $runtimeRoot $f) -Destination (Join-Path $startRoot $f) -Force
+    }
+    $startNotify = Join-Path $startRoot 'notifications'
+    [void][IO.Directory]::CreateDirectory($startNotify)
+    foreach ($file in @('FleetNotify.ps1', 'FleetNotifyInstall.ps1', 'FleetNotifyAntigravity.ps1', 'notifications.json')) {
+        Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $startNotify $file) -Force
+    }
+    $startConfig = Join-Path $tmpRoot 'start-config'
+    [void][IO.Directory]::CreateDirectory($startConfig)
+    $startCommand = Join-Path $startRoot 'Start-Fleet.ps1'
+    $startInstall = & $pwshExe -NoLogo -NoProfile -File $startCommand -InstallNotifications -ConfigRoot $startConfig -IgnoreEnvironment -DryRun 2>&1
+    if ($LASTEXITCODE -ne 0 -or (($startInstall | Out-String) -notmatch '"Result": "planned"')) { throw "Start-Fleet did not forward -InstallNotifications: $startInstall" }
+    $startUninstall = & $pwshExe -NoLogo -NoProfile -File $startCommand -UninstallNotifications -ConfigRoot $startConfig -IgnoreEnvironment -DryRun 2>&1
+    if ($LASTEXITCODE -ne 0 -or (($startUninstall | Out-String) -notmatch 'not-installed')) { throw "Start-Fleet did not forward -UninstallNotifications: $startUninstall" }
+    $startStatus = & $pwshExe -NoLogo -NoProfile -File $startCommand -StatusNotifications -ConfigRoot $startConfig -IgnoreEnvironment 2>&1
+    if ($LASTEXITCODE -ne 0 -or (($startStatus | Out-String) -notmatch 'Notifications: installed=False')) { throw "Start-Fleet did not forward -StatusNotifications: $startStatus" }
+    $startMute = & $pwshExe -NoLogo -NoProfile -File $startCommand -MuteNotifications -DryRun 2>&1
+    if ($LASTEXITCODE -ne 0 -or (($startMute | Out-String) -notmatch '"Result": "planned"')) { throw "Start-Fleet did not forward -MuteNotifications: $startMute" }
+    $startUnmute = & $pwshExe -NoLogo -NoProfile -File $startCommand -UnmuteNotifications -DryRun 2>&1
+    if ($LASTEXITCODE -ne 0 -or (($startUnmute | Out-String) -notmatch '"Result": "planned"')) { throw "Start-Fleet did not forward -UnmuteNotifications: $startUnmute" }
+    $startTest = & $pwshExe -NoLogo -NoProfile -File $startCommand -TestNotifications -DryRun 2>&1
+    if ($LASTEXITCODE -ne 0 -or (($startTest | Out-String) -notmatch 'Claude done:')) { throw "Start-Fleet did not forward -TestNotifications: $startTest" }
+    $startProbe = & $pwshExe -NoLogo -NoProfile -File $startCommand -ProbeNotifications 2>&1
+    if ($LASTEXITCODE -ne 0 -or (($startProbe | Out-String) -notmatch 'notify-probe\.jsonl')) { throw "Start-Fleet did not forward -ProbeNotifications: $startProbe" }
+    $profileRoot = Join-Path $startRoot 'profiles/work'
+    [void][IO.Directory]::CreateDirectory($profileRoot)
+    '{"PowerShell":"C:\\profile-pwsh.exe"}' | Set-Content -LiteralPath (Join-Path $profileRoot 'manifest.json') -NoNewline
+    $profileConfig = Join-Path $tmpRoot 'profile-config'
+    [void][IO.Directory]::CreateDirectory($profileConfig)
+    $profileInstall = & $pwshExe -NoLogo -NoProfile -File $startCommand -InstallNotifications -Profile work -ConfigRoot $profileConfig -IgnoreEnvironment 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Start-Fleet did not forward -Profile for notifications: $profileInstall" }
+    $profileClaude = Join-Path $profileConfig '.claude/settings.json'
+    if (-not (Test-Path -LiteralPath $profileClaude -PathType Leaf) -or
+        (Get-Content -LiteralPath $profileClaude -Raw) -notmatch 'profile-pwsh\.exe') {
+        throw 'Start-Fleet did not use the profile manifest PowerShell path.'
+    }
+    [void](& $pwshExe -NoLogo -NoProfile -File $startCommand -UninstallNotifications -ConfigRoot $profileConfig 2>&1)
+    Write-Output 'PASS: Start-Fleet forwards notification commands and the profile manifest.'
+
     # 6. Multi-tab SingleWindow planning + TabColors + limit validation.
     $multiManifest = [ordered]@{} + $manifest
     $multiManifest.TabColors = @{ hub = '#1e66f5'; agy = '#40a02b' }
