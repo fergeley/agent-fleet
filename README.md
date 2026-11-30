@@ -11,7 +11,7 @@ Unlike heavy Electron or custom-TUI wrappers, Agent Fleet stays out of your way:
 
 Requirements: Windows 10/11, PowerShell 7 (`pwsh`), Windows Terminal (`wt`), Git, and one or more supported CLIs.
 
-One-line verified bootstrapper (fetches pinned commit, verifies SHA-256 digests against `release.json` before execution):
+One-line verified bootstrapper (fetches the pinned commit and verifies the runtime files' SHA-256 digests against `release.json` before execution):
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/fergeley/agent-fleet/main/install.ps1))) -Init -AddToPath -EnableStartup
@@ -83,7 +83,7 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 - `agent-fleet -CleanWorktree <path> [-DryRun] [-Force]`: Safely unlock and remove an unused linked worktree after verifying it is not the main repo, not configured in Agent Fleet, not CWD, clean, and merged/pushed.
 - `agent-fleet -Dispatch -Client Claude|Codex -Directory <dir> -Prompt "<task>"`: Start a background session (`claude --bg` or `codex exec --json`). Codex reads the prompt from standard input. A Claude prompt cannot start with `-`. The manifest must name the client program file (`.exe`), not a `.cmd` shim, because `cmd.exe` would parse the prompt again.
 - `agent-fleet -Queue -Thread <id-or-name> -Message "<text>" [-Resume]`: Queue a follow-up instruction (`codex queue`).
-- `agent-fleet -Update` / `-Rollback` / `-AutoUpdate On|Off`: Manage signed SHA-256 runtime updates over public GitHub HTTPS (Protocol 2).
+- `agent-fleet -Update` / `-Rollback` / `-AutoUpdate On|Off`: Manage SHA-256 verified runtime updates over public GitHub HTTPS (Protocol 3).
 - `agent-fleet -Arrange`: Move the open job windows back to their tiles, or the shared window back to the monitor under the pointer.
 - `agent-fleet -Job <id> -ResetPending`: Clear the pending launch of one job. Run it only when no window or client of that launch is still running.
 - `agent-fleet -InstallNotifications`, `-TestNotifications`, `-StatusNotifications`, `-MuteNotifications`, `-UnmuteNotifications`, `-UninstallNotifications`: Manage the optional per-provider notification sounds.
@@ -110,9 +110,11 @@ The installer merges hooks into the user configuration for Claude Code, Codex, A
 
 The default sounds are Windows system sounds. `notifications.json` is the shipped matrix and is replaced on update. Add `notifications.local.json` in `%LOCALAPPDATA%\AgentFleet\notifications` to override a provider or job; it is preserved. The precedence is job override, provider override, default. `notifications.local.json` also accepts `"muted": true`. Set `"Focus": { "done": "unfocused" }` to skip the completion sound while Windows Terminal is in front; `attention` and `error` default to `always`.
 
-The notifier plays sounds only by default. Pass `-Toast` to show a silent Windows toast with the job name and a short message; the toast never steals focus.
+The notifier plays sounds only by default. Pass `-Toast` to show a silent Windows toast with the job name and a short message; the toast never steals focus. `-MuteNotifications` changes only the Fleet notifier; OpenCode plays its own built-in attention sounds and must be muted in its own configuration.
 
-Each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`. A named profile also receives `FLEET_PROFILE`. `-OpenTab` and `-Dispatch` sessions do not receive these variables, but the client hooks still use the provider sound. A client outside Fleet can call the notifier directly:
+Set `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `XDG_CONFIG_HOME` as persistent user environment variables before installing. Fleet panes start with the sign-in environment, so a variable set only in the current shell will not reach the client.
+
+Each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`. A named profile also receives `FLEET_PROFILE`. `-OpenTab` starts from the sign-in environment and does not receive these variables. `-Dispatch` inherits the calling shell's environment, so it receives any Fleet variables that are already there. In every case the client hooks still use the provider sound. A client outside Fleet can call the notifier directly:
 
 ```powershell
 & "$env:LOCALAPPDATA\AgentFleet\notifications\FleetNotify.ps1" -Client Custom -Event attention -Message "Build failed"

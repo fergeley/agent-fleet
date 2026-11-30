@@ -91,6 +91,15 @@ try {
     if (@($claude['hooks']['Stop'][0]['hooks']).Count -ne 1 -or [string]$claude['hooks']['Stop'][0]['hooks'][0]['command'] -notmatch 'echo existing') {
         throw 'Claude installer removed an unrelated hook.'
     }
+    $claudeFleetHandlers = [Collections.Generic.List[object]]::new()
+    foreach ($eventName in $claude['hooks'].Keys) {
+        foreach ($group in @($claude['hooks'][$eventName])) {
+            foreach ($handler in @($group['hooks'])) {
+                if ($null -ne $handler -and [string]$handler['command'] -match 'FleetNotify') { $claudeFleetHandlers.Add($handler) }
+            }
+        }
+    }
+    if (@($claudeFleetHandlers | Where-Object { $_.Contains('_id') }).Count -gt 0) { throw 'Claude hooks still include _id.' }
     $antigravity = Get-Content -LiteralPath $antigravityPath -Raw | ConvertFrom-Json -AsHashtable
     if (-not $antigravity.Contains('existing') -or -not $antigravity.Contains('fleet-notify')) {
         throw 'Antigravity installer did not preserve the existing hook or add the Fleet hook.'
@@ -164,11 +173,37 @@ try {
     if (-not (Test-Path -LiteralPath $missingClaude -PathType Leaf)) { throw 'A missing backup deleted the settings file.' }
     if ((Get-NotifyHandlerCount $missingClaude 'Stop') -ne 0) { throw 'Fleet hooks remained after a missing-backup uninstall.' }
 
+    # 9b. Uninstall does not throw when hooks is null.
+    $nullHome = Join-Path $tmpRoot 'null-hooks-home'
+    $nullClaude = Join-Path $nullHome '.claude/settings.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $nullClaude))
+    '{"model":"opus"}' | Set-Content -LiteralPath $nullClaude -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $nullHome)
+    '{"model":"opus","hooks":null}' | Set-Content -LiteralPath $nullClaude -NoNewline
+    try { [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $nullHome) } catch { throw "Uninstall threw on null hooks: $($_.Exception.Message)" }
+    if ((Get-Content -LiteralPath $nullClaude -Raw).Trim() -cne '{"model":"opus","hooks":null}') { throw 'Null-hooks uninstall changed the file unexpectedly.' }
+
+    # 9c. A missing matrix fails before any config is modified.
+    $guardHome = Join-Path $tmpRoot 'guard-home'
+    $guardClaude = Join-Path $guardHome '.claude/settings.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $guardClaude))
+    $matrixPath = Join-Path $notifyRoot 'notifications.json'
+    $matrixOff = Join-Path $notifyRoot 'notifications.json.off'
+    Move-Item -LiteralPath $matrixPath -Destination $matrixOff
+    try {
+        $threw = $false
+        try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $guardHome) } catch { $threw = $true }
+        if (-not $threw) { throw 'Install accepted a missing notification matrix.' }
+        if (Test-Path -LiteralPath $guardClaude) { throw 'Install modified a config before validating the matrix.' }
+    } finally {
+        Move-Item -LiteralPath $matrixOff -Destination $matrixPath
+    }
+
     # 10. OpenCode uninstall removes Fleet attention settings after an unrelated edit.
     $openHome = Join-Path $tmpRoot 'open-home'
     $openPath = Join-Path $openHome '.config/opencode/cli.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $openPath))
-    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"}}' | Set-Content -LiteralPath $openPath -NoNewline
+    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"},"attention":{"volume":0.9}}' | Set-Content -LiteralPath $openPath -NoNewline
     [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $openHome)
     $openSettings = Get-Content -LiteralPath $openPath -Raw | ConvertFrom-Json -AsHashtable
     $openSettings['theme']['name'] = 'light'
@@ -176,7 +211,8 @@ try {
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $openHome)
     $openAfter = Get-Content -LiteralPath $openPath -Raw | ConvertFrom-Json -AsHashtable
     if ($openAfter['theme']['name'] -cne 'light') { throw 'The OpenCode edit was lost.' }
-    if ($openAfter.Contains('attention')) { throw 'The Fleet OpenCode attention settings remained after uninstall.' }
+    if (-not $openAfter.Contains('attention') -or $openAfter['attention']['volume'] -ne 0.9) { throw 'The user OpenCode attention settings were lost.' }
+    if ($openAfter['attention'].Contains('sounds')) { throw 'The Fleet OpenCode sounds remained after uninstall.' }
 
     # 11. A dry-run mute does not write the local settings file.
     $dryLocal = Join-Path $notifyRoot 'notifications.local.json'
@@ -184,7 +220,7 @@ try {
     $dryResult = Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -DryRun
     if ($dryResult.Result -cne 'planned' -or (Test-Path -LiteralPath $dryLocal)) { throw 'A dry-run mute wrote the local settings file.' }
 
-    # 12. The installer honors the clients' config-directory environment variables.
+    # 12. The path helpers honor config-directory variables, and -ConfigRoot wins.
     $envHome = Join-Path $tmpRoot 'env-home'
     $claudeEnv = Join-Path $tmpRoot 'claude-env'
     $codexEnv = Join-Path $tmpRoot 'codex-env'
@@ -200,17 +236,24 @@ try {
         $env:CLAUDE_CONFIG_DIR = $claudeEnv
         $env:CODEX_HOME = $codexEnv
         $env:XDG_CONFIG_HOME = $xdgEnv
+        if ((Get-FleetNotifyClaudePath '') -cne (Join-Path $claudeEnv 'settings.json')) { throw 'CLAUDE_CONFIG_DIR was ignored.' }
+        if ((Get-FleetNotifyCodexPath '') -cne (Join-Path $codexEnv 'hooks.json')) { throw 'CODEX_HOME was ignored.' }
+        if ((Get-FleetNotifyOpenCodePath '') -cne (Join-Path $xdgEnv 'opencode/cli.json')) { throw 'XDG_CONFIG_HOME was ignored.' }
         [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $envHome)
-        if (-not (Test-Path -LiteralPath (Join-Path $claudeEnv 'settings.json') -PathType Leaf)) { throw 'CLAUDE_CONFIG_DIR was ignored.' }
-        if (-not (Test-Path -LiteralPath (Join-Path $codexEnv 'hooks.json') -PathType Leaf)) { throw 'CODEX_HOME was ignored.' }
-        if (-not (Test-Path -LiteralPath (Join-Path $xdgEnv 'opencode/cli.json') -PathType Leaf)) { throw 'XDG_CONFIG_HOME was ignored.' }
+        if (Test-Path -LiteralPath (Join-Path $claudeEnv 'settings.json') -PathType Leaf) { throw '-ConfigRoot did not override CLAUDE_CONFIG_DIR.' }
+        if (-not (Test-Path -LiteralPath (Join-Path $envHome '.claude/settings.json') -PathType Leaf)) { throw '-ConfigRoot was not used.' }
     } finally {
         $env:CLAUDE_CONFIG_DIR = $oldClaude
         $env:CODEX_HOME = $oldCodex
         $env:XDG_CONFIG_HOME = $oldXdg
     }
 
-    # 13. An Antigravity Stop payload with an error plays the error sound.
+    # 13. The Fleet error entry resolves.
+    & $notify -Client Fleet -Event error -Root $notifyRoot -LogOnly -Force | Out-Null
+    $fleetLog = @(Read-NotifyLog $logPath)[-1]
+    if ($fleetLog.client -cne 'Fleet' -or $fleetLog.sound -notmatch 'Alarm01\.wav') { throw 'The Fleet error sound did not resolve.' }
+
+    # 14. An Antigravity Stop payload with an error plays the error sound.
     $errorPayload = '{"error":"boom","workspacePaths":["C:\\work\\job-3"]}'
     $errorOutput = $errorPayload | powershell.exe -NoLogo -NoProfile -File $wrapper -Event done -Root $notifyRoot -LogOnly
     if ($errorOutput -notmatch '"decision":"stop"') { throw 'The Antigravity error wrapper did not return the stop decision.' }

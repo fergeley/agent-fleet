@@ -183,7 +183,9 @@ try {
     if ($muted -and -not $Force) {
         $result = 'skipped-muted'
     } else {
-        $focusPolicy = [string](Get-FleetNotifyProperty (Get-FleetNotifyProperty $config 'Focus') $Event)
+        $focusConfig = Get-FleetNotifyProperty $local 'Focus'
+        if ($null -eq $focusConfig) { $focusConfig = Get-FleetNotifyProperty $config 'Focus' }
+        $focusPolicy = [string](Get-FleetNotifyProperty $focusConfig $Event)
         if ([string]::IsNullOrWhiteSpace($focusPolicy)) { $focusPolicy = 'always' }
         if ($focusPolicy -eq 'unfocused' -and -not $Force -and (Test-FleetNotifyForegroundTerminal)) {
             $result = 'skipped-focus'

@@ -272,7 +272,7 @@ $receipt = [ordered]@{
     SourceCommit = ''
     AutoUpdateEnabled = if ($DisableAutoUpdate) { $false } elseif ($previous -and $previous.PSObject.Properties.Name -contains 'AutoUpdateEnabled') { [bool]$previous.AutoUpdateEnabled } else { $true }
 }
-if ($previous -and $previous.UpdateProtocol -eq 2 -and $previous.RuntimeDirectory) {
+if ($previous -and $previous.UpdateProtocol -in @(2, 3) -and $previous.RuntimeDirectory) {
     if ([Version]$release.Version -gt [Version]$previous.ReleaseVersion) {
         $receipt.PreviousRuntime = [ordered]@{
             UpdateProtocol = $previous.UpdateProtocol
@@ -292,7 +292,15 @@ New-Item -ItemType Directory -Path $commandDirectory -Force | Out-Null
 $receipt.RuntimeDirectory = Publish-FleetGeneration -InstallRoot $installRoot -SourceRoot $sourceRoot -Release $release
 Publish-FleetNotifyFiles -InstallRoot $installRoot -SourceRoot $sourceRoot -Release $release
 foreach ($file in @('FleetUpdate.ps1','Start-Fleet.ps1')) {
-    Copy-Item -LiteralPath (Join-Path $sourceRoot $file) -Destination (Join-Path $installRoot $file) -Force
+    $source = Join-Path $sourceRoot $file
+    $target = Join-Path $installRoot $file
+    for ($attempt = 1; ; $attempt++) {
+        try { Copy-Item -LiteralPath $source -Destination $target -Force; break }
+        catch [UnauthorizedAccessException], [IO.IOException] {
+            if ($attempt -ge 40) { throw }
+            Start-Sleep -Milliseconds 25
+        }
+    }
 }
 $liveManifestPath = Get-FleetManifestPath $installRoot $Profile
 if ($Init -or $ImportManifest) {

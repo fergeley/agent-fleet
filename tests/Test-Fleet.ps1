@@ -311,6 +311,19 @@ fi
         $reOut = & $installer -DesktopDirectory $fakeDesktop -StartupDirectory $fakeStartup
         if ($LASTEXITCODE -ne 0) { throw "Zero-arg reinstall failed: $reOut" }
 
+        $recKeep = Get-Content -LiteralPath $receiptFile -Raw | ConvertFrom-Json
+        $recKeep | Add-Member -NotePropertyName PreviousRuntime -NotePropertyValue ([pscustomobject]@{
+            UpdateProtocol = 3; RuntimeDirectory = 'versions/2.1.0-00000000000000000000000000000000'
+            ReleaseVersion = '2.1.0'; SourceCommit = ''
+        }) -Force
+        [IO.File]::WriteAllText($receiptFile, ($recKeep | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+        $reOutKeep = & $installer -DesktopDirectory $fakeDesktop -StartupDirectory $fakeStartup
+        if ($LASTEXITCODE -ne 0) { throw "Reinstall with PreviousRuntime failed: $reOutKeep" }
+        $recKeepAfter = Get-Content -LiteralPath $receiptFile -Raw | ConvertFrom-Json
+        if (-not $recKeepAfter.PSObject.Properties.Match('PreviousRuntime').Count -or $recKeepAfter.PreviousRuntime.ReleaseVersion -cne '2.1.0') {
+            throw 'Reinstall dropped PreviousRuntime.'
+        }
+
         $legacyManifest = Join-Path $tmpRoot 'legacy-manifest.json'
         [IO.File]::WriteAllText($legacyManifest, ($manifest | ConvertTo-Json -Depth 7))
         $impOut = & $installer -ImportManifest $legacyManifest -DesktopDirectory $fakeDesktop -StartupDirectory $fakeStartup
@@ -371,8 +384,10 @@ fi
     if ($updRes.Result -cne 'updated' -or $script:mockCalls -ne $expectedUpdateCalls) {
         throw "Public HTTPS update failed (mockCalls=$($script:mockCalls), expected=$expectedUpdateCalls): $($updRes | ConvertTo-Json)"
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $updRoot 'notifications/FleetNotify.ps1') -PathType Leaf)) {
-        throw 'The updater did not publish the notification files.'
+    foreach ($notifyFile in @('FleetNotify.ps1', 'FleetNotifyInstall.ps1', 'FleetNotifyAntigravity.ps1', 'notifications.json')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $updRoot "notifications/$notifyFile") -PathType Leaf)) {
+            throw "The updater did not publish $notifyFile."
+        }
     }
     foreach ($f in @('Start-Fleet.ps1', 'FleetUpdate.ps1')) {
         Copy-Item -LiteralPath (Join-Path $runtimeRoot $f) -Destination (Join-Path $updRoot $f) -Force
@@ -750,13 +765,15 @@ public static class FleetTestWindows {
     [void][IO.Directory]::CreateDirectory($profState)
     [IO.File]::WriteAllText((Get-FleetManifestPath $installRoot 'work'), ($manifest | ConvertTo-Json -Depth 7))
     Copy-Item -LiteralPath (Join-Path $runtimeRoot 'Fleet.ps1') -Destination $installRoot -Force
-    foreach ($f in @('Fleet.ps1','FleetJobs.ps1','FleetDispatch.ps1','FleetSources.ps1','FleetUpdate.ps1','FleetWindow.cs','Open-Fleet.ps1')) {
+    foreach ($f in @('Fleet.ps1','FleetJobs.ps1','FleetDispatch.ps1','FleetSources.ps1','FleetUpdate.ps1','FleetWindow.cs','Open-Fleet.ps1','FleetNotifyInstall.ps1')) {
         Copy-Item -LiteralPath (Join-Path $runtimeRoot $f) -Destination $installRoot -Force
     }
     $watchOut = (& $pwshExe -NoLogo -NoProfile -File (Join-Path $installRoot 'Fleet.ps1') -InstallRoot $installRoot -Profile 'work' -Status -Watch -MaxIterations 1 2>&1) | Out-String
     if ($watchOut -notmatch 'profile: work' -or $watchOut -notmatch 'job-1') {
         throw "Status -Watch -Profile output unexpected: $watchOut"
     }
+    $statusNotify = & $pwshExe -NoLogo -NoProfile -File (Join-Path $installRoot 'Fleet.ps1') -InstallRoot $installRoot -Status -InstallNotifications 2>&1
+    if ($LASTEXITCODE -eq 0) { throw 'Fleet.ps1 accepted -Status with -InstallNotifications.' }
 
     # Test install.ps1 SHA-256 verification + tamper rejection offline.
     . (Join-Path $repoRoot 'install.ps1')
