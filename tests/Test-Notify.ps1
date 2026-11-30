@@ -127,6 +127,12 @@ try {
     $second = Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $configHome -IgnoreEnvironment
     if ((Get-NotifyHandlerCount $claudePath 'Stop') -ne 1) { throw 'The second install duplicated the Claude Stop hook.' }
     if ((Get-NotifyHandlerCount $codexPath 'Stop') -ne 1) { throw 'The second install duplicated the Codex Stop hook.' }
+    $secondReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
+    $secondOpen = @($secondReceipt['Files'] | Where-Object { [string]$_['Client'] -ceq 'OpenCode' })[0]
+    if ($null -ne $secondOpen -and $secondOpen['OriginalAttention'] -is [System.Collections.IDictionary] -and
+        $secondOpen['OriginalAttention'].Contains('sounds')) {
+        throw 'A reinstall added an empty original sounds object.'
+    }
 
     $status = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $configHome -IgnoreEnvironment
     if (-not $status.Installed -or -not $status.Hooks.Claude -or -not $status.Hooks.Codex -or -not $status.Hooks.Antigravity -or -not $status.Hooks.OpenCode) {

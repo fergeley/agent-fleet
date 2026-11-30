@@ -563,7 +563,9 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
                             $originalSounds[$key] = $currentSounds[$key]
                         }
                     }
-                    $originalAttention['sounds'] = $originalSounds
+                    if ($originalSounds.Count -gt 0 -or $originalAttention.Contains('sounds')) {
+                        $originalAttention['sounds'] = $originalSounds
+                    }
                 }
             }
         }
