@@ -14,7 +14,8 @@ param(
     [switch]$Probe,
     [switch]$Prepare,
     [switch]$PrepareAll,
-    [switch]$PathOnly
+    [switch]$PathOnly,
+    [switch]$NoJob
 )
 
 $ErrorActionPreference = 'Stop'
@@ -255,7 +256,7 @@ function Get-FleetNotifyGain($Value) {
 }
 
 function Get-FleetNotifyWavePath([string]$Root, [string]$ClientName, [string]$EventName, [string]$Tone, [double[]]$Notes, [double]$Gain) {
-    $key = $ClientName + '|' + $EventName + '|' + $Tone + '|' + ($Notes -join ',') + '|' + $Gain.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+    $key = 'synth1|' + $ClientName + '|' + $EventName + '|' + $Tone + '|' + ($Notes -join ',') + '|' + $Gain.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $hash = [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Substring(0, 12)
@@ -452,7 +453,7 @@ try {
         $fromEnv = [Environment]::GetEnvironmentVariable('FLEET_CLIENT', 'Process')
         if (-not [string]::IsNullOrWhiteSpace($fromEnv)) { $clientName = $fromEnv }
     }
-    if ([string]::IsNullOrWhiteSpace($jobName)) { $jobName = [Environment]::GetEnvironmentVariable('FLEET_JOB_ID', 'Process') }
+    if (-not $NoJob -and [string]::IsNullOrWhiteSpace($jobName)) { $jobName = [Environment]::GetEnvironmentVariable('FLEET_JOB_ID', 'Process') }
     if ([string]::IsNullOrWhiteSpace($profileName)) { $profileName = [Environment]::GetEnvironmentVariable('FLEET_PROFILE', 'Process') }
     if ([string]::IsNullOrWhiteSpace($messageText) -and $null -ne $payload) {
         foreach ($field in @('message', 'last_assistant_message', 'lastUserInput', 'error')) {
@@ -460,7 +461,7 @@ try {
             if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) { $messageText = [string]$value; break }
         }
     }
-    if ([string]::IsNullOrWhiteSpace($jobName) -and $null -ne $payload) {
+    if (-not $NoJob -and [string]::IsNullOrWhiteSpace($jobName) -and $null -ne $payload) {
         $cwd = [string](Get-FleetNotifyProperty $payload 'cwd')
         if ([string]::IsNullOrWhiteSpace($cwd)) {
             $workspacePaths = Get-FleetNotifyProperty $payload 'workspacePaths'
@@ -512,10 +513,16 @@ try {
             $result = 'prepared'
         } else {
             if (-not (Test-Path -LiteralPath $soundPath -PathType Leaf)) {
-                Initialize-FleetNotifySynth
-                [FleetNotifySynth]::Write($soundPath, [double[]]$resolved.Notes, $tone, [double]$resolved.Gain)
+                if ($null -eq $resolved.Notes) {
+                    $result = 'missing'
+                } else {
+                    Initialize-FleetNotifySynth
+                    [FleetNotifySynth]::Write($soundPath, [double[]]$resolved.Notes, $tone, [double]$resolved.Gain)
+                    $result = 'prepared'
+                }
+            } else {
+                $result = if ($resolved.Notes) { 'prepared' } else { 'prepared-path' }
             }
-            $result = if ($resolved.Notes) { 'prepared' } else { 'prepared-path' }
         }
     } else {
         $muted = (Test-Path -LiteralPath $mutePath) -or ([bool](Get-FleetNotifyProperty $local 'muted'))
@@ -584,20 +591,22 @@ try {
 } catch {
     $result = 'error'
 } finally {
-    Write-FleetNotifyLog $logPath ([ordered]@{
-        time = [DateTime]::UtcNow.ToString('o')
-        client = $clientName
-        event = $Event
-        job = $jobName
-        profile = $profileName
-        sound = $soundPath
-        source = $source
-        tone = $tone
-        result = $result
-    })
+    if (-not $PathOnly) {
+        Write-FleetNotifyLog $logPath ([ordered]@{
+            time = [DateTime]::UtcNow.ToString('o')
+            client = $clientName
+            event = $Event
+            job = $jobName
+            profile = $profileName
+            sound = $soundPath
+            source = $source
+            tone = $tone
+            result = $result
+        })
+    }
 }
 
-if (($Prepare -or $PathOnly) -and -not [string]::IsNullOrWhiteSpace($soundPath)) {
+if (($Prepare -or $PathOnly) -and $result -in @('prepared', 'prepared-path') -and -not [string]::IsNullOrWhiteSpace($soundPath)) {
     Write-Output $soundPath
 }
 exit 0

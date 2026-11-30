@@ -122,7 +122,7 @@ A local override can change the top-level `Events` or `Tones`, or set a provider
 }
 ```
 
-The precedence is job override, provider override, top-level event, fallback. `notifications.local.json` also accepts `"muted": true`. The default `Focus` policy plays `done` and `subagent_done` only when the terminal is not focused; `permission`, `question`, `attention`, and `error` always play. The default `Coalesce` window is 2 seconds for `done`, 0.6 seconds for `permission` and `question`, 0.8 seconds for `attention`, and none for `error`. `-Force` bypasses mute, focus, and coalesce.
+The precedence is job override, provider override, top-level event, fallback. `notifications.local.json` also accepts `"muted": true`. The default `Focus` policy plays `done` and `subagent_done` only when Windows Terminal, OpenConsole, conhost, WezTerm, Alacritty, Tabby, or Hyper is in front. A terminal host outside that list, such as the VS Code integrated terminal, is not recognized. `permission`, `question`, `attention`, and `error` always play. The default `Coalesce` window is 2 seconds for `done`, 0.6 seconds for `permission` and `question`, 0.8 seconds for `attention`, and none for `error`. `-Force` bypasses mute, focus, and coalesce.
 
 `-MuteNotifications` writes the local mute flag and also sets OpenCode `attention.sound` to `false`. `-UnmuteNotifications` restores the original OpenCode value when the file still has the muted value, and leaves a different value alone.
 
@@ -136,7 +136,7 @@ Each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`. A na
 & "$env:LOCALAPPDATA\AgentFleet\notifications\FleetNotify.ps1" -Client Custom -Event attention -Message "Build failed"
 ```
 
-The notifier exits 0 and writes a JSONL log to `notify.log`. Use `-LogOnly` to test the resolution without playing a sound, `-Force` to ignore mute, focus, and coalesce, and `-Toast` to show the toast. `-TestNotifications -DryRun` logs every provider and event pair without playing audio.
+The notifier exits 0 and writes a JSONL log to `notify.log`. Use `-LogOnly` to test the resolution without playing a sound, `-Force` to ignore mute, focus, and coalesce, and `-Toast` to show the toast. `-TestNotifications -DryRun` logs every supported provider and event pair without playing audio.
 
 If Claude Watch is installed, `-StatusNotifications` reports the conflict. Fleet does not remove another extension's hooks. Disable Claude Watch in VS Code settings, or accept two sounds.
 

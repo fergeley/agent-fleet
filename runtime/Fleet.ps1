@@ -71,7 +71,7 @@ if ($notificationCommands.Count -eq 1) {
         exit 0
     }
     if ($UninstallNotifications) {
-        $result = Uninstall-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -DryRun:$DryRun
+        $result = Uninstall-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment -DryRun:$DryRun
         $result | ConvertTo-Json -Depth 8
         exit 0
     }
@@ -87,7 +87,7 @@ if ($notificationCommands.Count -eq 1) {
             Write-Output "  $name hooks: $($notificationStatus.Hooks.$name)"
         }
         foreach ($conflict in @($notificationStatus.Conflicts)) {
-            Write-Output "  conflict: $($conflict.Client) $($conflict.Kind) on $(@($conflict.Events) -join ', ')"
+            Write-Output "  conflict: $($conflict.Kind) on $($conflict.Client), $(@($conflict.Events) -join ', ')"
             if (-not [string]::IsNullOrWhiteSpace([string]$conflict.Message)) { Write-Output "  $($conflict.Message)" }
         }
         if (@($notificationStatus.Log).Count -gt 0) {

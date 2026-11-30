@@ -32,6 +32,12 @@ try {
     $notify = Join-Path $notifyRoot 'FleetNotify.ps1'
     $wrapper = Join-Path $notifyRoot 'FleetNotifyAntigravity.ps1'
     $logPath = Join-Path $notifyRoot 'notify.log'
+    $overrideSounds = [ordered]@{
+        done = [string](& $notify -Client Claude -Event done -Root $notifyRoot -Prepare | Select-Object -Last 1)
+        attention = [string](& $notify -Client Claude -Event question -Root $notifyRoot -Prepare | Select-Object -Last 1)
+        error = [string](& $notify -Client Claude -Event error -Root $notifyRoot -Prepare | Select-Object -Last 1)
+    }
+    Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
 
     # 1. The matrix resolves the provider tone and event motif, and -LogOnly never plays audio.
     & $notify -Client Claude -Event done -Root $notifyRoot -LogOnly
@@ -70,6 +76,12 @@ try {
     & $notify -Client Custom -Event done -Root $notifyRoot -LogOnly -Force
     $last = @(Read-NotifyLog $logPath)[-1]
     if ($last.result -cne 'missing') { throw 'A missing sound did not produce the missing result.' }
+    $missingPrepared = @(& $notify -Client Custom -Event done -Root $notifyRoot -Prepare)
+    if (@($missingPrepared | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -ne 0) {
+        throw '-Prepare printed a missing user path.'
+    }
+    $last = @(Read-NotifyLog $logPath)[-1]
+    if ($last.result -cne 'missing') { throw 'A missing user path did not produce the missing result in -Prepare.' }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force
 
     # 4. The installer merges hooks, preserves unrelated hooks, is idempotent, and restores on uninstall.
@@ -157,7 +169,7 @@ try {
     # 4c. A local override install is reported as installed.
     $overrideHome = Join-Path $tmpRoot 'override-status-home'
     $overrideLocal = Join-Path $notifyRoot 'notifications.local.json'
-    '{"OpenCode":{"done":"C:\\sounds\\done.wav","attention":"C:\\sounds\\ask.wav","error":"C:\\sounds\\err.wav"}}' | Set-Content -LiteralPath $overrideLocal -NoNewline
+    (@{ OpenCode = @{ done = $overrideSounds.done; attention = $overrideSounds.attention; error = $overrideSounds.error } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $overrideLocal -NoNewline
     try {
         [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $overrideHome -IgnoreEnvironment)
         $overrideStatus = Get-FleetNotifyStatus -InstallRoot $tmpRoot -ConfigRoot $overrideHome -IgnoreEnvironment
@@ -198,10 +210,12 @@ try {
     $lastEvents = @(Read-NotifyLog $logPath)[-2..-1] | ForEach-Object { $_.event }
     if ($lastEvents -notcontains 'permission' -or $lastEvents -notcontains 'question') { throw 'The Antigravity wrapper did not distinguish a permission from a question.' }
 
-    # 6. The test command resolves every provider and event without playing audio.
+    # 6. The test command resolves every supported provider and event without playing audio.
     $sounds = @(Test-FleetNotifySounds -InstallRoot $tmpRoot -LogOnly)
-    if ($sounds.Count -ne 20) { throw "Expected 20 provider/event sounds, found $($sounds.Count)." }
+    if ($sounds.Count -ne 17) { throw "Expected 17 provider/event sounds, found $($sounds.Count)." }
     if (@($sounds | Where-Object { $_.Tone -eq '' }).Count -ne 0) { throw 'A test sound did not resolve a provider tone.' }
+    if (@($sounds | Where-Object { $_.Client -ceq 'OpenCode' -and $_.Event -ceq 'subagent_done' }).Count -ne 1) { throw 'The test command omitted the OpenCode subagent completion sound.' }
+    if (@($sounds | Where-Object { $_.Client -ceq 'Fleet' -and $_.Event -ceq 'error' }).Count -ne 1) { throw 'The test command omitted the Fleet error sound.' }
 
     # 6b. The default focus policy keeps completion quiet while the terminal is focused.
     $matrix = Get-Content -LiteralPath (Join-Path $notifyRoot 'notifications.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -325,6 +339,22 @@ try {
         Move-Item -LiteralPath $matrixOff -Destination $matrixPath
     }
 
+    # 9c2. A flat note array fails before any config is modified.
+    $flatHome = Join-Path $tmpRoot 'flat-note-home'
+    $flatClaude = Join-Path $flatHome '.claude/settings.json'
+    $matrixText = Get-Content -LiteralPath $matrixPath -Raw
+    try {
+        $flatMatrix = Read-FleetNotifyJson $matrixPath
+        $flatMatrix['Events']['done'] = @(523.25, 110)
+        Write-FleetNotifyJson $matrixPath $flatMatrix
+        $threw = $false
+        try { [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $flatHome -IgnoreEnvironment) } catch { $threw = $true }
+        if (-not $threw) { throw 'Install accepted a flat note array.' }
+        if (Test-Path -LiteralPath $flatClaude) { throw 'Install modified a config before rejecting a flat note array.' }
+    } finally {
+        Set-Content -LiteralPath $matrixPath -Value $matrixText -NoNewline
+    }
+
     # 9d. A malformed local override fails before any config is modified.
     $badLocal = Join-Path $notifyRoot 'notifications.local.json'
     $badHome = Join-Path $tmpRoot 'bad-local-home'
@@ -426,6 +456,28 @@ try {
         throw 'A user-owned Media sound was deleted.'
     }
 
+    # 10b2. A five-key user sound map survives install and uninstall.
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
+    $fiveHome = Join-Path $tmpRoot 'five-user-sounds-home'
+    $fivePath = Join-Path $fiveHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $fivePath))
+    $fiveUserSounds = [ordered]@{
+        done = 'C:\user-sounds\done.wav'
+        permission = 'C:\user-sounds\permission.wav'
+        question = 'C:\user-sounds\question.wav'
+        error = 'C:\user-sounds\error.wav'
+        subagent_done = 'C:\user-sounds\subagent.wav'
+    }
+    (@{ attention = @{ sounds = $fiveUserSounds } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $fivePath -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $fiveHome -IgnoreEnvironment)
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $fiveHome)
+    $fiveAfter = Get-Content -LiteralPath $fivePath -Raw | ConvertFrom-Json -AsHashtable
+    foreach ($key in @('done', 'permission', 'question', 'error', 'subagent_done')) {
+        if ([string]$fiveAfter['attention']['sounds'][$key] -cne [string]$fiveUserSounds[$key]) {
+            throw "A five-key user sound was deleted: $key"
+        }
+    }
+
     # 10c. A Fleet generated sound in the original is contamination and is removed.
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
     $fleetDone = [string](& $notify -Client OpenCode -Event done -Root $notifyRoot -Prepare | Select-Object -Last 1)
@@ -506,7 +558,7 @@ try {
     # 10j. A lost receipt with a removed local override still cleans the old Fleet state.
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
     $oldOverride = Join-Path $notifyRoot 'notifications.local.json'
-    '{"OpenCode":{"done":"C:\\sounds\\done.wav","attention":"C:\\sounds\\ask.wav","error":"C:\\sounds\\err.wav"}}' | Set-Content -LiteralPath $oldOverride -NoNewline
+    (@{ OpenCode = @{ done = $overrideSounds.done; attention = $overrideSounds.attention; error = $overrideSounds.error } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $oldOverride -NoNewline
     $oldHome = Join-Path $tmpRoot 'old-override-home'
     $oldPath = Join-Path $oldHome '.config/opencode/cli.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $oldPath))
@@ -589,7 +641,7 @@ try {
     # 10m. A lost receipt with one Fleet sound removed still cleans the old override.
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'install.json') -Force -ErrorAction SilentlyContinue
     $fourOverride = Join-Path $notifyRoot 'notifications.local.json'
-    '{"OpenCode":{"done":"C:\\sounds\\done.wav","attention":"C:\\sounds\\ask.wav","error":"C:\\sounds\\err.wav"}}' | Set-Content -LiteralPath $fourOverride -NoNewline
+    (@{ OpenCode = @{ done = $overrideSounds.done; attention = $overrideSounds.attention; error = $overrideSounds.error } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $fourOverride -NoNewline
     $fourHome = Join-Path $tmpRoot 'four-sound-home'
     $fourPath = Join-Path $fourHome '.config/opencode/cli.json'
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $fourPath))
@@ -637,6 +689,14 @@ try {
     if (Test-Path -LiteralPath $dryLocal) { Remove-Item -LiteralPath $dryLocal -Force }
     $dryResult = Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -DryRun
     if ($dryResult.Result -cne 'planned' -or (Test-Path -LiteralPath $dryLocal)) { throw 'A dry-run mute wrote the local settings file.' }
+
+    # 11b. A dry-run install leaves no target directories behind and writes no log.
+    $dryInstallHome = Join-Path $tmpRoot 'dry-install-home'
+    $logBefore = if (Test-Path -LiteralPath $logPath) { @(Get-Content -LiteralPath $logPath).Count } else { 0 }
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $dryInstallHome -IgnoreEnvironment -DryRun)
+    $logAfter = if (Test-Path -LiteralPath $logPath) { @(Get-Content -LiteralPath $logPath).Count } else { 0 }
+    if (Test-Path -LiteralPath $dryInstallHome) { throw 'A dry-run install created target directories.' }
+    if ($logAfter -ne $logBefore) { throw 'A dry-run install wrote notification log entries.' }
 
     # 12. The path helpers honor config-directory variables; -ConfigRoot is the fallback home.
     $envHome = Join-Path $tmpRoot 'env-home'
@@ -727,14 +787,38 @@ try {
     if ($unmuteResult.OpenCode -cne 'unmuted') { throw "OpenCode was not unmuted: $($unmuteResult.OpenCode)" }
     $unmutedSettings = Get-Content -LiteralPath $mutePath -Raw | ConvertFrom-Json -AsHashtable
     if (-not [bool]$unmutedSettings['attention']['sound']) { throw 'Unmute did not restore the OpenCode sound.' }
-    '{"muted":true}' | Set-Content -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -NoNewline
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -ConfigRoot $muteHome -IgnoreEnvironment)
+    $mutedBeforeReinstall = Get-Content -LiteralPath $mutePath -Raw | ConvertFrom-Json -AsHashtable
+    if ([bool]$mutedBeforeReinstall['attention']['sound']) { throw 'The second mute did not disable the OpenCode sound.' }
     [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $muteHome -IgnoreEnvironment)
+    $muteReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
+    $muteEntry = @($muteReceipt['Files'] | Where-Object { [string]$_['Client'] -ceq 'OpenCode' })[0]
+    $muteOriginal = $muteEntry['OriginalAttention']
+    if ($muteOriginal -is [System.Collections.IDictionary] -and $muteOriginal.Contains('sound') -and -not [bool]$muteOriginal['sound']) {
+        throw 'A reinstall while muted recorded a false original OpenCode sound.'
+    }
     $mutedInstall = Get-Content -LiteralPath $mutePath -Raw | ConvertFrom-Json -AsHashtable
     if ([bool]$mutedInstall['attention']['sound']) { throw 'A reinstall while muted left the OpenCode sound enabled.' }
     [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $false -ConfigRoot $muteHome -IgnoreEnvironment)
     $unmutedInstall = Get-Content -LiteralPath $mutePath -Raw | ConvertFrom-Json -AsHashtable
     if (-not [bool]$unmutedInstall['attention']['sound']) { throw 'Unmute after a muted reinstall did not restore the OpenCode sound.' }
     [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $muteHome)
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
+    # 15b. Uninstall while muted restores the OpenCode sound instead of keeping the mute.
+    $uninstallMuteHome = Join-Path $tmpRoot 'uninstall-mute-home'
+    $uninstallMutePath = Join-Path $uninstallMuteHome '.config/opencode/cli.json'
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $uninstallMuteHome -IgnoreEnvironment)
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -ConfigRoot $uninstallMuteHome -IgnoreEnvironment)
+    $mutedForUninstall = Get-Content -LiteralPath $uninstallMutePath -Raw | ConvertFrom-Json -AsHashtable
+    if ([bool]$mutedForUninstall['attention']['sound']) { throw 'The uninstall mute setup did not disable the OpenCode sound.' }
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $uninstallMuteHome -IgnoreEnvironment)
+    if (Test-Path -LiteralPath $uninstallMutePath -PathType Leaf) {
+        $afterUninstallMute = Get-Content -LiteralPath $uninstallMutePath -Raw | ConvertFrom-Json -AsHashtable
+        if ($afterUninstallMute.Contains('attention') -and $afterUninstallMute['attention'].Contains('sound') -and -not [bool]$afterUninstallMute['attention']['sound']) {
+            throw 'Uninstall left the OpenCode sound muted.'
+        }
+    }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
 
     # 16. Claude Watch hooks are reported as a conflict instead of being removed.
@@ -769,6 +853,21 @@ try {
     $fallbackLog = @(Read-NotifyLog (Join-Path $coalesceRoot 'notify.log'))
     if ($fallbackLog[-2].result -cne 'played') { throw 'The attention coalesce fallback did not play the first permission.' }
     if ($fallbackLog[-1].result -cne 'skipped-coalesce') { throw 'The attention coalesce fallback did not skip the second permission.' }
+
+    # 18. A Fleet pane job override does not leak into OpenCode's global install.
+    $noJobRoot = Join-Path $tmpRoot 'no-job'
+    [void][IO.Directory]::CreateDirectory($noJobRoot)
+    Copy-Item -LiteralPath (Join-Path $notifyRoot 'FleetNotify.ps1'), (Join-Path $notifyRoot 'notifications.json') -Destination $noJobRoot -Force
+    (@{ 'job-9' = @{ done = 'C:\custom\job9.wav' } } | ConvertTo-Json -Compress) | Set-Content -LiteralPath (Join-Path $noJobRoot 'notifications.local.json') -NoNewline
+    $oldJob = $env:FLEET_JOB_ID
+    try {
+        $env:FLEET_JOB_ID = 'job-9'
+        $noJobSounds = Get-FleetNotifyOpenCodeSounds $noJobRoot -DryRun
+        if ([string]$noJobSounds['done'] -match 'job9') { throw 'A job override leaked into the global OpenCode sound.' }
+        if ([string]$noJobSounds['done'] -notmatch 'OpenCode-done-') { throw 'The global OpenCode sound did not resolve.' }
+    } finally {
+        $env:FLEET_JOB_ID = $oldJob
+    }
 
     Write-Output 'PASS: notification sounds, event-first motifs, mute, installer merge, idempotence, uninstall, toast safety, config variables, Antigravity decisions, OpenCode mute, conflicts, and coalescing.'
 } finally {
