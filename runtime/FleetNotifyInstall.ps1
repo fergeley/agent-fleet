@@ -184,15 +184,30 @@ function Read-FleetNotifyJson([string]$Path) {
     $text | ConvertFrom-Json -AsHashtable -ErrorAction Stop
 }
 
+function Resolve-FleetNotifyWritePath([string]$Path) {
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        $target = if ($null -ne $item.PSObject.Properties['LinkTarget']) { [string]$item.LinkTarget } else { '' }
+        if ([string]::IsNullOrWhiteSpace($target)) { return $Path }
+        if (-not [IO.Path]::IsPathRooted($target)) {
+            $target = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))) $target
+        }
+        return [IO.Path]::GetFullPath($target)
+    } catch {
+        return $Path
+    }
+}
+
 function Write-FleetNotifyJson([string]$Path, $Value) {
-    $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
+    $writePath = Resolve-FleetNotifyWritePath $Path
+    $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($writePath))
     if ($directory) { [void][IO.Directory]::CreateDirectory($directory) }
-    $temporary = Join-Path $directory ('.' + [IO.Path]::GetFileName($Path) + '.' + [Guid]::NewGuid().ToString('n') + '.tmp')
+    $temporary = Join-Path $directory ('.' + [IO.Path]::GetFileName($writePath) + '.' + [Guid]::NewGuid().ToString('n') + '.tmp')
     try {
         [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
         for ($attempt = 1; ; $attempt++) {
             try {
-                [IO.File]::Move($temporary, $Path, $true)
+                [IO.File]::Move($temporary, $writePath, $true)
                 break
             } catch [UnauthorizedAccessException], [IO.IOException] {
                 if ($attempt -ge 40) { throw }
@@ -613,8 +628,12 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
                     }
                 }
             }
+            $mutedPath = if ($null -ne $localData -and $localData -is [System.Collections.IDictionary] -and $localData.Contains('OpenCodeMutedPath')) { [string]$localData['OpenCodeMutedPath'] } else { '' }
+            $markerMatchesTarget = -not [string]::IsNullOrWhiteSpace($mutedPath) -and
+                (ConvertTo-FleetNotifyPathKey $mutedPath) -ieq (ConvertTo-FleetNotifyPathKey $target.Path)
             $fleetCreatedFile = $noReceiptContaminated -or ($null -ne $existingEntry -and [string]::IsNullOrWhiteSpace([string]$existingEntry['Backup']))
-            if ($target.Name -eq 'OpenCode' -and -not $fleetCreatedFile -and $null -ne $localData -and $localData.Contains('OpenCodeMutedOriginal')) {
+            if ($target.Name -eq 'OpenCode' -and -not $fleetCreatedFile -and $markerMatchesTarget -and
+                $null -ne $localData -and $localData.Contains('OpenCodeMutedOriginal')) {
                 if ($null -eq $originalAttention) { $originalAttention = [ordered]@{} }
                 $originalAttention['sound'] = [bool]$localData['OpenCodeMutedOriginal']
             }
@@ -692,7 +711,7 @@ function Remove-FleetNotifyOpenCodeSettings([string]$Path, $OriginalAttention, $
     $fleetSounds = @($installedSounds.Values | ForEach-Object { ConvertTo-FleetNotifyPathKey ([string]$_) })
     foreach ($key in @('done', 'permission', 'question', 'error', 'subagent_done')) {
         if (-not $installedSounds.Contains($key) -or -not $sounds.Contains($key)) { continue }
-        if ([string]$sounds[$key] -cne [string]$installedSounds[$key]) { continue }
+        if ([string]$sounds[$key] -ine [string]$installedSounds[$key]) { continue }
         if ($originalSounds.Contains($key)) {
             $originalValue = [string]$originalSounds[$key]
             if ((ConvertTo-FleetNotifyPathKey $originalValue) -ieq (ConvertTo-FleetNotifyPathKey ([string]$installedSounds[$key]))) { $sounds[$key] = $originalValue }

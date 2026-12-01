@@ -1010,6 +1010,67 @@ try {
     if (-not [bool]$muteFirstAfter['attention']['sound']) { throw 'Unmute after a mute-before-install left the OpenCode sound disabled.' }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
 
+    # 15n. A marker from another root does not overwrite the new root's user mute.
+    $markerA = Join-Path $tmpRoot 'marker-root-a'
+    $markerB = Join-Path $tmpRoot 'marker-root-b'
+    $markerPathA = Join-Path $markerA '.config/opencode/cli.json'
+    $markerPathB = Join-Path $markerB '.config/opencode/cli.json'
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $markerA -IgnoreEnvironment)
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -ConfigRoot $markerA -IgnoreEnvironment)
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $markerPathB))
+    '{"attention":{"enabled":true,"sound":false}}' | Set-Content -LiteralPath $markerPathB -NoNewline
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $markerB -IgnoreEnvironment)
+    $markerReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
+    $markerEntry = @($markerReceipt['Files'] | Where-Object { [string]$_['Client'] -ceq 'OpenCode' -and (ConvertTo-FleetNotifyPathKey ([string]$_['Path'])) -ieq (ConvertTo-FleetNotifyPathKey $markerPathB) })[0]
+    if ([bool]$markerEntry['OriginalAttention']['sound']) { throw 'A marker from another root overwrote the new root original.' }
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $false -ConfigRoot $markerB -IgnoreEnvironment)
+    $markerAfterB = Get-Content -LiteralPath $markerPathB -Raw | ConvertFrom-Json -AsHashtable
+    if ([bool]$markerAfterB['attention']['sound']) { throw 'Unmute overwrote the new root user mute.' }
+    $markerAfterA = Get-Content -LiteralPath $markerPathA -Raw | ConvertFrom-Json -AsHashtable
+    if (-not [bool]$markerAfterA['attention']['sound']) { throw 'The old root was not restored after the move.' }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
+    # 15o. Uninstall removes Fleet sounds when only the path case changes.
+    $caseHome = Join-Path $tmpRoot 'case-sound-home'
+    $casePath = Join-Path $caseHome '.config/opencode/cli.json'
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $caseHome -IgnoreEnvironment)
+    $caseSettings = Get-Content -LiteralPath $casePath -Raw | ConvertFrom-Json -AsHashtable
+    foreach ($key in @('done', 'permission', 'question', 'error', 'subagent_done')) {
+        $caseSettings['attention']['sounds'][$key] = ([string]$caseSettings['attention']['sounds'][$key]).ToLowerInvariant()
+    }
+    Write-FleetNotifyJson $casePath $caseSettings
+    [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $caseHome -IgnoreEnvironment)
+    if (Test-Path -LiteralPath $casePath -PathType Leaf) {
+        $caseAfter = Get-Content -LiteralPath $casePath -Raw | ConvertFrom-Json -AsHashtable
+        if ($caseAfter.Contains('attention') -and $caseAfter['attention'].Contains('sounds')) {
+            throw 'A case-only path change left Fleet OpenCode sounds.'
+        }
+    }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
+    # 15p. A symlinked OpenCode config stays a symlink.
+    $symlinkHome = Join-Path $tmpRoot 'symlink-home'
+    $symlinkPath = Join-Path $symlinkHome '.config/opencode/cli.json'
+    $symlinkTarget = Join-Path $tmpRoot 'symlink-target.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $symlinkPath))
+    '{"$schema":"https://opencode.ai/v2/cli.json","theme":{"name":"one-dark"}}' | Set-Content -LiteralPath $symlinkTarget -NoNewline
+    $symlinkCreated = $false
+    try {
+        New-Item -ItemType SymbolicLink -Path $symlinkPath -Target $symlinkTarget -ErrorAction Stop | Out-Null
+        $symlinkCreated = $true
+    } catch { }
+    if ($symlinkCreated) {
+        [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $symlinkHome -IgnoreEnvironment)
+        if ($null -eq (Get-Item -LiteralPath $symlinkPath -Force).LinkTarget) { throw 'Install replaced the config symlink.' }
+        [void](Uninstall-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $symlinkHome -IgnoreEnvironment)
+        if ($null -eq (Get-Item -LiteralPath $symlinkPath -Force).LinkTarget) { throw 'Uninstall replaced the config symlink.' }
+        $symlinkAfter = Get-Content -LiteralPath $symlinkTarget -Raw | ConvertFrom-Json -AsHashtable
+        if ($symlinkAfter['theme']['name'] -cne 'one-dark') { throw 'The symlink target lost its content.' }
+    } else {
+        Write-Output 'SKIP: a file symlink needs privilege that is not available here.'
+    }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
     # 16. Claude Watch hooks are reported as a conflict instead of being removed.
     $conflictHome = Join-Path $tmpRoot 'conflict-home'
     $conflictClaude = Join-Path $conflictHome '.claude/settings.json'
