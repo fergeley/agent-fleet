@@ -71,7 +71,7 @@ if ($notificationCommands.Count -eq 1) {
         exit 0
     }
     if ($UninstallNotifications) {
-        $result = Uninstall-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -DryRun:$DryRun
+        $result = Uninstall-FleetNotifyHooks -InstallRoot $InstallRoot -ConfigRoot $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment -DryRun:$DryRun
         $result | ConvertTo-Json -Depth 8
         exit 0
     }
@@ -86,6 +86,10 @@ if ($notificationCommands.Count -eq 1) {
         foreach ($name in @('Claude', 'Codex', 'Antigravity', 'OpenCode')) {
             Write-Output "  $name hooks: $($notificationStatus.Hooks.$name)"
         }
+        foreach ($conflict in @($notificationStatus.Conflicts)) {
+            Write-Output "  conflict: $($conflict.Kind) on $($conflict.Client), $(@($conflict.Events) -join ', ')"
+            if (-not [string]::IsNullOrWhiteSpace([string]$conflict.Message)) { Write-Output "  $($conflict.Message)" }
+        }
         if (@($notificationStatus.Log).Count -gt 0) {
             Write-Output 'Recent events:'
             foreach ($line in @($notificationStatus.Log)) { Write-Output "  $line" }
@@ -93,7 +97,7 @@ if ($notificationCommands.Count -eq 1) {
         exit 0
     }
     if ($MuteNotifications -or $UnmuteNotifications) {
-        $result = Set-FleetNotifyMuted -InstallRoot $InstallRoot -Muted:([bool]$MuteNotifications) -DryRun:$DryRun
+        $result = Set-FleetNotifyMuted -InstallRoot $InstallRoot -Muted:([bool]$MuteNotifications) -ConfigRoot $ConfigRoot -IgnoreEnvironment:$IgnoreEnvironment -DryRun:$DryRun
         $result | ConvertTo-Json -Depth 3
         exit 0
     }

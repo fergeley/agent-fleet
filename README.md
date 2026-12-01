@@ -92,7 +92,7 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 
 ## Notification sounds
 
-Agent Fleet can play a distinct sound when a client finishes, needs approval or a question, or reports an error where the client exposes one. The feature is opt-in and Windows-only.
+Agent Fleet can play an event-first sound when a client finishes, needs permission, asks a question, or reports an error. Each event has one motif. Each provider has a tone, so you hear what happened first and which agent second. The feature is opt-in and Windows-only.
 
 ```powershell
 agent-fleet -InstallNotifications
@@ -105,26 +105,40 @@ agent-fleet -UninstallNotifications
 
 The installer merges hooks into the user configuration for Claude Code, Codex, Antigravity, and OpenCode. It backs up each file and writes a receipt under `%LOCALAPPDATA%\AgentFleet\notifications`. Uninstall restores the original file when you have not edited it since installation; otherwise it removes only the Fleet settings and keeps your edits. If a backup is missing, it removes the Fleet hooks instead of deleting the file.
 
-- **Claude Code**: `Stop`, `Notification` with `permission_prompt|idle_prompt`, and `StopFailure`.
-- **Codex**: `Stop` and `PermissionRequest`. Codex requires you to review and trust the hooks once with `/hooks`. Codex has no error hook; its error matrix entry is for manual calls.
-- **Antigravity**: a `fleet-notify` hook entry with `PreToolUse` for `ask_permission|ask_question` and `Stop`. The Stop hook plays the error sound when the payload contains an error. Restart Antigravity after installation.
-- **OpenCode**: the built-in `attention` settings in `~/.config/opencode/cli.json` (or `tui.json` on older builds). Re-run `-InstallNotifications` after changing the OpenCode matrix or a local override; OpenCode reads the sound paths from its own configuration.
+- **Claude Code**: `Stop` plays `done`; `Notification` with `permission_prompt` plays `permission`; `Notification` with `idle_prompt` plays `attention`; `StopFailure` plays `error`. The idle prompt is not a real question, so it uses the attention fallback.
+- **Codex**: `Stop` plays `done`; `PermissionRequest` plays `permission`. Codex requires you to review and trust the hooks once with `/hooks`. Codex has no question or error hook.
+- **Antigravity**: a `fleet-notify` hook entry with `PreToolUse` for `ask_permission|ask_question` and `Stop`. The wrapper reads the tool name and plays `permission` or `question`. The Stop hook plays `error` when the payload contains an error. Restart Antigravity after installation.
+- **OpenCode**: the built-in `attention` settings in `~/.config/opencode/cli.json` (or `tui.json` on older builds). It plays `done`, `permission`, `question`, `error`, and `subagent_done` from the same event motifs. Re-run `-InstallNotifications` after changing the matrix or a local override. OpenCode applies its own focus and timing behavior; Fleet's `Focus` and `Coalesce` settings apply to the hook-based clients.
 
-The default sounds are Windows system sounds. `notifications.json` is the shipped matrix and is replaced on update. Add `notifications.local.json` in `%LOCALAPPDATA%\AgentFleet\notifications` to override a provider or job; it is preserved. The precedence is job override, provider override, default. `notifications.local.json` also accepts `"muted": true`. Set `"Focus": { "done": "unfocused" }` to skip the completion sound while Windows Terminal is in front; `attention` and `error` default to `always`.
+The shipped `notifications.json` holds `Events`, `Tones`, `Fallback`, `Focus`, and `Coalesce`. The tone names are `bell`, `pluck`, `marimba`, `glass`, and `neutral`. The notifier synthesizes short WAV files from note pairs and caches them under `%LOCALAPPDATA%\AgentFleet\notifications\sounds`. No audio files ship in the release. `notifications.json` is replaced on update. Add `notifications.local.json` in the same folder to override it; that file is preserved.
 
-The notifier plays sounds only by default. Pass `-Toast` to show a silent Windows toast with the job name and a short message; the toast never steals focus. `-MuteNotifications` changes only the Fleet notifier; OpenCode plays its own built-in attention sounds and must be muted in its own configuration.
+A local override can change the top-level `Events` or `Tones`, or set a provider or job entry. An entry can be a sound path, or an object with `Tone` and event values:
+
+```json
+{
+  "Tones": { "Claude": "marimba" },
+  "Events": { "done": { "Notes": [[523.25, 110], [783.99, 420]], "Gain": 0.55 } },
+  "Claude": { "permission": "C:\\sounds\\approve.wav" }
+}
+```
+
+The precedence is job override, provider override, top-level event, fallback. A job entry applies only to a hook-based client; OpenCode uses the provider and event settings. `notifications.local.json` also accepts `"muted": true`. The default `Focus` policy skips `done` and `subagent_done` while Windows Terminal, OpenConsole, conhost, WezTerm, Alacritty, Tabby, or Hyper is in front. It plays them when one of those terminals is not in front. A terminal host outside that list, such as the VS Code integrated terminal, is not recognized. `permission`, `question`, `attention`, and `error` always play. The default `Coalesce` window is 2 seconds for `done`, 0.6 seconds for `permission` and `question`, 0.8 seconds for `attention`, and none for `error` or `subagent_done`. `-Force` bypasses mute, focus, and coalesce.
+
+`-MuteNotifications` writes the local mute flag and also sets OpenCode `attention.sound` to `false`. `-UnmuteNotifications` restores the original OpenCode value when the file still has the muted value, and leaves a different value alone.
+
+The notifier plays sounds only by default. Pass `-Toast` to show a silent Windows toast with the job name and a short message; the toast never steals focus.
 
 Set `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `XDG_CONFIG_HOME` as persistent user environment variables before installing. Fleet panes start with the sign-in environment, so a variable set only in the current shell will not reach the client.
 
-Each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`. A named profile also receives `FLEET_PROFILE`. `-OpenTab` starts from the sign-in environment and does not receive these variables. `-Dispatch` inherits the calling shell's environment, so it receives any Fleet variables that are already there. In every case the client hooks still use the provider sound. A client outside Fleet can call the notifier directly:
+Each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`. A named profile also receives `FLEET_PROFILE`. `-OpenTab` starts from the sign-in environment and does not receive these variables. `-Dispatch` inherits the calling shell's environment, so it receives any Fleet variables that are already there. In every case the client hooks still use the provider tone. A client outside Fleet can call the notifier directly:
 
 ```powershell
 & "$env:LOCALAPPDATA\AgentFleet\notifications\FleetNotify.ps1" -Client Custom -Event attention -Message "Build failed"
 ```
 
-The notifier exits 0 and writes a JSONL log to `notify.log`. Use `-LogOnly` to test the resolution without playing a sound, `-Force` to ignore mute and focus, and `-Toast` to show the toast.
+The notifier exits 0 and writes a JSONL log to `notify.log`. Use `-LogOnly` to test the resolution without playing a sound, `-Force` to ignore mute, focus, and coalesce, and `-Toast` to show the toast. `-TestNotifications -DryRun` logs every supported provider and event pair without playing audio.
 
-If Claude Ping or another notifier is installed, remove its hooks before installing these. Two owners for one event produce two sounds.
+If Claude Watch is installed, `-StatusNotifications` reports the conflict. Fleet does not remove another extension's hooks. Disable Claude Watch in VS Code settings, or accept two sounds.
 
 Use `-Lock` on Windows or `--lock` on macOS and Linux when creating a reusable job worktree.
 Git applies the lock during creation. For an existing reusable worktree, run `git worktree lock <path>`.
@@ -159,5 +173,6 @@ Version 2.1.0 could not open its window, so its daily update check never ran, an
 ## Verification
 
 - Windows: `pwsh -NoLogo -NoProfile -File tests/Test-Fleet.ps1`
+- Windows: `pwsh -NoLogo -NoProfile -File tests/Test-Notify.ps1`
 - Windows desktop with Windows Terminal: `pwsh -NoLogo -NoProfile -File tests/Test-NativeLaunch.ps1`. It opens and closes Terminal windows of a temporary installation and runs a small PowerShell probe in place of each client. GitHub Actions cannot run it, because its runners have no desktop session with Windows Terminal.
 - macOS / Linux: `python3 -m unittest discover -s unix -p "test_*.py" -v`

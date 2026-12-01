@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('done', 'attention', 'error')]
+    [ValidateSet('done', 'permission', 'question', 'attention', 'error')]
     [string]$Event = 'done',
     [string]$Root = $PSScriptRoot,
     [switch]$LogOnly
@@ -25,7 +25,16 @@ try {
             $value = $payload.$field
             if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) { $message = [string]$value; break }
         }
-        if ($Event -eq 'done' -and -not [string]::IsNullOrWhiteSpace([string]$payload.error)) { $eventToPlay = 'error' }
+        if ($Event -eq 'done' -and -not [string]::IsNullOrWhiteSpace([string]$payload.error)) {
+            $eventToPlay = 'error'
+        } elseif ($Event -in @('attention', 'permission', 'question')) {
+            foreach ($field in @('tool_name', 'toolName', 'raw_tool_name', 'tool', 'name', 'event')) {
+                $value = [string]$payload.$field
+                if ([string]::IsNullOrWhiteSpace($value)) { continue }
+                if ($value -match 'question') { $eventToPlay = 'question'; break }
+                if ($value -match 'permission') { $eventToPlay = 'permission'; break }
+            }
+        }
     }
     $arguments = @{ Client = 'Antigravity'; Event = $eventToPlay; Root = $Root }
     if (-not [string]::IsNullOrWhiteSpace($message)) { $arguments['Message'] = $message }
@@ -33,7 +42,7 @@ try {
     & (Join-Path $Root 'FleetNotify.ps1') @arguments | Out-Null
 } catch { }
 
-if ($Event -eq 'attention') {
+if ($Event -eq 'attention' -or $Event -eq 'permission' -or $Event -eq 'question') {
     '{"decision":"allow"}'
 } else {
     '{"decision":"stop"}'
