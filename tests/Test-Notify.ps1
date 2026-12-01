@@ -6,6 +6,12 @@ $runtimeRoot = Join-Path $repoRoot 'runtime'
 
 $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ('agent-fleet-notify-test-' + [Guid]::NewGuid().ToString('n'))
 [void][IO.Directory]::CreateDirectory($tmpRoot)
+$oldFleetClient = $env:FLEET_CLIENT
+$oldFleetJob = $env:FLEET_JOB_ID
+$oldFleetProfile = $env:FLEET_PROFILE
+$env:FLEET_CLIENT = ''
+$env:FLEET_JOB_ID = ''
+$env:FLEET_PROFILE = ''
 
 function Read-NotifyLog([string]$Path) {
     @(Get-Content -LiteralPath $Path | ForEach-Object { $_ | ConvertFrom-Json })
@@ -989,6 +995,21 @@ try {
     }
     Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
 
+    # 15m. A mute before the first install keeps the true original sound.
+    $muteFirstHome = Join-Path $tmpRoot 'mute-first-home'
+    $muteFirstPath = Join-Path $muteFirstHome '.config/opencode/cli.json'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $muteFirstPath))
+    '{"attention":{"enabled":true,"sound":true}}' | Set-Content -LiteralPath $muteFirstPath -NoNewline
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $true -ConfigRoot $muteFirstHome -IgnoreEnvironment)
+    [void](Install-FleetNotifyHooks -InstallRoot $tmpRoot -ConfigRoot $muteFirstHome -IgnoreEnvironment)
+    $muteFirstReceipt = Get-Content -LiteralPath (Join-Path $notifyRoot 'install.json') -Raw | ConvertFrom-Json -AsHashtable
+    $muteFirstEntry = @($muteFirstReceipt['Files'] | Where-Object { [string]$_['Client'] -ceq 'OpenCode' })[0]
+    if (-not [bool]$muteFirstEntry['OriginalAttention']['sound']) { throw 'A mute before install lost the true original sound.' }
+    [void](Set-FleetNotifyMuted -InstallRoot $tmpRoot -Muted $false -ConfigRoot $muteFirstHome -IgnoreEnvironment)
+    $muteFirstAfter = Get-Content -LiteralPath $muteFirstPath -Raw | ConvertFrom-Json -AsHashtable
+    if (-not [bool]$muteFirstAfter['attention']['sound']) { throw 'Unmute after a mute-before-install left the OpenCode sound disabled.' }
+    Remove-Item -LiteralPath (Join-Path $notifyRoot 'notifications.local.json') -Force -ErrorAction SilentlyContinue
+
     # 16. Claude Watch hooks are reported as a conflict instead of being removed.
     $conflictHome = Join-Path $tmpRoot 'conflict-home'
     $conflictClaude = Join-Path $conflictHome '.claude/settings.json'
@@ -1039,5 +1060,8 @@ try {
 
     Write-Output 'PASS: notification sounds, event-first motifs, mute, installer merge, idempotence, uninstall, toast safety, config variables, Antigravity decisions, OpenCode mute, conflicts, and coalescing.'
 } finally {
+    $env:FLEET_CLIENT = $oldFleetClient
+    $env:FLEET_JOB_ID = $oldFleetJob
+    $env:FLEET_PROFILE = $oldFleetProfile
     if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force }
 }

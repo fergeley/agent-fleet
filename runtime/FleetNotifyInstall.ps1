@@ -613,6 +613,11 @@ function Install-FleetNotifyHooks([string]$InstallRoot, [string]$ConfigRoot = ''
                     }
                 }
             }
+            $fleetCreatedFile = $noReceiptContaminated -or ($null -ne $existingEntry -and [string]::IsNullOrWhiteSpace([string]$existingEntry['Backup']))
+            if ($target.Name -eq 'OpenCode' -and -not $fleetCreatedFile -and $null -ne $localData -and $localData.Contains('OpenCodeMutedOriginal')) {
+                if ($null -eq $originalAttention) { $originalAttention = [ordered]@{} }
+                $originalAttention['sound'] = [bool]$localData['OpenCodeMutedOriginal']
+            }
         }
         switch ($target.Name) {
             'Claude' { [void](Install-FleetNotifyClaude $target.Path $powerShell $notify -DryRun:$DryRun) }
