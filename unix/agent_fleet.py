@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -600,8 +601,43 @@ def find_ollama(manifest: dict[str, Any]) -> dict[str, Any]:
     return {"Path": None, "Source": None, "Note": "ollama was not found on PATH. Set the Ollama manifest field to use a specific executable."}
 
 
+def _split_host_port(hostport: str) -> tuple[str, str]:
+    """Split HOST:PORT like Go net.SplitHostPort. Raises ValueError when there is no port or the form is bad."""
+    i = hostport.rfind(":")
+    if i < 0:
+        raise ValueError("missing port")
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end < 0 or end + 1 == len(hostport) or end + 1 != i:
+            raise ValueError("bad bracketed address")
+        host, start_host, start_port = hostport[1:end], 1, end + 1
+    else:
+        host, start_host, start_port = hostport[:i], 0, 0
+        if ":" in host:
+            raise ValueError("too many colons")
+    if "[" in hostport[start_host:] or "]" in hostport[start_port:]:
+        raise ValueError("unexpected bracket")
+    return host, hostport[i + 1:]
+
+
+def _parse_ip(text: str) -> str | None:
+    """Return the Go style text of an IP address, or None when text is not one."""
+    if "%" in text:
+        return None
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return str(ip)
+
+
 def ollama_endpoint(host_value: str) -> dict[str, Any]:
-    """Parse OLLAMA_HOST the way Ollama does, mapping wildcard hosts to loopback for probing."""
+    """Parse OLLAMA_HOST like Ollama envconfig.Host, then map a wildcard host to loopback for probing.
+
+    The port can be 0, which Ollama turns into a random port. Fleet cannot probe that, so the caller must handle it.
+    """
     text = (host_value or "").strip()
     default_port = DEFAULT_OLLAMA_PORT
     if "://" in text:
@@ -613,35 +649,41 @@ def ollama_endpoint(host_value: str) -> dict[str, Any]:
     else:
         hostport = text
     hostport = hostport.split("/", 1)[0]
-    host = ""
-    port = None
-    if hostport.startswith("["):
-        end = hostport.find("]")
-        if end != -1 and hostport[end + 1:end + 2] in ("", ":"):
-            host = hostport[1:end]
-            port = hostport[end + 2:] if hostport[end + 1:end + 2] == ":" else None
-        else:
-            host = hostport.strip("[]")
-    elif hostport.count(":") == 1:
-        host, port = hostport.split(":", 1)
-    else:
-        host = hostport
-    if port is None:
-        port = DEFAULT_OLLAMA_PORT
-    elif not (port.isascii() and port.isdigit() and int(port) <= 65535):
-        port = default_port
-    if host in ("", "0.0.0.0", "::"):
+    try:
+        host, port = _split_host_port(hostport)
+    except ValueError:
+        host, port = DEFAULT_OLLAMA_HOST, default_port
+        ip = _parse_ip(hostport.strip("[]"))
+        if ip is not None:
+            host = ip
+        elif hostport:
+            host = hostport
+    number = int(port) if re.fullmatch(r"[+-]?[0-9]+", port) else -1
+    if not 0 <= number <= 65535:
+        number = int(default_port)
+    if host == "" or (_parse_ip(host) or host) in ("0.0.0.0", "::"):
         host = DEFAULT_OLLAMA_HOST
-    display = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    return {"Host": host, "Port": int(port), "Display": display}
+    display = f"[{host}]:{number}" if ":" in host else f"{host}:{number}"
+    return {"Host": host, "Port": number, "Display": display}
 
 
 def tcp_listening(host: str, port: int, timeout: float = 0.5) -> bool:
+    """Try every address of host, IPv4 first, so that the order of name resolution cannot hide a server."""
     try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError, OverflowError):
         return False
+    addresses = [info for info in infos if info[0] in (socket.AF_INET, socket.AF_INET6)]
+    addresses.sort(key=lambda info: info[0] != socket.AF_INET)
+    for family, kind, proto, _, address in addresses:
+        try:
+            with socket.socket(family, kind, proto) as probe:
+                probe.settimeout(timeout)
+                probe.connect(address)
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _ollama_endpoint_for(manifest: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
@@ -654,19 +696,30 @@ def _ollama_result(state: str, endpoint: dict[str, Any], executable: str | None,
     return {"Selected": selected, "State": state, "Host": endpoint["Display"], "Executable": executable, "Pid": pid, "Message": message}
 
 
+def _port_zero_result(endpoint: dict[str, Any]) -> dict[str, Any]:
+    return _ollama_result("unavailable", endpoint, None, f"Fleet cannot check a server on port 0 ({endpoint['Display']}), so it does not start one.")
+
+
 def ollama_state(manifest: dict[str, Any], selected: bool) -> dict[str, Any]:
-    """Describe the ollama service for plan and status output. Never starts anything."""
+    """Describe the ollama service for plan and status output. Never starts anything.
+
+    A service that is not selected is not probed: Listening is None, which means not checked.
+    """
     endpoint, _ = _ollama_endpoint_for(manifest)
     found = find_ollama(manifest)
-    listening = tcp_listening(endpoint["Host"], endpoint["Port"])
+    listening: bool | None = None
     if not selected:
         result = _ollama_result("disabled", endpoint, found["Path"], "ollama serve is not selected for launch.", selected=False)
-    elif listening:
-        result = _ollama_result("already-running", endpoint, found["Path"], f"Something is already listening on {endpoint['Display']}.")
-    elif found["Path"] is None:
-        result = _ollama_result("unavailable", endpoint, None, found["Note"])
+    elif endpoint["Port"] == 0:
+        result = _port_zero_result(endpoint)
     else:
-        result = _ollama_result("not-running", endpoint, found["Path"], f"ollama serve will be started on {endpoint['Display']}.")
+        listening = tcp_listening(endpoint["Host"], endpoint["Port"])
+        if listening:
+            result = _ollama_result("already-running", endpoint, found["Path"], f"Something is already listening on {endpoint['Display']}.")
+        elif found["Path"] is None:
+            result = _ollama_result("unavailable", endpoint, None, found["Note"])
+        else:
+            result = _ollama_result("not-running", endpoint, found["Path"], f"ollama serve will be started on {endpoint['Display']}.")
     result["Listening"] = listening
     return result
 
@@ -680,6 +733,8 @@ def start_ollama_server(
     """Start a detached `ollama serve` unless the endpoint already answers. Never raises, never stops it."""
     endpoint, env_overrides = _ollama_endpoint_for(manifest)
     try:
+        if endpoint["Port"] == 0:
+            return _port_zero_result(endpoint)
         if tcp_listening(endpoint["Host"], endpoint["Port"]):
             return _ollama_result("already-running", endpoint, None, f"Something is already listening on {endpoint['Display']}.")
         found = find_ollama(manifest)
@@ -696,7 +751,7 @@ def start_ollama_server(
         state_dir = Path(state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
         log_path = state_dir / "ollama-serve.log"
-        with log_path.open("ab") as log_handle:
+        with log_path.open("wb") as log_handle:  # each start replaces the log of the one before
             proc = popen([exe, "serve"], stdout=log_handle, **spawn_args)
         deadline = time.monotonic() + ready_timeout
         while True:
@@ -713,13 +768,18 @@ def start_ollama_server(
 
 
 def launch_summary(manifest: dict[str, Any], install_root: Path, profile: str = "") -> dict[str, Any]:
-    prefs = read_launch_preferences_or_none(launch_preferences_path(install_root, profile))
+    problem = ""
+    try:
+        prefs = read_launch_preferences(launch_preferences_path(install_root, profile))
+    except ValueError as exc:
+        prefs, problem = None, str(exc)  # an invalid file launches every job
     selection = launch_selection(manifest, prefs)
     return {
         "Selection": selection["Source"],
         "DontAskAgain": selection["DontAskAgain"],
         "SelectedJobs": selection["SelectedJobs"],
         "SkippedJobs": selection["SkippedJobs"],
+        "Problem": problem,
         "Services": {"Ollama": ollama_state(manifest, selection["Ollama"])},
     }
 
@@ -1340,32 +1400,66 @@ def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, A
     return {"Result": "updated", "Version": rel["Version"], "SourceCommit": head}
 
 
+FLEET_JOBS_OPTION = "@agent_fleet_jobs"
+
+
+def tmux_session_jobs(session: str) -> list[str] | None:
+    """Return the job IDs that Fleet recorded when it created the session, or None when they cannot be read."""
+    try:
+        proc = subprocess.run(["tmux", "show-options", "-v", "-t", session, FLEET_JOBS_OPTION], capture_output=True, text=True)
+    except OSError:
+        return None
+    recorded = proc.stdout.strip()
+    if proc.returncode != 0 or not recorded:
+        return None
+    return recorded.split(",")
+
+
+def tmux_attach(action: str, session: str, notice: str = "") -> None:
+    """Attach or switch to the session. A notice shows inside tmux for ten seconds, as tmux has no client before this."""
+    command = ["tmux", action, "-t", session]
+    if notice:
+        # One tmux call, so that the message goes to the client that this call creates.
+        proc = subprocess.run([*command, ";", "display-message", "-d", "10000", notice.replace("#", "##")])
+        if proc.returncode == 0:
+            return
+    subprocess.run(command, check=True)
+
+
 def launch_tmux(
     manifest: dict[str, Any],
     install_root: Path,
     job_id: str = "",
     profile: str = "",
     job_ids: list[str] | None = None,
-    before_attach: Callable[[], None] | None = None,
+    before_attach: Callable[[], str | None] | None = None,
 ) -> int:
     if not shutil.which("tmux"):
         raise RuntimeError("Agent Fleet on macOS/Linux requires tmux on PATH.")
     plan = build_launch_plan(manifest, install_root, job_id=job_id, profile=profile, job_ids=job_ids)
     for session_plan in plan["Sessions"]:
         session = session_plan["SessionName"]
+        planned = [job["Id"] for job in session_plan.get("Jobs", [])]
         if not tmux_has_session(session):
             for cmd in session_plan["TmuxCommands"]:
                 subprocess.run(["tmux", *cmd], check=True)
+            if planned:
+                subprocess.run(["tmux", "set-option", "-t", session, FLEET_JOBS_OPTION, ",".join(planned)], check=True)
+            continue
+        # A session that is still running keeps its panes, so a job that was selected since then did not open.
+        held = tmux_session_jobs(session)
+        missing = [name for name in planned if held is not None and name not in held]
+        if missing:
+            print(
+                f"tmux session {session} is already running without {', '.join(missing)}. "
+                f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open them."
+            )
     # Attaching blocks until the person detaches, so work that must follow the sessions runs here.
-    if before_attach is not None:
-        before_attach()
+    notice = before_attach() if before_attach is not None else None
     if len(plan["Sessions"]) == 1:
         session = plan["Sessions"][0]["SessionName"]
         if sys.stdout.isatty():
-            if os.environ.get("TMUX"):
-                subprocess.run(["tmux", "switch-client", "-t", session], check=True)
-            else:
-                subprocess.run(["tmux", "attach-session", "-t", session], check=True)
+            tmux_attach("switch-client" if os.environ.get("TMUX") else "attach-session", session, notice or "")
         else:
             print(f"tmux session ready: {session} (attach with: tmux attach -t {session})")
     else:
@@ -1385,6 +1479,11 @@ def format_launch_line(launch: dict[str, Any]) -> str:
     return f"Launch selection ({launch['Selection']}): {selected}; skipped: {skipped}"
 
 
+def format_launch_problem(launch: dict[str, Any] | None) -> list[str]:
+    problem = (launch or {}).get("Problem") or ""
+    return [f"Launch preferences: {problem}"] if problem else []
+
+
 def format_status_watch(snap: dict[str, Any]) -> str:
     prof = f" [profile: {snap['Profile']}]" if snap.get("Profile") else ""
     lines = [
@@ -1401,6 +1500,7 @@ def format_status_watch(snap: dict[str, Any]) -> str:
     cs = snap.get("ProviderSessions", {}).get("Claude", {})
     if cs.get("State") == "observed":
         lines.append(f"Claude sessions: {len(cs.get('Sessions', []))}")
+    lines.extend(format_launch_problem(snap.get("Launch")))
     lines.append(format_ollama_line(snap.get("Launch")))
     return "\n".join(lines)
 
@@ -1461,15 +1561,18 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
         return 0
     launch = launch_summary(manifest, install_root, profile=profile)
 
-    def start_services() -> None:
+    def start_services() -> str | None:
         # After the tmux sessions, so that a missing or slow server never holds them back.
+        # Returns a notice for tmux to show after the attach has hidden these lines.
         if not launch["Services"]["Ollama"]["Selected"]:
-            return
+            return None
         result = start_ollama_server(manifest, resolve_state_dir(install_root, profile))
         if result["State"] == "unavailable":
-            print(f"ollama serve unavailable: {result['Message']}", file=sys.stderr)
-        else:
-            print(f"ollama serve: {result['State']} ({result['Host']})")
+            notice = f"ollama serve unavailable: {result['Message']}"
+            print(notice, file=sys.stderr)
+            return notice
+        print(f"ollama serve: {result['State']} ({result['Host']})")
+        return None
 
     if not launch["SelectedJobs"]:
         print("No jobs are selected for this launch. Run agent-fleet --select to change the selection.")
@@ -1565,6 +1668,8 @@ def main(argv: list[str] | None = None) -> int:
                 git_txt = f"{git['Branch']} ({git['DirtyCount']} dirty)" if git["State"] == "observed" else "unavailable"
                 print(f"{row['Configured'].get('Tab', 'fleet')} / {row['Id']}: {row['Configured']['Client']} | tmux {row['Session']['State']} | git {git_txt}")
             print(format_launch_line(snap["Launch"]))
+            for line in format_launch_problem(snap["Launch"]):
+                print(line)
             print(format_ollama_line(snap["Launch"]))
         return 0
     if args.job:

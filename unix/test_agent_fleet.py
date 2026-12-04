@@ -607,9 +607,11 @@ class LaunchSelectorTests(unittest.TestCase):
         calls = mock.Mock()
         calls.start.return_value = {"State": "started", "Host": "127.0.0.1:1", "Message": ""}
 
+        notices: list = []
+
         def fake_tmux(*args: object, **kwargs: object) -> int:
             calls.sessions_created()
-            kwargs["before_attach"]()
+            notices.append(kwargs["before_attach"]())
             calls.attached()
             return 0
 
@@ -620,6 +622,7 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls.mock_calls], ["tmux", "sessions_created", "start", "attached"])
         self.assertEqual(calls.tmux.call_args.kwargs["job_ids"], ["job-1", "job-3"])
         self.assertIn("ollama serve: started", out)
+        self.assertEqual(notices, [None])
 
         # an unavailable ollama is reported on stderr and does not stop the launch
         calls.reset_mock()
@@ -628,6 +631,7 @@ class LaunchSelectorTests(unittest.TestCase):
             code, _, err = self.run_main(self.main_args(manifest))
         self.assertEqual(code, 0)
         self.assertIn("no binary", err)
+        self.assertEqual(notices[-1], "ollama serve unavailable: no binary")
         calls.tmux.assert_called_once()
 
     def test_launch_tmux_runs_before_attach_after_creating_sessions(self) -> None:
@@ -691,7 +695,20 @@ class LaunchSelectorTests(unittest.TestCase):
             ("https://myhost:5000", "myhost", 5000, "myhost:5000"),
             ("https://myhost:", "myhost", 443, "myhost:443"),
             ("http://myhost:", "myhost", 80, "myhost:80"),
-            ("http://myhost/path/x", "myhost", 11434, "myhost:11434"),
+            ("http://myhost/path/x", "myhost", 80, "myhost:80"),
+            ("https://myhost", "myhost", 443, "myhost:443"),
+            ("ftp://myhost", "myhost", 11434, "myhost:11434"),
+            ("h:", "h", 11434, "h:11434"),
+            ("h:abc", "h", 11434, "h:11434"),
+            ("h:123456", "h", 11434, "h:11434"),
+            ("h:-1", "h", 11434, "h:11434"),
+            ("h:+7", "h", 7, "h:7"),
+            (":7", "127.0.0.1", 7, "127.0.0.1:7"),
+            ("[0:0::0]:80", "127.0.0.1", 80, "127.0.0.1:80"),
+            ("[::1", "::1", 11434, "[::1]:11434"),
+            ("a:b:c", "a:b:c", 11434, "[a:b:c]:11434"),
+            ("h:0", "h", 0, "h:0"),
+            ("http://[::1]:0", "::1", 0, "[::1]:0"),
             ("[::1]:5000", "::1", 5000, "[::1]:5000"),
             ("[::1]", "::1", 11434, "[::1]:11434"),
             ("::1", "::1", 11434, "[::1]:11434"),
@@ -731,6 +748,33 @@ class LaunchSelectorTests(unittest.TestCase):
             self.assertTrue(af.tcp_listening("127.0.0.1", server.getsockname()[1]))
         self.assertFalse(af.tcp_listening("127.0.0.1", free_port()))
 
+    def test_tcp_listening_finds_a_server_by_a_name_that_resolves_to_several_addresses(self) -> None:
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            port = server.getsockname()[1]
+            # the IPv6 address comes first, as some resolvers order them, and nothing listens on it
+            infos = [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+            ]
+            with mock.patch.object(af.socket, "getaddrinfo", return_value=infos):
+                self.assertTrue(af.tcp_listening("somehost", port))
+            with mock.patch.object(af.socket, "getaddrinfo", side_effect=socket.gaierror("no name")):
+                self.assertFalse(af.tcp_listening("somehost", port))
+
+    def test_tcp_listening_resolves_localhost(self) -> None:
+        try:
+            names = {info[4][0] for info in socket.getaddrinfo("localhost", None, socket.AF_INET)}
+        except OSError:
+            names = set()
+        if "127.0.0.1" not in names:
+            self.skipTest("localhost does not resolve to 127.0.0.1 on this machine")
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            self.assertTrue(af.tcp_listening("localhost", server.getsockname()[1]))
+
     def test_start_ollama_already_listening_does_not_spawn(self) -> None:
         with socket.socket() as server:
             server.bind(("127.0.0.1", 0))
@@ -742,8 +786,10 @@ class LaunchSelectorTests(unittest.TestCase):
             popen.assert_not_called()
             self.assertEqual((result["State"], result["Host"], result["Selected"], result["Pid"]), ("already-running", f"127.0.0.1:{port}", True, None))
             self.assertEqual(af.ollama_state(manifest, True)["State"], "already-running")
-            disabled = af.ollama_state(manifest, False)
-            self.assertEqual((disabled["State"], disabled["Listening"], disabled["Selected"]), ("disabled", True, False))
+            with mock.patch.object(af, "tcp_listening") as probe:
+                disabled = af.ollama_state(manifest, False)
+            probe.assert_not_called()
+            self.assertEqual((disabled["State"], disabled["Listening"], disabled["Selected"]), ("disabled", None, False))
 
     def test_start_ollama_missing_binary_is_unavailable(self) -> None:
         port = free_port()
@@ -803,6 +849,115 @@ class LaunchSelectorTests(unittest.TestCase):
         result = af.start_ollama_server(manifest, state_dir, popen=failing)
         self.assertEqual(result["State"], "unavailable")
         self.assertIn("cannot spawn", result["Message"])
+
+    def test_port_zero_is_unavailable_and_never_started(self) -> None:
+        manifest = {"Ollama": str(self.cli), "OllamaEnv": {"OLLAMA_HOST": "127.0.0.1:0"}}
+        popen = mock.Mock()
+        with mock.patch.object(af, "tcp_listening") as probe:
+            state = af.ollama_state(manifest, True)
+            started = af.start_ollama_server(manifest, self.work / "state", popen=popen)
+            disabled = af.ollama_state(manifest, False)
+        probe.assert_not_called()
+        popen.assert_not_called()
+        for result in (state, started):
+            self.assertEqual(result["State"], "unavailable")
+            self.assertIn("port 0", result["Message"])
+            self.assertIn("does not start one", result["Message"])
+        self.assertIsNone(state["Listening"])
+        self.assertEqual(disabled["State"], "disabled")
+
+    def test_start_ollama_replaces_the_log_of_the_previous_start(self) -> None:
+        manifest = {"Ollama": str(self.cli), "OllamaEnv": {"OLLAMA_HOST": f"127.0.0.1:{free_port()}"}}
+        state_dir = self.work / "state"
+        state_dir.mkdir()
+        log = state_dir / "ollama-serve.log"
+        log.write_text("old run\n", encoding="utf-8")
+
+        def popen(cmd, stdout, **kwargs):
+            stdout.write(b"new run\n")
+            return mock.Mock(pid=1, poll=mock.Mock(return_value=3))
+
+        result = af.start_ollama_server(manifest, state_dir, popen=popen)
+        self.assertEqual(result["State"], "unavailable")
+        self.assertEqual(log.read_text(encoding="utf-8"), "new run\n")
+
+    def test_invalid_launch_preferences_are_named_in_the_summary_and_the_status_text(self) -> None:
+        manifest = self.manifest()
+        self.assertEqual(af.launch_summary(manifest, self.install)["Problem"], "")
+        _, out, _ = self.run_main(self.main_args(manifest, "--status"))
+        self.assertNotIn("Launch preferences:", out)
+        path = self.prefs_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        launch = af.launch_summary(manifest, self.install)
+        self.assertIn("not valid JSON", launch["Problem"])
+        self.assertEqual(launch["SelectedJobs"], ["job-1", "job-2", "job-3"])
+        code, out, _ = self.run_main(self.main_args(manifest, "--status"))
+        self.assertEqual(code, 0)
+        self.assertEqual(len([line for line in out.splitlines() if line.startswith("Launch preferences: ")]), 1)
+        self.assertIn(f"Launch preferences: {launch['Problem']}", out)
+        _, out, _ = self.run_main(self.main_args(manifest, "--status", "--json"))
+        self.assertEqual(json.loads(out)["Launch"]["Problem"], launch["Problem"])
+        self.assertIn("Launch preferences:", af.format_status_watch(af.status_snapshot(manifest, self.install)))
+
+    # tmux sessions that already run
+
+    def tmux_fake(self, existing: bool, recorded: str | None, calls: list) -> object:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[:2] == ["tmux", "show-options"]:
+                if recorded is None:
+                    return subprocess.CompletedProcess(cmd, 1, "", "unknown option")
+                return subprocess.CompletedProcess(cmd, 0, recorded + "\n", "")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        return fake_run
+
+    def run_launch_tmux(self, existing: bool, recorded: str | None, before_attach: object = None, tty: bool = False) -> tuple:
+        calls: list = []
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [["new-session", "-d", "-s", "fleet-a"]], "Jobs": [{"Id": "job-1"}, {"Id": "job-3"}]}]}
+        class Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return tty
+
+        out = Terminal()
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", return_value=existing), \
+                mock.patch.object(af.subprocess, "run", side_effect=self.tmux_fake(existing, recorded, calls)), \
+                mock.patch.dict(af.os.environ, {"TMUX": ""}), \
+                contextlib.redirect_stdout(out):
+            code = af.launch_tmux(self.manifest(), self.install, before_attach=before_attach)
+        self.assertEqual(code, 0)
+        return calls, out.getvalue()
+
+    def test_a_new_session_records_its_jobs(self) -> None:
+        calls, out = self.run_launch_tmux(False, None)
+        self.assertEqual(calls, [["tmux", "new-session", "-d", "-s", "fleet-a"], ["tmux", "set-option", "-t", "fleet-a", "@agent_fleet_jobs", "job-1,job-3"]])
+        self.assertNotIn("already running", out)
+
+    def test_a_running_session_without_a_selected_job_says_how_to_open_it(self) -> None:
+        calls, out = self.run_launch_tmux(True, "job-1")
+        self.assertIn("tmux session fleet-a is already running without job-3. Close it (tmux kill-session -t fleet-a) and run agent-fleet again to open them.", out)
+        self.assertFalse([c for c in calls if c[1] in ("new-session", "set-option")])
+        _, out = self.run_launch_tmux(True, "job-3,job-1")
+        self.assertNotIn("already running without", out)
+        # a session that cannot be inspected gets no message
+        _, out = self.run_launch_tmux(True, None)
+        self.assertNotIn("already running without", out)
+
+    def test_an_unavailable_ollama_shows_inside_tmux_when_attaching(self) -> None:
+        calls, _ = self.run_launch_tmux(True, "job-1,job-3", before_attach=lambda: "ollama serve unavailable: no #1", tty=True)
+        attach = calls[-1]
+        self.assertEqual(attach[:4], ["tmux", "attach-session", "-t", "fleet-a"])
+        self.assertEqual(attach[4:], [";", "display-message", "-d", "10000", "ollama serve unavailable: no ##1"])
+        calls, _ = self.run_launch_tmux(True, "job-1,job-3", before_attach=lambda: None, tty=True)
+        self.assertEqual(calls[-1], ["tmux", "attach-session", "-t", "fleet-a"])
+        # a tmux that rejects the notice still attaches
+        outcomes = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]
+        with mock.patch.object(af.subprocess, "run", side_effect=outcomes) as run:
+            af.tmux_attach("attach-session", "fleet-a", "note")
+        self.assertEqual(run.call_args_list[1].args[0], ["tmux", "attach-session", "-t", "fleet-a"])
 
     def test_ollama_host_falls_back_to_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"OLLAMA_HOST": "envhost:1234"}):
