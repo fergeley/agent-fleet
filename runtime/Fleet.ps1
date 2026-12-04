@@ -197,16 +197,6 @@ function Format-FleetStatusWatchText($Snapshot, [string]$ProfileName) {
     $lines -join [Environment]::NewLine
 }
 
-function Format-FleetLaunchStatusLines($Launch) {
-    if ($null -eq $Launch) { return @() }
-    $skipped = if (@($Launch.SkippedJobs).Count -gt 0) { "; skipped: $(@($Launch.SkippedJobs) -join ', ')" } else { '' }
-    $selected = if (@($Launch.SelectedJobs).Count -gt 0) { @($Launch.SelectedJobs) -join ', ' } else { 'no jobs' }
-    $remember = if ($Launch.DontAskAgain) { ', remembered' } else { '' }
-    $ollama = $Launch.Services.Ollama
-    $address = if ($ollama.Host) { " ($($ollama.Host))" } else { '' }
-    @("Launch selection ($($Launch.Selection)$remember): $selected$skipped", "ollama serve: $($ollama.State)$address")
-}
-
 if ($Status) {
     if ($Watch) {
         $iteration = 0
@@ -277,31 +267,32 @@ if ($launchSelection) {
     if ($ollama.State -ceq 'unavailable') { $ollamaNotice = "Agent Fleet could not start ollama serve. $($ollama.Message)" }
 }
 $outcome | ConvertTo-Json -Depth 8
-if ($ollamaNotice -and $outcome.Result -notin @('partial', 'error')) {
-    if ($Quiet) {
-        try {
-            $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ollamaNotice))
-            $popup = "`$null = (New-Object -ComObject WScript.Shell).Popup([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$text')), 30, 'Agent Fleet', 48)"
-            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popup))
-            Start-Process -FilePath $manifest.PowerShell -ArgumentList "-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand $encoded" -WindowStyle Hidden
-        } catch { }
-    } else {
-        Write-Warning $ollamaNotice
-    }
+$launchFailed = $outcome.Result -in @('partial', 'error')
+if ($ollamaNotice -and -not $Quiet) { Write-Warning $ollamaNotice }
+# A quiet launch shows one notice: when a job failed too, the job notice below carries the ollama notice.
+if ($ollamaNotice -and $Quiet -and -not $launchFailed) {
+    try {
+        $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ollamaNotice))
+        $popup = "`$null = (New-Object -ComObject WScript.Shell).Popup([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$text')), 30, 'Agent Fleet', 48)"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popup))
+        Start-Process -FilePath $manifest.PowerShell -ArgumentList "-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand $encoded" -WindowStyle Hidden
+    } catch { }
 }
-if ($outcome.Result -in @('partial', 'error')) {
+if ($launchFailed) {
+    $launchNotice = Format-FleetLaunchNotice $outcome $Profile
+    if ($ollamaNotice) { $launchNotice += "`n`n$ollamaNotice" }
     try {
         $notifyScript = Join-Path $InstallRoot 'notifications/FleetNotify.ps1'
         $notifyReceipt = Join-Path $InstallRoot 'notifications/install.json'
         if ((Test-Path -LiteralPath $notifyScript -PathType Leaf) -and (Test-Path -LiteralPath $notifyReceipt -PathType Leaf)) {
-            & $notifyScript -Client Fleet -Event error -Message (Format-FleetLaunchNotice $outcome $Profile) -Root (Join-Path $InstallRoot 'notifications') | Out-Null
+            & $notifyScript -Client Fleet -Event error -Message $launchNotice -Root (Join-Path $InstallRoot 'notifications') | Out-Null
         }
     } catch { }
     if ($Quiet) {
         # A quiet launch, such as the Startup shortcut, has no console. A separate process shows the notice,
         # so that the launch lock is not held while it waits for the person to close it.
         try {
-            $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Format-FleetLaunchNotice $outcome $Profile)))
+            $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($launchNotice))
             $popup = "`$null = (New-Object -ComObject WScript.Shell).Popup([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$text')), 0, 'Agent Fleet', 48)"
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popup))
             Start-Process -FilePath $manifest.PowerShell -ArgumentList "-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand $encoded" -WindowStyle Hidden

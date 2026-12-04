@@ -123,6 +123,11 @@ try {
             if ($LaunchSelector) { $selectArgs.LaunchSelector = $LaunchSelector }
             $decision = (& $selectorScript @selectArgs | Out-String) | ConvertFrom-Json
             if ($decision.Result -ceq 'cancel') { exit 0 }
+            if ($decision.Result -ceq 'error') { throw $decision.Message }
+            # The selector failed before anyone chose, for example without a desktop: the launch uses the saved choice.
+            if ($decision.Reason -ceq 'unavailable' -and $decision.Message -and -not $Quiet) {
+                Write-Warning "The launch selector could not run, so Fleet uses the saved choice: $($decision.Message)"
+            }
         } elseif ($Select) {
             throw 'This Fleet runtime has no launch selector. Run agent-fleet -Update, or install Agent Fleet again.'
         }

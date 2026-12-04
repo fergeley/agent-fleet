@@ -322,8 +322,8 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
     return $resolved.ToArray()
 }
 
-# The optional Ollama path of a manifest must be an absolute ASCII path: the installer writes it into ASCII files,
-# and a quote or a percent sign would change a command line. Returns the reason, or '' when the path is valid.
+# The optional Ollama path of a manifest must be absolute and printable ASCII, the same rule as the PowerShell path,
+# with no quote or percent sign, which a command line could read differently. Returns the reason, or '' when it is valid.
 function Get-FleetOllamaPathProblem($Path) {
     if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path)) { return 'The Ollama manifest field must be a path to ollama.exe.' }
     if ($Path -cmatch '[^\x20-\x7E]') { return 'The Ollama path must use printable ASCII characters only.' }
@@ -364,37 +364,48 @@ function Find-FleetOllamaExecutable($Manifest) {
     $command = Get-Command ollama.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command -and $command.Source) { $candidates.Add($command.Source) }
     if ($env:LOCALAPPDATA) { $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs/Ollama/ollama.exe')) }
+    $rejected = ''
     foreach ($candidate in $candidates) {
         $full = [IO.Path]::GetFullPath($candidate)
-        if ((Test-Path -LiteralPath $full -PathType Leaf) -and -not (Get-FleetOllamaPathProblem $full)) {
-            return [pscustomobject]@{ Path = $full; Source = 'detected'; Note = '' }
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+        if (-not (Get-FleetOllamaPathProblem $full)) { return [pscustomobject]@{ Path = $full; Source = 'detected'; Note = '' } }
+        if (-not $rejected) {
+            $rejected = "ollama.exe is at $full, but Fleet accepts only a path with printable ASCII characters and no quote or percent sign. Install Ollama in such a folder and set Ollama in manifest.json."
         }
     }
-    [pscustomobject]@{ Path = $null; Source = $null; Note = 'ollama.exe was not found. Install Ollama, or set Ollama in manifest.json.' }
+    $note = if ($rejected) { $rejected } else { 'ollama.exe was not found. Install Ollama, or set Ollama in manifest.json.' }
+    [pscustomobject]@{ Path = $null; Source = $null; Note = $note }
 }
 
-# The address that ollama serve listens on, read as Ollama reads OLLAMA_HOST. A wildcard host is probed on loopback.
+# The address that ollama serve listens on, read as Ollama's envconfig.Host() reads OLLAMA_HOST: http:// and https://
+# change the default port to 80 and 443, and a missing or invalid port is the default port. Fleet adds two rules: a
+# wildcard or empty host is probed on loopback, and port 0 (a random port, which Fleet cannot probe) throws.
 function Get-FleetOllamaEndpoint([string]$HostValue) {
-    $value = if ([string]::IsNullOrWhiteSpace($HostValue)) { '127.0.0.1:11434' } else { $HostValue.Trim() }
-    $value = $value -replace '^[A-Za-z][A-Za-z0-9+.-]*://', ''
+    $value = if ($null -eq $HostValue) { '' } else { $HostValue.Trim() }
+    $defaultPort = 11434
+    $schemeEnd = $value.IndexOf('://')
+    if ($schemeEnd -ge 0) {
+        $scheme = $value.Substring(0, $schemeEnd)
+        if ($scheme -ceq 'http') { $defaultPort = 80 } elseif ($scheme -ceq 'https') { $defaultPort = 443 }
+        $value = $value.Substring($schemeEnd + 3)
+    }
     $slash = $value.IndexOf('/')
     if ($slash -ge 0) { $value = $value.Substring(0, $slash) }
+    # As Go's net.SplitHostPort: [host]:port, or host:port with one colon. Anything else is a host without a port.
     $hostName = $value
-    $port = 11434
-    # One colon separates a port; a bare IPv6 address has several and keeps the default port. An empty port is the default.
-    $portText = ''
-    if ($value -match '^\[(?<host>[^\]]*)\](?::(?<port>.*))?$') {
-        $hostName = $Matches.host
-        $portText = [string]$Matches.port
-    } elseif ($value -match '^(?<host>[^:]*):(?<port>[^:]*)$') {
+    $address = $null
+    if ([Net.IPAddress]::TryParse($value.Trim('[', ']'), [ref]$address)) { $hostName = $value.Trim('[', ']') }
+    $portText = $null
+    if ($value -match '^\[(?<host>[^\]]*)\]:(?<port>[^:]*)$' -or $value -match '^(?<host>[^:\[\]]*):(?<port>[^:]*)$') {
         $hostName = $Matches.host
         $portText = $Matches.port
     }
-    if ($portText) {
-        if ($portText -notmatch '^\d{1,5}$') { throw "The OLLAMA_HOST port is invalid: $HostValue" }
-        $port = [int]$portText
+    $port = $defaultPort
+    $parsed = 0L
+    if ($null -ne $portText -and $portText -match '^[+-]?\d{1,10}$' -and [long]::TryParse($portText, [ref]$parsed) -and $parsed -ge 0 -and $parsed -le 65535) {
+        $port = [int]$parsed
     }
-    if ($port -lt 1 -or $port -gt 65535) { throw "The OLLAMA_HOST port is invalid: $HostValue" }
+    if ($port -eq 0) { throw "OLLAMA_HOST asks for port 0, a random port. Fleet cannot check a server there, so it does not start one: $HostValue" }
     if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName -in @('0.0.0.0', '::')) { $hostName = '127.0.0.1' }
     $display = if ($hostName.Contains(':')) { "[$hostName]:$port" } else { "${hostName}:$port" }
     [pscustomobject]@{ Host = $hostName; Port = $port; Display = $display }

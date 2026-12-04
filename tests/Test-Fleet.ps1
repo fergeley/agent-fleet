@@ -1133,20 +1133,34 @@ public static class FleetTestWindows {
                 throw "An invalid preferences file was not treated as no choice: $olBad -> $($olSelection | ConvertTo-Json -Compress)"
             }
         }
+        # An invalid file is reported in Launch.Problem and does not change the result or the exit code of -Status.
+        Remove-Item -LiteralPath $olPrefs -Force
+        $olClean = Get-FleetLifecycleStatus $olRoot (Get-FleetLaunchLockHash $olRoot) ''
         [IO.File]::WriteAllText($olPrefs, '{bad')
         $olStatus = Get-FleetLifecycleStatus $olRoot (Get-FleetLaunchLockHash $olRoot) ''
-        if (@($olStatus.Diagnostics | Where-Object { $_.Code -ceq 'launch-preferences-invalid' }).Count -ne 1 -or $olStatus.Result -cne 'degraded' -or
-            $olStatus.Launch.Selection -cne 'default' -or @($olStatus.Launch.SelectedJobs).Count -ne 3) {
-            throw "The status did not report the invalid preferences: $($olStatus.Diagnostics | ConvertTo-Json -Compress)"
+        if (-not $olStatus.Launch.Problem -or $olClean.Launch.Problem -or $olStatus.Result -cne $olClean.Result -or $olStatus.ExitCode -ne $olClean.ExitCode -or
+            @($olStatus.Diagnostics).Count -ne @($olClean.Diagnostics).Count -or $olStatus.Launch.Selection -cne 'default' -or @($olStatus.Launch.SelectedJobs).Count -ne 3) {
+            throw "The status did not report the invalid preferences in Launch.Problem alone: $($olStatus.Launch | ConvertTo-Json -Compress -Depth 4)"
         }
+        $olStatusText = Format-FleetLaunchStatusLines $olStatus.Launch
+        if (-not (@($olStatusText) -like 'Launch preferences: *')) { throw "The status text did not show the preferences problem: $($olStatusText -join ' | ')" }
         Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $false } $false $false)
         [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector)
         if ($global:FleetTestSelector.Calls -ne 1 -or @($global:FleetTestSelector.Model.Jobs | Where-Object { -not $_.Checked }).Count -ne 0) {
             throw 'An invalid preferences file was not offered as all jobs checked.'
         }
         $olStatus = Get-FleetLifecycleStatus $olRoot (Get-FleetLaunchLockHash $olRoot) ''
-        if (@($olStatus.Diagnostics | Where-Object { $_.Code -ceq 'launch-preferences-invalid' }).Count -ne 0 -or (@($olStatus.Launch.SkippedJobs) -join ',') -cne 'job-3') {
+        if ($olStatus.Launch.Problem -or (@($olStatus.Launch.SkippedJobs) -join ',') -cne 'job-3') {
             throw "A new choice did not replace the invalid preferences: $($olStatus.Launch | ConvertTo-Json -Compress -Depth 4)"
+        }
+
+        # A choice that cannot be saved is an error: the locked launch would otherwise apply an older choice.
+        $nsRoot = Join-Path $tmpRoot 'prefs-not-saved'
+        [void][IO.Directory]::CreateDirectory((Join-Path $nsRoot 'launch-preferences.json'))
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $false } $false $true)
+        $notSaved = Invoke-FleetLaunchSelection $olManifest $nsRoot '' $false $true $testSelector
+        if ($notSaved.Result -cne 'error' -or $notSaved.Reason -cne 'not-saved' -or -not $notSaved.Prompted -or $notSaved.Message -notmatch 'could not save') {
+            throw "A choice that could not be saved was not an error: $($notSaved | ConvertTo-Json -Compress)"
         }
 
         # Ollama is saved as false when ollama is not available, and the selector shows it unchecked.
@@ -1176,7 +1190,17 @@ public static class FleetTestWindows {
             @{ In = '0.0.0.0:1234'; Host = '127.0.0.1'; Port = 1234; Display = '127.0.0.1:1234' },
             @{ In = '0.0.0.0'; Host = '127.0.0.1'; Port = 11434; Display = '127.0.0.1:11434' },
             @{ In = 'http://host:99/path'; Host = 'host'; Port = 99; Display = 'host:99' },
-            @{ In = 'https://example.test'; Host = 'example.test'; Port = 11434; Display = 'example.test:11434' },
+            @{ In = 'https://example.test'; Host = 'example.test'; Port = 443; Display = 'example.test:443' },
+            @{ In = 'http://example.test/x'; Host = 'example.test'; Port = 80; Display = 'example.test:80' },
+            @{ In = 'http://example.test:'; Host = 'example.test'; Port = 80; Display = 'example.test:80' },
+            @{ In = 'ftp://example.test'; Host = 'example.test'; Port = 11434; Display = 'example.test:11434' },
+            @{ In = 'host:65536'; Host = 'host'; Port = 11434; Display = 'host:11434' },
+            @{ In = 'host:123456'; Host = 'host'; Port = 11434; Display = 'host:11434' },
+            @{ In = 'host:abc'; Host = 'host'; Port = 11434; Display = 'host:11434' },
+            @{ In = 'host:-1'; Host = 'host'; Port = 11434; Display = 'host:11434' },
+            @{ In = '[::1]:70000'; Host = '::1'; Port = 11434; Display = '[::1]:11434' },
+            @{ In = '[::1]:x'; Host = '::1'; Port = 11434; Display = '[::1]:11434' },
+            @{ In = '[::1]'; Host = '::1'; Port = 11434; Display = '[::1]:11434' },
             @{ In = '[::1]:5'; Host = '::1'; Port = 5; Display = '[::1]:5' },
             @{ In = '[::]:9'; Host = '127.0.0.1'; Port = 9; Display = '127.0.0.1:9' },
             @{ In = ':7'; Host = '127.0.0.1'; Port = 7; Display = '127.0.0.1:7' },
@@ -1189,10 +1213,24 @@ public static class FleetTestWindows {
                 throw "OLLAMA_HOST '$($case.In)' gave $($endpoint | ConvertTo-Json -Compress), expected $($case.Host) $($case.Port) $($case.Display)."
             }
         }
-        foreach ($badHost in @('host:0', 'host:65536', ':0', '[::1]:70000', 'host:123456', 'host:abc', '[::1]:x')) {
+        # localhost resolves to ::1 first. The probe must still find a server that listens on 127.0.0.1 only, and a
+        # service that is not selected is not probed at all: Listening stays $null even while a server listens.
+        $lhListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $lhListener.Start()
+        try {
+            $lhPort = $lhListener.LocalEndpoint.Port
+            if (-not (Test-FleetTcpListening 'localhost' $lhPort)) { throw 'A localhost probe missed a server that listens on 127.0.0.1.' }
+            $lhState = Get-FleetOllamaState ([pscustomobject]@{ Ollama = $stubExe; OllamaEnv = [pscustomobject]@{ OLLAMA_HOST = "localhost:$lhPort" } }) $false
+            if ($lhState.State -cne 'disabled' -or $null -ne $lhState.Listening) { throw "A service that is not selected was probed: $($lhState | ConvertTo-Json -Compress)" }
+            $lhSelected = Get-FleetOllamaState ([pscustomobject]@{ Ollama = $stubExe; OllamaEnv = [pscustomobject]@{ OLLAMA_HOST = "localhost:$lhPort" } }) $true
+            if ($lhSelected.State -cne 'already-running') { throw "OLLAMA_HOST=localhost did not find the running server: $($lhSelected | ConvertTo-Json -Compress)" }
+        } finally { $lhListener.Stop() }
+
+        # Port 0 is a random port, which Fleet cannot probe, so it is refused rather than read as the default.
+        foreach ($badHost in @('host:0', ':0', '[::1]:0', 'http://host:0')) {
             $refusedPort = $false
-            try { [void](Get-FleetOllamaEndpoint $badHost) } catch { if ($_.Exception.Message -match 'port is invalid') { $refusedPort = $true } }
-            if (-not $refusedPort) { throw "OLLAMA_HOST '$badHost' did not fail with an invalid port message." }
+            try { [void](Get-FleetOllamaEndpoint $badHost) } catch { if ($_.Exception.Message -match 'port 0') { $refusedPort = $true } }
+            if (-not $refusedPort) { throw "OLLAMA_HOST '$badHost' did not fail with the port 0 message." }
         }
 
         $accent = [string][char]0xE9
@@ -1234,7 +1272,7 @@ public static class FleetTestWindows {
         $serverManifest = New-TestLaunchManifest $olJobs $stubExe $serverPort
         $disabled = Get-FleetOllamaState $serverManifest $false
         $notRunning = Get-FleetOllamaState $serverManifest $true
-        if ($disabled.State -cne 'disabled' -or $disabled.Listening -or $disabled.Selected -or $disabled.Host -cne "127.0.0.1:$serverPort" -or
+        if ($disabled.State -cne 'disabled' -or $null -ne $disabled.Listening -or $disabled.Selected -or $disabled.Host -cne "127.0.0.1:$serverPort" -or
             $notRunning.State -cne 'not-running' -or $notRunning.Listening -or -not $notRunning.Selected -or $notRunning.Executable -cne $stubExe) {
             throw "Get-FleetOllamaState before any server: $($disabled | ConvertTo-Json -Compress) / $($notRunning | ConvertTo-Json -Compress)"
         }

@@ -99,7 +99,7 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 Before a full launch, Agent Fleet shows a small dialog on Windows, or a numbered prompt in the terminal on macOS and Linux. It lists:
 
 - One checkbox for each configured job, with its `Id` and `Client`. The boxes start from your last choice. A job that you added to the manifest after that choice starts checked.
-- **Start headless ollama serve**, under background services. It is unavailable, with a short note, when Fleet finds no `ollama.exe`: not at the `Ollama` path of the manifest, not on `PATH`, and not in `%LOCALAPPDATA%\Programs\Ollama`.
+- **Start headless ollama serve**, under background services. It is unavailable, with a short note, when Fleet finds no `ollama.exe` that it can start. When the manifest sets `Ollama`, Fleet uses only that path. Otherwise it looks on `PATH`, then in `%LOCALAPPDATA%\Programs\Ollama`. The path must use printable ASCII characters only.
 - **Do not ask again (remember my choices)**.
 
 Select **Launch** to start the checked items, or **Cancel** to stop. Cancel exits with 0 and opens nothing. Fleet saves each choice in `launch-preferences.json` next to `installation.json` (`profiles/<name>/launch-preferences.json` for a profile). The file is local to the installation and is not part of a release. When "Do not ask again" is checked, later launches use the saved choice without the dialog. Run `agent-fleet -Select` to show the dialog again and change the choice or clear "Do not ask again".
@@ -110,8 +110,10 @@ Fleet asks only when it can:
 - A session that is not interactive never asks. Examples are a service, a CI run (`CI` is set), a shell started with `-NonInteractive`, and an agent's shell with redirected input. It uses the saved choice, or every job when there is none. `-Select` in such a session fails with a message.
 - The dialog runs before Fleet takes its launch lock. While the dialog is open, `-Status`, `-Dispatch` or `-Arrange` in another shell do not wait for it.
 - A launch from the Startup shortcut shows the dialog too, because it runs in your desktop session. Check "Do not ask again" to start without it.
+- The dialog needs the `Start-Fleet.ps1` of 2.4.0 or later. `-Update` and the daily update replace the runtime but not `Start-Fleet.ps1`, so install Agent Fleet again with the bootstrapper or `Install-AgentFleet.ps1` to get the dialog and `-Select`. Until then, every launch opens every job.
+- When you select more jobs while Fleet windows are still open, Windows opens the new jobs in their own windows. Run `agent-fleet -Arrange` to tile them. On macOS and Linux, a running SingleWindow tmux session is not changed: Fleet names the selected jobs that it does not hold. Close the session and run `agent-fleet` again to open them.
 
-`-PrintPlan` shows the saved choice: the plan lists only the selected jobs, and its `Launch` section lists `SelectedJobs`, `SkippedJobs` and the state of `ollama serve`. `-Status` and `-Status -Json` report the same `Launch` section. The other fields of the status JSON did not change. The launch result marks each job that you did not select as `skipped`.
+`-PrintPlan` shows the saved choice: the plan lists only the selected jobs, and its `Launch` section lists `SelectedJobs`, `SkippedJobs` and the state of `ollama serve`. `-Status` and `-Status -Json` report the same `Launch` section. When `launch-preferences.json` cannot be read, `Launch.Problem` says why, and a launch uses every job until you choose again. The other fields of the status JSON did not change. The launch result marks each job that you did not select as `skipped`.
 
 ## Headless ollama serve
 
@@ -119,14 +121,14 @@ Local Ollama clients, such as OpenCode, need an Ollama server. The Windows tray 
 
 When you select **Start headless ollama serve**, each full launch does this after it opens the job windows:
 
-1. It reads the address from `OLLAMA_HOST`: first from `OllamaEnv`, then from the environment of the shell, else `127.0.0.1:11434`. A wildcard address such as `0.0.0.0` is checked on `127.0.0.1`.
-2. When a server already listens on that address, it starts nothing. The state is `already-running`. Repeated launches never start a second server.
+1. It reads the address from `OLLAMA_HOST`: first from `OllamaEnv`, then from the environment of the shell, else `127.0.0.1:11434`. It reads the value as Ollama does: `http://` and `https://` without a port mean port 80 and 443, and a missing or invalid port means 11434. A wildcard address such as `0.0.0.0` is checked on `127.0.0.1`. Port 0 asks Ollama for a random port, which Fleet cannot check, so Fleet does not start a server for it.
+2. When a server already listens on that address, it starts nothing. The state is `already-running`. A server that takes longer than 5 seconds to listen, or two launches at the same moment, can make Fleet start a second server. The second one stops at once because the address is in use, and Fleet reports `unavailable`.
 3. Otherwise it starts `ollama serve` without a window (`Start-Process -WindowStyle Hidden` on Windows, a new session on macOS and Linux) and waits up to 5 seconds for it to listen. The state is `started`. The server gets the environment of the shell that ran `agent-fleet`, plus `OllamaEnv`. On macOS and Linux it writes its output to `ollama-serve.log` in the state folder.
-4. When Fleet cannot start it, for example because `ollama.exe` is missing, the state is `unavailable`. The launch of the job windows is not affected and the exit code does not change. A launch from a terminal shows a warning. A launch from the desktop or Startup shortcut shows a notice.
+4. When Fleet cannot start it, for example because `ollama.exe` is missing, the state is `unavailable`. The launch of the job windows is not affected and the exit code does not change. A launch from a terminal shows a warning. A launch from the desktop or Startup shortcut shows a notice. When a job is also blocked, that one notice tells about both.
 
 Fleet never stops `ollama serve`. Closing the Terminal windows does not end it. To stop it, end `ollama.exe` in Task Manager, or run `pkill -f "ollama serve"` on macOS and Linux.
 
-The `ollama serve` state is one of `disabled` (not selected), `already-running`, `started` or `unavailable`. `-PrintPlan` and `-Status` do not start the server, so they report `not-running` when the server is selected and nothing listens.
+The `ollama serve` state is one of `disabled` (not selected), `already-running`, `started` or `unavailable`. `-PrintPlan` and `-Status` do not start the server, so they report `not-running` when the server is selected and nothing listens. Fleet checks the address only when the server is selected, so a launch without Ollama does not wait for the check.
 
 ## Notification sounds
 

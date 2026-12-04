@@ -282,10 +282,8 @@ function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [str
     }
 
     $claudeExe = if (Test-FleetProperty $manifest 'Claude') { [string]$manifest.Claude } else { '' }
+    # An invalid preferences file is reported in Launch.Problem, not as a diagnostic: it does not degrade the status.
     $launchSelection = Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile
-    if ($launchSelection.Problem) {
-        Add-FleetStatusDiagnostic $diagnostics 'launch-preferences-invalid' "$($launchSelection.Problem) A launch uses every job until the selector saves a new choice." (Get-FleetLaunchPreferencesPath $InstallRoot $Profile)
-    }
     [pscustomobject]@{
         Jobs = $rows.ToArray()
         UnconfiguredBindings = $extras.ToArray()
@@ -1057,11 +1055,17 @@ function Invoke-FleetLaunchSelection($Manifest, [string]$InstallRoot, [string]$P
     foreach ($job in $model.Jobs) {
         $jobs[$job.Id] = (Test-FleetProperty $choice.Jobs $job.Id) -and [bool]$choice.Jobs.($job.Id)
     }
-    Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) ([pscustomobject]@{
-        DontAskAgain = [bool]$choice.DontAskAgain
-        Jobs = $jobs
-        Ollama = ([bool]$choice.Ollama -and $model.Ollama.Available)
-    })
+    # The locked launch reads the choice from the file. If the file cannot be written, the launch would apply an older
+    # choice, so the result is error and Start-Fleet starts nothing.
+    try {
+        Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) ([pscustomobject]@{
+            DontAskAgain = [bool]$choice.DontAskAgain
+            Jobs = $jobs
+            Ollama = ([bool]$choice.Ollama -and $model.Ollama.Available)
+        })
+    } catch {
+        return [pscustomobject]@{ Result = 'error'; Prompted = $true; Reason = 'not-saved'; Message = "Agent Fleet could not save your launch choice, so it started nothing: $($_.Exception.Message)" }
+    }
     [pscustomobject]@{ Result = 'launch'; Prompted = $true; Reason = 'selected' }
 }
 
@@ -1146,13 +1150,19 @@ function Show-FleetLaunchSelector($Model) {
     }
 }
 
+# Tries each address of the host, IPv4 first, with its own timeout. localhost resolves to ::1 first, and a refused
+# connect on Windows takes about half a second, so one connect by name misses a server that listens on 127.0.0.1.
 function Test-FleetTcpListening([string]$HostName, [int]$Port, [int]$TimeoutMilliseconds = 500) {
-    $client = [Net.Sockets.TcpClient]::new()
-    try {
-        $connect = $client.ConnectAsync($HostName, $Port)
-        if (-not $connect.Wait($TimeoutMilliseconds)) { return $false }
-        $client.Connected
-    } catch { $false } finally { $client.Dispose() }
+    $addresses = try { @([Net.Dns]::GetHostAddresses($HostName)) } catch { @() }
+    $ordered = @($addresses | Where-Object AddressFamily -eq 'InterNetwork') + @($addresses | Where-Object AddressFamily -ne 'InterNetwork')
+    foreach ($address in $ordered) {
+        $client = [Net.Sockets.TcpClient]::new($address.AddressFamily)
+        try {
+            $connect = $client.ConnectAsync($address, $Port)
+            if ($connect.Wait($TimeoutMilliseconds) -and $client.Connected) { return $true }
+        } catch { } finally { $client.Dispose() }
+    }
+    $false
 }
 
 function Get-FleetOllamaPlan($Manifest) {
@@ -1162,17 +1172,26 @@ function Get-FleetOllamaPlan($Manifest) {
 }
 
 # What a launch would find for ollama serve, without starting it: disabled, already-running, not-running or unavailable.
+# A service that is not selected is not probed, so people who never use Ollama pay nothing; Listening is then $null.
 function Get-FleetOllamaState($Manifest, [bool]$Selected) {
     $result = [ordered]@{ Selected = $Selected; State = 'unavailable'; Host = $null; Listening = $false; Executable = $null; Pid = $null; Message = '' }
+    if (-not $Selected) {
+        $result.State = 'disabled'
+        $result.Listening = $null
+        $result.Message = 'ollama serve is not selected.'
+        try {
+            $plan = Get-FleetOllamaPlan $Manifest
+            $result.Host = $plan.Endpoint.Display
+            $result.Executable = $plan.Executable.Path
+        } catch { }
+        return [pscustomobject]$result
+    }
     try {
         $plan = Get-FleetOllamaPlan $Manifest
         $result.Host = $plan.Endpoint.Display
         $result.Executable = $plan.Executable.Path
         $result.Listening = Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port
-        if (-not $Selected) {
-            $result.State = 'disabled'
-            $result.Message = 'ollama serve is not selected.'
-        } elseif ($result.Listening) {
+        if ($result.Listening) {
             $result.State = 'already-running'
             $result.Message = "A server listens on $($plan.Endpoint.Display)."
         } elseif (-not $plan.Executable.Path) {
@@ -1182,7 +1201,7 @@ function Get-FleetOllamaState($Manifest, [bool]$Selected) {
             $result.Message = "Nothing listens on $($plan.Endpoint.Display). A launch starts ollama serve."
         }
     } catch {
-        $result.State = if ($Selected) { 'unavailable' } else { 'disabled' }
+        $result.State = 'unavailable'
         $result.Message = $_.Exception.Message
     }
     [pscustomobject]$result
@@ -1208,11 +1227,12 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
             return [pscustomobject]$result
         }
         $saved = [ordered]@{}
-        foreach ($name in @($plan.Env.Keys)) {
-            $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-            [Environment]::SetEnvironmentVariable($name, $plan.Env[$name], 'Process')
-        }
         try {
+            # Each value is saved before it is set, so the finally block restores every variable that changed.
+            foreach ($name in @($plan.Env.Keys)) {
+                $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+                [Environment]::SetEnvironmentVariable($name, $plan.Env[$name], 'Process')
+            }
             # Start-Process without redirection uses ShellExecute: the server gets its own hidden console, holds none of
             # the handles of this shell, and keeps running when this window closes. Its folder is the working
             # directory, so it never holds a worktree open.
@@ -1252,6 +1272,19 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
     [pscustomobject]$result
 }
 
+# The two or three text lines of -Status for the Launch section.
+function Format-FleetLaunchStatusLines($Launch) {
+    if ($null -eq $Launch) { return @() }
+    $skipped = if (@($Launch.SkippedJobs).Count -gt 0) { "; skipped: $(@($Launch.SkippedJobs) -join ', ')" } else { '' }
+    $selected = if (@($Launch.SelectedJobs).Count -gt 0) { @($Launch.SelectedJobs) -join ', ' } else { 'no jobs' }
+    $remember = if ($Launch.DontAskAgain) { ', remembered' } else { '' }
+    $ollama = $Launch.Services.Ollama
+    $address = if ($ollama.Host) { " ($($ollama.Host))" } else { '' }
+    $lines = @("Launch selection ($($Launch.Selection)$remember): $selected$skipped")
+    if ($Launch.Problem) { $lines += "Launch preferences: $($Launch.Problem)" }
+    $lines + @("ollama serve: $($ollama.State)$address")
+}
+
 # The Launch section of a plan, a status or a launch result.
 function New-FleetLaunchReport($Selection, $Ollama) {
     [pscustomobject]@{
@@ -1259,6 +1292,8 @@ function New-FleetLaunchReport($Selection, $Ollama) {
         DontAskAgain = [bool]$Selection.DontAskAgain
         SelectedJobs = @($Selection.SelectedJobs)
         SkippedJobs = @($Selection.SkippedJobs)
+        # Why the saved choice could not be read, or ''. The selection is then every job.
+        Problem = [string]$Selection.Problem
         Services = [pscustomobject]@{ Ollama = $Ollama }
     }
 }
