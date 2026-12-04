@@ -3,17 +3,39 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
+import re
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_fleet as af
+
+SHARED_TESTS = Path(__file__).resolve().parent.parent / "tests"
+FLEET_MESSAGES = json.loads((SHARED_TESTS / "fleet-messages.json").read_text(encoding="utf-8"))
+
+
+def fleet_message(key: str, **items: object) -> str:
+    """The text of tests/fleet-messages.json with the unix platform values, then the item values, substituted."""
+    text = FLEET_MESSAGES["messages"][key]
+    for name, value in FLEET_MESSAGES["platform"]["unix"].items():
+        text = text.replace("{" + name + "}", value)
+    missing = set(re.findall(r"\{(\w+)\}", text)) - set(items)
+    assert not missing, (key, missing)
+    for name, value in items.items():
+        text = text.replace("{" + name + "}", str(value))
+    return text
 
 
 class AgentFleetUnixTests(unittest.TestCase):
@@ -216,7 +238,1492 @@ class AgentFleetUnixTests(unittest.TestCase):
         self.assertEqual((repo, transport, prefix), ("fergeley/agent-fleet", "https", ""))
 
 
-import json  # noqa: E402
+STUB_OLLAMA = """import os, socket, sys, time
+host, _, port = os.environ["OLLAMA_HOST"].rpartition(":")
+with open(os.environ["STUB_RECORD"], "a") as handle:
+    handle.write(str(os.getpid()) + "\\n")
+server = socket.socket()
+server.bind((host, int(port)))
+server.listen(128)
+time.sleep(60)
+"""
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def scripted(lines: list) -> tuple:
+    """Return a read_line function fed from lines, and the list that collects written output."""
+    feed = iter(lines)
+    out: list = []
+
+    def read_line(prompt: str = "") -> str:
+        try:
+            item = next(feed)
+        except StopIteration:
+            raise AssertionError("The prompt asked for more input than the test supplied.")
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    return read_line, out
+
+
+class FakeProcess:
+    """Stands in for subprocess.Popen. poll() and wait() answer from the arguments, so no test sleeps."""
+
+    def __init__(self, pid: int = 4242, poll_code: int | None = None, wait_code: int | None = None) -> None:
+        self.pid = pid
+        self.poll_code = poll_code
+        self.wait_code = wait_code  # None: wait() raises TimeoutExpired, as a process that keeps running does
+        self.wait_timeouts: list = []
+
+    def poll(self) -> int | None:
+        return self.poll_code
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_timeouts.append(timeout)
+        if self.wait_code is None:
+            raise subprocess.TimeoutExpired("ollama", timeout)
+        return self.wait_code
+
+
+class FakeClock:
+    """The af.time module for a start: sleep moves the clock, so the ready timeout passes at once."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def probe_script(answers: list) -> object:
+    """A tcp_listening that gives each answer once and then repeats the last one."""
+    feed = list(answers)
+
+    def probe(host: str, port: int, timeout: float = 0.5) -> bool:
+        return feed.pop(0) if len(feed) > 1 else feed[0]
+
+    return probe
+
+
+class LaunchSelectorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        cls.repo = cls.root / "repo"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(cls.repo)], check=True)
+        subprocess.run(["git", "-C", str(cls.repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        cls.worktrees = []
+        for i in range(1, 4):
+            wt = cls.root / f"wt{i}"
+            subprocess.run(["git", "-C", str(cls.repo), "worktree", "add", "-q", "--detach", str(wt)], check=True)
+            cls.worktrees.append(wt)
+        cls.cli = cls.root / "tool"
+        cls.cli.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+        cls.cli.chmod(cls.cli.stat().st_mode | stat.S_IXUSR)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def setUp(self) -> None:
+        self.work = Path(tempfile.mkdtemp(dir=str(self.root)))
+        self.install = self.work / "install"
+        self.procs: list = []
+        self.addCleanup(self.stop_procs)
+
+    def stop_procs(self) -> None:
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+    def manifest(self) -> dict:
+        return {
+            "DefaultMode": "Jobs",
+            "JobsLayout": "SingleWindow",
+            "Codex": str(self.cli),
+            "Claude": str(self.cli),
+            "Antigravity": str(self.cli),
+            "Jobs": [
+                {"Id": "job-1", "Client": "Codex", "Directory": str(self.worktrees[0])},
+                {"Id": "job-2", "Client": "Claude", "Directory": str(self.worktrees[1])},
+                {"Id": "job-3", "Client": "Antigravity", "Directory": str(self.worktrees[2])},
+            ],
+        }
+
+    def write_manifest(self, manifest: dict) -> Path:
+        path = self.work / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return path
+
+    def prefs_path(self, profile: str = "") -> Path:
+        return af.launch_preferences_path(self.install, profile)
+
+    def save_prefs(self, jobs: dict, ollama: bool = False, dont_ask: bool = False, profile: str = "") -> None:
+        af.write_launch_preferences(self.prefs_path(profile), {"Jobs": jobs, "Ollama": ollama, "DontAskAgain": dont_ask})
+
+    def ollama_stub(self, port: int) -> tuple:
+        """Return a manifest with an Ollama stub on a free port and a popen that records each run."""
+        stub_exe = self.work / "ollama"
+        stub_exe.write_text("placeholder\n", encoding="utf-8")
+        stub_exe.chmod(0o755)
+        stub_script = self.work / "stub_ollama.py"
+        stub_script.write_text(STUB_OLLAMA, encoding="utf-8")
+        record = self.work / "ollama-runs.txt"
+        manifest = self.manifest()
+        manifest["Ollama"] = str(stub_exe)
+        manifest["OllamaEnv"] = {"OLLAMA_HOST": f"127.0.0.1:{port}", "STUB_RECORD": str(record)}
+
+        def popen(cmd, **kwargs):
+            self.assertEqual(cmd, [os.path.normpath(str(stub_exe)), "serve"])
+            proc = subprocess.Popen([sys.executable, str(stub_script), "serve"], **kwargs)
+            self.procs.append(proc)
+            return proc
+
+        return manifest, popen, record
+
+    # preferences
+
+    def test_preferences_path_and_round_trip(self) -> None:
+        self.assertEqual(self.prefs_path(), self.install / "launch-preferences.json")
+        self.assertEqual(self.prefs_path("work"), self.install / "profiles" / "work" / "launch-preferences.json")
+        self.assertIsNone(af.read_launch_preferences(self.prefs_path()))
+        self.save_prefs({"job-1": True, "job-2": False}, ollama=True, dont_ask=True)
+        raw = json.loads(self.prefs_path().read_text(encoding="utf-8"))
+        self.assertEqual(raw["SchemaVersion"], 1)
+        self.assertEqual(raw["Jobs"], {"job-1": True, "job-2": False})
+        self.assertEqual(raw["Services"], {"Ollama": True})
+        self.assertTrue(raw["DontAskAgain"])
+        self.assertRegex(raw["SavedAtUtc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z$")
+        self.assertEqual([p.name for p in self.install.iterdir()], ["launch-preferences.json"])
+        prefs = af.read_launch_preferences(self.prefs_path())
+        self.assertEqual((prefs["DontAskAgain"], prefs["Jobs"], prefs["Services"]), (True, {"job-1": True, "job-2": False}, {"Ollama": True}))
+
+    def test_invalid_preferences_raise_and_are_ignored_by_the_selection(self) -> None:
+        bad_documents = [
+            "not json",
+            "[]",
+            '{"SchemaVersion": 2}',
+            '{"SchemaVersion": true}',
+            '{"SchemaVersion": 1, "Jobs": []}',
+            '{"SchemaVersion": 1, "Jobs": {"Job 1": true}}',
+            '{"SchemaVersion": 1, "Jobs": {"job-1": "yes"}}',
+            '{"SchemaVersion": 1, "Services": {"Ollama": 1}}',
+            '{"SchemaVersion": 1, "DontAskAgain": "no"}',
+        ]
+        self.install.mkdir(parents=True)
+        for text in bad_documents:
+            self.prefs_path().write_text(text, encoding="utf-8")
+            with self.assertRaises(ValueError, msg=text):
+                af.read_launch_preferences(self.prefs_path())
+        # an invalid file is treated as no preferences, even when it looks like DontAskAgain
+        self.prefs_path().write_text('{"SchemaVersion": 2, "DontAskAgain": true}', encoding="utf-8")
+        self.assertIsNone(af.read_launch_preferences_or_none(self.prefs_path()))
+        called = []
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=True, selector=lambda model: called.append(model) or None)
+        self.assertEqual(outcome["Reason"], "cancelled")
+        self.assertEqual(len(called), 1)
+
+    def test_missing_optional_keys_default_and_new_jobs_are_selected(self) -> None:
+        self.install.mkdir(parents=True)
+        self.prefs_path().write_text('{"SchemaVersion": 1, "Jobs": {"job-2": false}}', encoding="utf-8")
+        prefs = af.read_launch_preferences(self.prefs_path())
+        self.assertFalse(prefs["DontAskAgain"])
+        self.assertEqual(prefs["Services"], {"Ollama": False})
+        selection = af.launch_selection(self.manifest(), prefs)
+        self.assertEqual(selection["Source"], "saved")
+        self.assertEqual(selection["SelectedJobs"], ["job-1", "job-3"])
+        self.assertEqual(selection["SkippedJobs"], ["job-2"])
+        default = af.launch_selection(self.manifest(), None)
+        self.assertEqual(default["Source"], "default")
+        self.assertEqual((default["SelectedJobs"], default["SkippedJobs"], default["Ollama"], default["DontAskAgain"]), (["job-1", "job-2", "job-3"], [], False, False))
+
+    # run_launch_selection
+
+    def test_first_run_prompts_and_saves_preferences(self) -> None:
+        seen = []
+
+        def selector(model):
+            seen.append(model)
+            return {"Jobs": {"job-1": True, "job-2": False, "job-3": True}, "Ollama": False, "DontAskAgain": False}
+
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=True, selector=selector)
+        self.assertEqual(outcome, {"Result": "launch", "Prompted": True, "Reason": "selected"})
+        self.assertEqual([j["Id"] for j in seen[0]["Jobs"]], ["job-1", "job-2", "job-3"])
+        self.assertTrue(all(j["Checked"] for j in seen[0]["Jobs"]))
+        self.assertEqual(seen[0]["Jobs"][1], {"Id": "job-2", "Client": "Claude", "Tab": "fleet", "Checked": True})
+        self.assertFalse(seen[0]["DontAskAgain"])
+        prefs = af.read_launch_preferences(self.prefs_path())
+        self.assertEqual(prefs["Jobs"], {"job-1": True, "job-2": False, "job-3": True})
+
+    def test_ollama_is_forced_off_when_unavailable(self) -> None:
+        manifest = self.manifest()
+        manifest["Ollama"] = str(self.work / "missing-ollama")
+        seen = []
+        af.run_launch_selection(manifest, self.install, interactive=True, selector=lambda model: seen.append(model) or {"Jobs": {}, "Ollama": True, "DontAskAgain": False})
+        self.assertFalse(seen[0]["Ollama"]["Available"])
+        self.assertIn("missing-ollama", seen[0]["Ollama"]["Note"])
+        prefs = af.read_launch_preferences(self.prefs_path())
+        self.assertEqual(prefs["Services"], {"Ollama": False})
+        self.assertEqual(prefs["Jobs"], {"job-1": False, "job-2": False, "job-3": False})
+
+    def test_dont_ask_again_skips_the_selector(self) -> None:
+        self.save_prefs({"job-1": True, "job-2": False, "job-3": True}, dont_ask=True)
+        selector = mock.Mock()
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=True, selector=selector)
+        self.assertEqual(outcome, {"Result": "launch", "Prompted": False, "Reason": "remembered"})
+        selector.assert_not_called()
+
+    def test_force_select_overrides_dont_ask_and_shows_saved_state(self) -> None:
+        self.save_prefs({"job-1": True, "job-2": False, "job-3": True}, dont_ask=True)
+        seen = []
+        outcome = af.run_launch_selection(
+            self.manifest(), self.install, force_select=True, interactive=True,
+            selector=lambda model: seen.append(model) or {"Jobs": {"job-1": True, "job-2": True, "job-3": True}, "Ollama": False, "DontAskAgain": False},
+        )
+        self.assertEqual(outcome["Reason"], "selected")
+        self.assertTrue(seen[0]["DontAskAgain"])
+        self.assertEqual([j["Checked"] for j in seen[0]["Jobs"]], [True, False, True])
+        self.assertFalse(af.read_launch_preferences(self.prefs_path())["DontAskAgain"])
+
+    def test_cancel_writes_nothing(self) -> None:
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=True, selector=lambda model: None)
+        self.assertEqual(outcome, {"Result": "cancel", "Prompted": True, "Reason": "cancelled"})
+        self.assertFalse(self.prefs_path().exists())
+
+    def test_non_interactive_never_prompts(self) -> None:
+        selector = mock.Mock()
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=False, selector=selector)
+        self.assertEqual(outcome, {"Result": "launch", "Prompted": False, "Reason": "non-interactive"})
+        with self.assertRaisesRegex(RuntimeError, "--select needs an interactive terminal"):
+            af.run_launch_selection(self.manifest(), self.install, force_select=True, interactive=False, selector=selector)
+        selector.assert_not_called()
+        self.assertFalse(self.prefs_path().exists())
+
+    def test_is_interactive_session_needs_tty_and_no_ci(self) -> None:
+        def stream(tty: bool):
+            return mock.Mock(isatty=mock.Mock(return_value=tty))
+
+        for stdin_tty, stdout_tty, ci, expected in [
+            (True, True, "", True), (True, True, "0", True), (True, True, "false", True),
+            (True, True, " 0 ", True), (True, True, " FALSE	", True), (True, True, " ", True), (True, True, " true ", False),
+            (True, True, "true", False), (True, True, "1", False), (False, True, "", False), (True, False, "", False),
+        ]:
+            with mock.patch.object(sys, "stdin", stream(stdin_tty)), mock.patch.object(sys, "stdout", stream(stdout_tty)), mock.patch.dict(os.environ, {"CI": ci}):
+                self.assertEqual(af.is_interactive_session(), expected, (stdin_tty, stdout_tty, ci))
+
+    # prompt_launch_selection
+
+    def model(self, ollama_available: bool = True) -> dict:
+        return {
+            "Jobs": [
+                {"Id": "job-1", "Client": "Codex", "Tab": "fleet", "Checked": True},
+                {"Id": "job-2", "Client": "Claude", "Tab": "fleet", "Checked": True},
+            ],
+            "Ollama": {"Available": ollama_available, "Checked": False, "Note": "ollama was not found on PATH."},
+            "DontAskAgain": False,
+        }
+
+    def prompt(self, lines: list, model: dict = None) -> tuple:
+        read_line, _ = scripted(lines)
+        out: list = []
+        result = af.prompt_launch_selection(model or self.model(), read_line=read_line, write=out.append)
+        return result, "\n".join(out)
+
+    def test_prompt_toggle_and_launch(self) -> None:
+        result, shown = self.prompt(["1", ""])
+        self.assertEqual(result, {"Jobs": {"job-1": False, "job-2": True}, "Ollama": False, "DontAskAgain": False})
+        self.assertIn("1. [x] job-1 (Codex)", shown)
+        self.assertIn("1. [ ] job-1 (Codex)", shown)
+        self.assertIn("Start headless ollama serve", shown)
+        self.assertIn("Do not ask again (remember my choices)", shown)
+        self.assertIn("q to cancel", shown)
+        result, _ = self.prompt(["1 2,3", ""])
+        self.assertEqual(result, {"Jobs": {"job-1": False, "job-2": False}, "Ollama": True, "DontAskAgain": False})
+
+    def test_prompt_refuses_an_empty_selection(self) -> None:
+        result, shown = self.prompt(["1 2", "", "2", ""])
+        self.assertIn("Nothing is selected", shown)
+        self.assertEqual(result["Jobs"], {"job-1": False, "job-2": True})
+
+    def test_prompt_dont_ask_by_number_or_letter(self) -> None:
+        self.assertTrue(self.prompt(["4", ""])[0]["DontAskAgain"])
+        self.assertTrue(self.prompt(["d", ""])[0]["DontAskAgain"])
+        self.assertFalse(self.prompt(["d", "d", ""])[0]["DontAskAgain"])
+
+    def test_prompt_cancel_and_unknown_input(self) -> None:
+        self.assertIsNone(self.prompt(["q"])[0])
+        self.assertIsNone(self.prompt([EOFError()])[0])
+        self.assertIsNone(self.prompt([KeyboardInterrupt()])[0])
+        result, shown = self.prompt(["banana", "9", ""])
+        self.assertIn("Unknown entry 'banana'", shown)
+        self.assertIn("Unknown entry '9'", shown)
+        self.assertEqual(result["Jobs"], {"job-1": True, "job-2": True})
+
+    def test_prompt_unavailable_ollama_cannot_be_toggled(self) -> None:
+        result, shown = self.prompt(["3", ""], self.model(ollama_available=False))
+        self.assertFalse(result["Ollama"])
+        self.assertIn("unavailable: ollama was not found on PATH.", shown)
+        self.assertIn("Ollama cannot be started", shown)
+
+    # plan, status, main
+
+    def test_build_launch_plan_with_job_subset(self) -> None:
+        manifest = self.manifest()
+        plan = af.build_launch_plan(manifest, self.install, job_ids=["job-1", "job-3"])
+        self.assertEqual([j["Id"] for j in plan["Sessions"][0]["Jobs"]], ["job-1", "job-3"])
+        self.assertEqual(plan["Tabs"], [{"Tab": "fleet", "JobIds": ["job-1", "job-3"]}])
+        everything = af.build_launch_plan(manifest, self.install)
+        self.assertEqual(len(everything["Sessions"][0]["Jobs"]), 3)
+        empty = af.build_launch_plan(manifest, self.install, job_ids=[])
+        self.assertEqual(empty["Sessions"], [])
+        manifest["JobsLayout"] = "JobWindows"
+        self.assertEqual(len(af.build_launch_plan(manifest, self.install, job_ids=["job-2"])["Sessions"]), 1)
+        self.assertEqual(af.build_launch_plan(manifest, self.install, job_ids=[])["Sessions"], [])
+
+    def test_validate_manifest_subset_keeps_tab_limit_validation(self) -> None:
+        manifest = self.manifest()
+        manifest["Jobs"].extend({"Id": f"extra-{i}", "Client": "Codex", "Directory": str(self.worktrees[0])} for i in range(2))
+        with self.assertRaisesRegex(ValueError, "4 panes per tab"):
+            af.validate_manifest(manifest, job_ids=["job-1"])
+
+    def run_main(self, argv: list) -> tuple:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = af.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def main_args(self, manifest: dict, *extra: str) -> list:
+        return ["--manifest", str(self.write_manifest(manifest)), "--install-root", str(self.install), *extra]
+
+    def test_print_plan_and_status_use_the_saved_selection(self) -> None:
+        self.save_prefs({"job-1": True, "job-2": False, "job-3": True})
+        manifest = self.manifest()
+        code, out, _ = self.run_main(self.main_args(manifest, "--print-plan"))
+        plan = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual([j["Id"] for j in plan["Sessions"][0]["Jobs"]], ["job-1", "job-3"])
+        self.assertEqual(plan["Launch"]["Selection"], "saved")
+        self.assertEqual(plan["Launch"]["SkippedJobs"], ["job-2"])
+        self.assertEqual(plan["Launch"]["Services"]["Ollama"]["State"], "disabled")
+        # a single job ignores the saved selection
+        _, out, _ = self.run_main(self.main_args(manifest, "--print-plan", "--job", "job-2"))
+        single = json.loads(out)
+        self.assertEqual([j["Id"] for j in single["Sessions"][0]["Jobs"]], ["job-2"])
+        self.assertIn("Launch", single)
+        self.assertIsNone(single["Launch"])
+        # zero selected jobs gives an empty plan
+        self.save_prefs({"job-1": False, "job-2": False, "job-3": False})
+        _, out, _ = self.run_main(self.main_args(manifest, "--print-plan"))
+        self.assertEqual(json.loads(out)["Sessions"], [])
+
+        code, out, _ = self.run_main(self.main_args(manifest, "--status", "--json", "--job", "job-1"))
+        snap = json.loads(out)
+        self.assertEqual([r["Id"] for r in snap["Jobs"]], ["job-1"])
+        self.assertEqual(snap["Launch"]["SelectedJobs"], [])
+        self.assertEqual(snap["Launch"]["SkippedJobs"], ["job-1", "job-2", "job-3"])
+        self.save_prefs({"job-1": True, "job-2": False, "job-3": True})
+        _, out, _ = self.run_main(self.main_args(manifest, "--status"))
+        self.assertIn("Launch selection (saved): job-1, job-3; skipped: job-2", out)
+        self.assertRegex(out, r"ollama serve: disabled \(127\.0\.0\.1:\d+\)")
+        snap = af.status_snapshot(manifest, self.install)
+        self.assertIn("ollama serve: disabled", af.format_status_watch(snap))
+
+    def test_select_is_rejected_with_other_modes(self) -> None:
+        manifest_args = self.main_args(self.manifest())
+        cases = [
+            (["--status"], "--status"), (["--status", "--json"], "--status"), (["--print-plan"], "--print-plan"),
+            (["--job", "job-1"], "--job"), (["--update"], "--update"), (["--open-tab"], "--open-tab"), (["--queue"], "--queue"),
+            (["--queue", "--print-plan", "--job", "job-1"], "--print-plan, --job, --queue"),
+        ]
+        for extra, flags in cases:
+            err, out = io.StringIO(), io.StringIO()
+            with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                af.main([*manifest_args, "--select", *extra])
+            self.assertEqual(caught.exception.code, 2, extra)
+            self.assertEqual(err.getvalue(), fleet_message("N7b", flags=flags) + "\n", extra)
+            self.assertEqual(out.getvalue(), "", extra)
+
+    def test_main_cancel_returns_zero_without_launching(self) -> None:
+        with mock.patch.object(af, "is_interactive_session", return_value=True), \
+                mock.patch.object(af, "prompt_launch_selection", return_value=None), \
+                mock.patch.object(af, "launch_tmux") as tmux, mock.patch.object(af, "start_ollama_server") as ollama:
+            code, out, _ = self.run_main(self.main_args(self.manifest()))
+        self.assertEqual((code, out), (0, fleet_message("N1") + "\n"))
+        tmux.assert_not_called()
+        ollama.assert_not_called()
+        self.assertFalse(self.prefs_path().exists())
+
+    def test_main_full_launch_applies_the_selection_and_starts_ollama_after_the_sessions(self) -> None:
+        manifest = self.manifest()
+        manifest["Ollama"] = str(self.cli)
+        self.save_prefs({"job-1": True, "job-2": False, "job-3": True}, ollama=True, dont_ask=True)
+        calls = mock.Mock()
+        calls.start.return_value = {"State": "started", "Host": "127.0.0.1:1", "Message": ""}
+
+        notices: list = []
+
+        def fake_tmux(*args: object, **kwargs: object) -> int:
+            calls.sessions_created()
+            notices.append(kwargs["before_attach"]())
+            calls.attached()
+            return 0
+
+        calls.tmux.side_effect = fake_tmux
+        with mock.patch.object(af, "start_ollama_server", calls.start), mock.patch.object(af, "launch_tmux", calls.tmux):
+            code, out, _ = self.run_main(self.main_args(manifest))
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0] for c in calls.mock_calls], ["tmux", "sessions_created", "start", "attached"])
+        self.assertEqual(calls.tmux.call_args.kwargs["job_ids"], ["job-1", "job-3"])
+        self.assertEqual(out, "")  # a started server prints no line
+        self.assertEqual(notices, [None])
+
+        # an unavailable ollama is reported on stderr and does not stop the launch
+        calls.reset_mock()
+        calls.start.return_value = {"State": "unavailable", "Host": "127.0.0.1:1", "Message": "no binary"}
+        with mock.patch.object(af, "start_ollama_server", calls.start), mock.patch.object(af, "launch_tmux", calls.tmux):
+            code, out, err = self.run_main(self.main_args(manifest))
+        self.assertEqual(code, 0)
+        notice = fleet_message("N3", Message="no binary")
+        self.assertEqual(notice, "Agent Fleet could not start ollama serve. no binary")
+        self.assertEqual((out, err), ("", notice + "\n"))
+        self.assertEqual(notices[-1], notice)
+        calls.tmux.assert_called_once()
+        # already running prints no line either
+        calls.start.return_value = {"State": "already-running", "Host": "127.0.0.1:1", "Message": ""}
+        with mock.patch.object(af, "start_ollama_server", calls.start), mock.patch.object(af, "launch_tmux", calls.tmux):
+            code, out, err = self.run_main(self.main_args(manifest))
+        self.assertEqual((code, out, err), (0, "", ""))
+
+    def test_launch_tmux_runs_before_attach_after_creating_sessions(self) -> None:
+        order: list[str] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            order.append("attach" if "attach-session" in cmd or "switch-client" in cmd else "create")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [["new-session", "-d", "-s", "fleet-a"], ["split-window", "-t", "fleet-a"]]}]}
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", return_value=False), \
+                mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(af.sys.stdout, "isatty", return_value=True), \
+                mock.patch.dict(af.os.environ, {"TMUX": ""}):
+            code = af.launch_tmux(self.manifest(), self.install, job_ids=["job-1"], before_attach=lambda: order.append("services"))
+        self.assertEqual(code, 0)
+        self.assertEqual(order, ["create", "create", "services", "attach"])
+
+    def test_main_select_without_a_terminal_exits_2_without_a_traceback(self) -> None:
+        with mock.patch.object(af, "is_interactive_session", return_value=False), \
+                mock.patch.object(af, "launch_tmux") as tmux:
+            code, _, err = self.run_main(self.main_args(self.manifest(), "--select"))
+        self.assertEqual(code, 2)
+        self.assertIn("--select needs an interactive terminal.", err)
+        self.assertNotIn("Traceback", err)
+        tmux.assert_not_called()
+
+    def test_main_with_no_selected_jobs_skips_tmux(self) -> None:
+        manifest = self.manifest()
+        manifest["Ollama"] = str(self.cli)
+        started = {"State": "started", "Host": "127.0.0.1:1", "Message": ""}
+        # ollama is selected: it starts as usual and nothing is said
+        self.save_prefs({"job-1": False, "job-2": False, "job-3": False}, ollama=True, dont_ask=True)
+        with mock.patch.object(af, "launch_tmux") as tmux, mock.patch.object(af, "start_ollama_server", return_value=started) as ollama:
+            code, out, err = self.run_main(self.main_args(manifest))
+        self.assertEqual((code, out, err), (0, "", ""))
+        tmux.assert_not_called()
+        ollama.assert_called_once()
+        # nothing is selected: one notice, nothing starts, in a session that can ask and in one that cannot
+        self.save_prefs({"job-1": False, "job-2": False, "job-3": False}, ollama=False, dont_ask=True)
+        nothing = {"Jobs": {"job-1": False, "job-2": False, "job-3": False}, "Ollama": False, "DontAskAgain": False}
+        for interactive in (False, True):
+            with mock.patch.object(af, "is_interactive_session", return_value=interactive), \
+                    mock.patch.object(af, "prompt_launch_selection", return_value=nothing), \
+                    mock.patch.object(af, "launch_tmux") as tmux, mock.patch.object(af, "start_ollama_server") as ollama:
+                code, out, err = self.run_main(self.main_args(manifest))
+            self.assertEqual((code, out), (0, ""), interactive)
+            self.assertEqual(err, fleet_message("N2") + "\n", interactive)
+            tmux.assert_not_called()
+            ollama.assert_not_called()
+
+    def test_main_job_launch_never_prompts(self) -> None:
+        with mock.patch.object(af, "is_interactive_session", return_value=True), \
+                mock.patch.object(af, "prompt_launch_selection") as prompt, mock.patch.object(af, "launch_tmux", return_value=0) as tmux:
+            self.run_main(self.main_args(self.manifest(), "--job", "job-2"))
+        prompt.assert_not_called()
+        self.assertEqual(tmux.call_args.kwargs["job_id"], "job-2")
+        self.assertIsNone(tmux.call_args.kwargs.get("job_ids"))
+
+    # ollama
+
+    def test_ollama_endpoint_follows_the_shared_cases(self) -> None:
+        # The Windows tests read the same file, so the two platforms agree on every case in it.
+        cases_path = Path(__file__).resolve().parent.parent / "tests" / "ollama-host-cases.json"
+        cases = json.loads(cases_path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 40)
+        for case in cases:
+            if "in_repeat" in case:
+                rep = case["in_repeat"]
+                value = rep["prefix"] + rep["char"] * rep["count"] + rep["suffix"]
+            else:
+                value = case["in"]
+            label = repr(value)[:80]
+            endpoint = af.ollama_endpoint(value)
+            if "error" in case:
+                self.assertEqual(endpoint["Port"], 0, label)
+                manifest = {"OllamaEnv": {"OLLAMA_HOST": value}}
+                state = af.ollama_state(manifest, True)
+                self.assertEqual(state["State"], "unavailable", label)
+                self.assertIn(case["error"], state["Message"], label)
+                self.assertEqual((state["Host"], state["Listening"]), (endpoint["Display"], None), label)
+            else:
+                self.assertEqual((endpoint["Host"], endpoint["Port"]), (case["host"], case["port"]), label)
+        # a port with thousands of digits does not break the status of a person who never selected ollama
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": "h:" + "1" * 5000}):
+            launch = af.launch_summary(self.manifest(), self.install)
+        self.assertEqual(launch["Services"]["Ollama"]["Host"], "h:11434")
+
+    def test_ollama_endpoint_display(self) -> None:
+        self.assertEqual(af.ollama_endpoint("[::1]:5000")["Display"], "[::1]:5000")
+        self.assertEqual(af.ollama_endpoint("a:b:c")["Display"], "[a:b:c]:11434")
+        self.assertEqual(af.ollama_endpoint("myhost:5")["Display"], "myhost:5")
+        # a zone is kept for the probe, and only the wildcard test ignores it
+        self.assertEqual(af.ollama_endpoint("[fe80::1%eth0]:5")["Host"], "fe80::1%eth0")
+
+    def test_find_ollama_sources_and_validation(self) -> None:
+        exe = self.work / "ollama"
+        exe.write_text("x\n", encoding="utf-8")
+        exe.chmod(0o755)
+        found = af.find_ollama({"Ollama": str(exe)})
+        self.assertEqual((found["Path"], found["Source"]), (os.path.normpath(str(exe)), "manifest"))
+        missing = af.find_ollama({"Ollama": str(self.work / "nope")})
+        self.assertIsNone(missing["Path"])
+        self.assertIn("nope", missing["Note"])
+        self.assertEqual(missing["Source"], "manifest")
+        with mock.patch.object(af.shutil, "which", return_value=str(exe)):
+            self.assertEqual(af.find_ollama({})["Source"], "detected")
+            # a bad manifest path never falls back to PATH
+            self.assertIsNone(af.find_ollama({"Ollama": str(self.work / "nope")})["Path"])
+        with mock.patch.object(af.shutil, "which", return_value=None):
+            self.assertIsNone(af.find_ollama({})["Path"])
+        for bad in ("relative/ollama", "", 5, str(exe) + '"', str(exe) + "%x", str(exe) + "\u00e9"):
+            result = af.find_ollama({"Ollama": bad})
+            self.assertEqual((result["Path"], result["Source"]), (None, "manifest"), repr(bad))
+        for bad_env in ({"A=B": "x"}, {"": "x"}, {"A": 1}, ["A"]):
+            result = af.find_ollama({"Ollama": str(exe), "OllamaEnv": bad_env})
+            self.assertIsNone(result["Path"], repr(bad_env))
+            self.assertIn("OllamaEnv", result["Note"])
+
+    def test_tcp_listening(self) -> None:
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            self.assertTrue(af.tcp_listening("127.0.0.1", server.getsockname()[1]))
+        self.assertFalse(af.tcp_listening("127.0.0.1", free_port()))
+
+    def test_tcp_listening_finds_a_server_by_a_name_that_resolves_to_several_addresses(self) -> None:
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            port = server.getsockname()[1]
+            # the IPv6 address comes first, as some resolvers order them, and nothing listens on it
+            infos = [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+            ]
+            with mock.patch.object(af.socket, "getaddrinfo", return_value=infos):
+                self.assertTrue(af.tcp_listening("somehost", port))
+            with mock.patch.object(af.socket, "getaddrinfo", side_effect=socket.gaierror("no name")):
+                self.assertFalse(af.tcp_listening("somehost", port))
+
+    def test_tcp_listening_resolves_localhost(self) -> None:
+        try:
+            names = {info[4][0] for info in socket.getaddrinfo("localhost", None, socket.AF_INET)}
+        except OSError:
+            names = set()
+        if "127.0.0.1" not in names:
+            self.skipTest("localhost does not resolve to 127.0.0.1 on this machine")
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            self.assertTrue(af.tcp_listening("localhost", server.getsockname()[1]))
+
+    def test_tcp_listening_bounds_the_name_lookup(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(*args: object, **kwargs: object) -> list:
+            release.wait(5)
+            raise socket.gaierror("too late")
+
+        started = time.monotonic()
+        with mock.patch.object(af.socket, "getaddrinfo", side_effect=slow):
+            self.assertFalse(af.tcp_listening("slow.invalid", 11434, timeout=0.2))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_start_ollama_already_listening_does_not_spawn(self) -> None:
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            port = server.getsockname()[1]
+            manifest = {"OllamaEnv": {"OLLAMA_HOST": f"127.0.0.1:{port}"}}  # no binary at all
+            popen = mock.Mock()
+            result = af.start_ollama_server(manifest, self.work / "state", popen=popen)
+            popen.assert_not_called()
+            self.assertEqual((result["State"], result["Host"], result["Selected"], result["Pid"]), ("already-running", f"127.0.0.1:{port}", True, None))
+            self.assertEqual(af.ollama_state(manifest, True)["State"], "already-running")
+            with mock.patch.object(af, "tcp_listening") as probe:
+                disabled = af.ollama_state(manifest, False)
+            probe.assert_not_called()
+            self.assertEqual((disabled["State"], disabled["Listening"], disabled["Selected"]), ("disabled", None, False))
+
+    def test_start_ollama_missing_binary_is_unavailable(self) -> None:
+        port = free_port()
+        manifest = {"Ollama": str(self.work / "missing"), "OllamaEnv": {"OLLAMA_HOST": f"127.0.0.1:{port}"}}
+        popen = mock.Mock()
+        result = af.start_ollama_server(manifest, self.work / "state", popen=popen)
+        popen.assert_not_called()
+        self.assertEqual(result["State"], "unavailable")
+        self.assertIn("missing", result["Message"])
+        self.assertIsNone(result["Executable"])
+        state = af.ollama_state(manifest, True)
+        self.assertEqual((state["State"], state["Listening"], state["Pid"]), ("unavailable", False, None))
+        self.assertEqual(af.ollama_state(manifest, False)["State"], "disabled")
+
+    def test_start_ollama_with_stub_server_starts_once(self) -> None:
+        port = free_port()
+        manifest, popen, record = self.ollama_stub(port)
+        state_dir = self.work / "state"
+        self.assertEqual(af.ollama_state(manifest, True)["State"], "not-running")
+        first = af.start_ollama_server(manifest, state_dir, ready_timeout=20.0, popen=popen, settle=0.2)
+        self.assertEqual(first["State"], "started", first)
+        self.assertEqual(first["Host"], f"127.0.0.1:{port}")
+        self.assertEqual(first["Pid"], self.procs[0].pid)
+        self.assertTrue((state_dir / "ollama-serve.log").is_file())
+        self.assertEqual(af.ollama_state(manifest, True)["State"], "already-running")
+        second = af.start_ollama_server(manifest, state_dir, ready_timeout=20.0, popen=popen, settle=0.2)
+        self.assertEqual(second["State"], "already-running")
+        self.assertEqual(len(self.procs), 1)
+        self.assertEqual(len(record.read_text(encoding="utf-8").split()), 1)
+
+    def test_start_ollama_reports_exit_and_slow_start_and_spawn_errors(self) -> None:
+        port = free_port()
+        manifest, _, _ = self.ollama_stub(port)
+        state_dir = self.work / "state"
+
+        def exiting(cmd, **kwargs):
+            proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"], **kwargs)
+            self.procs.append(proc)
+            return proc
+
+        result = af.start_ollama_server(manifest, state_dir, ready_timeout=20.0, popen=exiting)
+        self.assertEqual(result["State"], "unavailable")
+        self.assertEqual(result["Message"], fleet_message("O7", code=3, addr=f"127.0.0.1:{port}", log=state_dir / "ollama-serve.log"))
+
+        def idle(cmd, **kwargs):
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            self.procs.append(proc)
+            return proc
+
+        result = af.start_ollama_server(manifest, state_dir, ready_timeout=0.3, popen=idle)
+        self.assertEqual(result["State"], "started")
+        self.assertEqual(result["Message"], fleet_message("O8", seconds=0, addr=f"127.0.0.1:{port}", log=state_dir / "ollama-serve.log"))
+
+        def failing(cmd, **kwargs):
+            raise OSError("cannot spawn")
+
+        result = af.start_ollama_server(manifest, state_dir, popen=failing)
+        self.assertEqual(result["State"], "unavailable")
+        self.assertEqual(result["Message"], fleet_message("O9", error="cannot spawn"))
+
+    def test_port_zero_is_unavailable_and_never_started(self) -> None:
+        manifest = {"Ollama": str(self.cli), "OllamaEnv": {"OLLAMA_HOST": "127.0.0.1:0"}}
+        popen = mock.Mock()
+        with mock.patch.object(af, "tcp_listening") as probe:
+            state = af.ollama_state(manifest, True)
+            started = af.start_ollama_server(manifest, self.work / "state", popen=popen)
+            disabled = af.ollama_state(manifest, False)
+        probe.assert_not_called()
+        popen.assert_not_called()
+        for result in (state, started):
+            self.assertEqual(result["State"], "unavailable")
+            self.assertEqual(result["Message"], fleet_message("O10", raw="127.0.0.1:0"))
+        self.assertIsNone(state["Listening"])
+        self.assertEqual(disabled["State"], "disabled")
+
+    def test_start_ollama_replaces_the_log_of_the_previous_start(self) -> None:
+        manifest = {"Ollama": str(self.cli), "OllamaEnv": {"OLLAMA_HOST": f"127.0.0.1:{free_port()}"}}
+        state_dir = self.work / "state"
+        state_dir.mkdir()
+        log = state_dir / "ollama-serve.log"
+        log.write_text("old run\n", encoding="utf-8")
+
+        def popen(cmd, stdout, **kwargs):
+            if os.name != "nt":
+                import fcntl
+                # a server from an earlier start that still writes lands at the end, not past a hole
+                self.assertTrue(fcntl.fcntl(stdout.fileno(), fcntl.F_GETFL) & os.O_APPEND)
+            stdout.write(b"new run\n")
+            return mock.Mock(pid=1, poll=mock.Mock(return_value=3))
+
+        result = af.start_ollama_server(manifest, state_dir, popen=popen)
+        self.assertEqual(result["State"], "unavailable")
+        self.assertEqual(log.read_text(encoding="utf-8"), "new run\n")
+
+    def test_invalid_launch_preferences_are_named_in_the_summary_and_the_status_text(self) -> None:
+        manifest = self.manifest()
+        self.assertEqual(af.launch_summary(manifest, self.install)["Problem"], "")
+        _, out, _ = self.run_main(self.main_args(manifest, "--status"))
+        self.assertNotIn("Launch preferences:", out)
+        path = self.prefs_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        launch = af.launch_summary(manifest, self.install)
+        self.assertEqual(launch["Problem"], fleet_message("pref.problem", reason=fleet_message("pref.json"), path=path))
+        self.assertEqual(launch["SelectedJobs"], ["job-1", "job-2", "job-3"])
+        code, out, _ = self.run_main(self.main_args(manifest, "--status"))
+        self.assertEqual(code, 0)
+        self.assertEqual(len([line for line in out.splitlines() if line.startswith("Launch preferences: ")]), 1)
+        self.assertIn(f"Launch preferences: {launch['Problem']}", out)
+        _, out, _ = self.run_main(self.main_args(manifest, "--status", "--json"))
+        self.assertEqual(json.loads(out)["Launch"]["Problem"], launch["Problem"])
+        self.assertIn("Launch preferences:", af.format_status_watch(af.status_snapshot(manifest, self.install)))
+
+    # tmux sessions that already run
+
+    def tmux_fake(self, existing: bool, recorded: str | None, calls: list) -> object:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[:2] == ["tmux", "show-options"]:
+                if recorded is None:
+                    return subprocess.CompletedProcess(cmd, 1, "", "unknown option")
+                return subprocess.CompletedProcess(cmd, 0, recorded + "\n", "")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        return fake_run
+
+    def run_launch_tmux(self, existing: bool, recorded: str | None, before_attach: object = None, tty: bool = False, layout: str = "", code: int = 0) -> tuple:
+        calls: list = []
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [["new-session", "-d", "-s", "fleet-a"]], "Jobs": [{"Id": "job-1"}, {"Id": "job-3"}]}]}
+        if layout:
+            plan["Layout"] = layout
+        class Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return tty
+
+        out = Terminal()
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", return_value=existing), \
+                mock.patch.object(af.subprocess, "run", side_effect=self.tmux_fake(existing, recorded, calls)), \
+                mock.patch.dict(af.os.environ, {"TMUX": ""}), \
+                contextlib.redirect_stdout(out):
+            result = af.launch_tmux(self.manifest(), self.install, before_attach=before_attach)
+        self.assertEqual(result, code)
+        return calls, out.getvalue()
+
+    def test_a_new_session_records_its_jobs(self) -> None:
+        calls, out = self.run_launch_tmux(False, None)
+        self.assertEqual(calls, [["tmux", "new-session", "-d", "-s", "fleet-a"], ["tmux", "set-option", "-t", "=fleet-a", "@agent_fleet_jobs", "job-1,job-3"]])
+        self.assertNotIn("already running", out)
+
+    def test_a_running_session_without_a_selected_job_says_how_to_open_it(self) -> None:
+        calls, out = self.run_launch_tmux(True, "job-1", code=1)
+        self.assertEqual(out.splitlines()[0], fleet_message("N6", session="fleet-a", ids="job-3"))
+        self.assertIn("tmux session fleet-a is already running without job-3. Close it (tmux kill-session -t fleet-a) and run agent-fleet again to open them.", out)
+        self.assertFalse([c for c in calls if c[1] in ("new-session", "set-option")])
+        _, out = self.run_launch_tmux(True, "job-3,job-1")
+        self.assertNotIn("already running without", out)
+        # a session that cannot be inspected is not guessed about
+        _, out = self.run_launch_tmux(True, None, code=1)
+        self.assertNotIn("already running without", out)
+
+    def test_an_unavailable_ollama_shows_inside_tmux_when_attaching(self) -> None:
+        calls, _ = self.run_launch_tmux(True, "job-1,job-3", before_attach=lambda: "ollama serve unavailable: no #1", tty=True)
+        attach = calls[-1]
+        self.assertEqual(attach[:4], ["tmux", "attach-session", "-t", "=fleet-a"])
+        self.assertEqual(attach[4:], [";", "display-message", "-d", "10000", "ollama serve unavailable: no ##1"])
+        calls, _ = self.run_launch_tmux(True, "job-1,job-3", before_attach=lambda: None, tty=True)
+        self.assertEqual(calls[-1], ["tmux", "attach-session", "-t", "=fleet-a"])
+        # a tmux that rejects the notice still attaches
+        outcomes = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]
+        with mock.patch.object(af.subprocess, "run", side_effect=outcomes) as run, \
+                mock.patch.object(af, "tmux_has_session", return_value=True):
+            af.tmux_attach("attach-session", "fleet-a", "note")
+        self.assertEqual(run.call_args_list[1].args[0], ["tmux", "attach-session", "-t", "=fleet-a"])
+        # an attach that worked and then lost its server does not attach again
+        with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run, \
+                mock.patch.object(af, "tmux_has_session", return_value=False):
+            af.tmux_attach("attach-session", "fleet-a", "note")
+        self.assertEqual(run.call_count, 1)
+
+    def test_a_missing_job_shows_inside_tmux_when_attaching(self) -> None:
+        calls, out = self.run_launch_tmux(True, "job-1", before_attach=lambda: "ollama serve unavailable: x", tty=True, code=1)
+        line = fleet_message("N6", session="fleet-a", ids="job-3")
+        self.assertIn(line, out)
+        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", f"{line} ollama serve unavailable: x"])
+
+    def test_ollama_host_falls_back_to_the_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": "envhost:1234"}):
+            self.assertEqual(af.ollama_state({}, False)["Host"], "envhost:1234")
+            self.assertEqual(af.ollama_state({"OllamaEnv": {"OLLAMA_HOST": "other:99"}}, False)["Host"], "other:99")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OLLAMA_HOST", None)
+            self.assertEqual(af.ollama_state({}, False)["Host"], "127.0.0.1:11434")
+
+    # review batch: launch order, errors and tmux names
+
+    def full_launch_manifest(self) -> dict:
+        manifest = self.manifest()
+        manifest["Ollama"] = str(self.cli)
+        manifest["OllamaEnv"] = {"OLLAMA_HOST": "127.0.0.1:1"}
+        self.save_prefs({"job-1": True, "job-2": True, "job-3": True}, ollama=True, dont_ask=True)
+        return manifest
+
+    def test_full_launch_probes_ollama_only_after_the_sessions(self) -> None:
+        manifest = self.full_launch_manifest()
+        log: list = []
+
+        def fake_tmux(*args: object, **kwargs: object) -> int:
+            log.append("sessions")
+            kwargs["before_attach"]()
+            return 0
+
+        def probe(host: str, port: int, timeout: float = 0.5) -> bool:
+            log.append("probe")
+            return True
+
+        with mock.patch.object(af, "tcp_listening", probe), mock.patch.object(af, "launch_tmux", fake_tmux):
+            code, out, _ = self.run_main(self.main_args(manifest))
+        self.assertEqual(code, 0)
+        self.assertEqual(log, ["sessions", "probe"])
+        self.assertNotIn("ollama serve:", out)
+        # print-plan and status still check the endpoint
+        with mock.patch.object(af, "tcp_listening", probe):
+            log.clear()
+            self.run_main(self.main_args(manifest, "--print-plan"))
+        self.assertEqual(log, ["probe"])
+
+    def test_a_broken_ollama_env_does_not_fall_back_to_the_shell_address(self) -> None:
+        popen = mock.Mock()
+        for bad in ({"OLLAMA_HOST": "127.0.0.1:1", "OLLAMA_MODELS": 5}, {" ": "x"}, {"\t": "x"}):
+            manifest = {"Ollama": str(self.cli), "OllamaEnv": bad}
+            with mock.patch.dict(os.environ, {"OLLAMA_HOST": "127.0.0.1:2"}), mock.patch.object(af, "tcp_listening", return_value=True) as probe:
+                selected = af.ollama_state(manifest, True)
+                disabled = af.ollama_state(manifest, False)
+                started = af.start_ollama_server(manifest, self.work / "state", popen=popen)
+            probe.assert_not_called()
+            popen.assert_not_called()
+            note = af.parse_ollama_env(manifest)[1]
+            self.assertIn(note, (fleet_message("O11"), fleet_message("O12")))
+            for result, state, message in ((selected, "unavailable", note), (disabled, "disabled", fleet_message("O1")), (started, "unavailable", note)):
+                self.assertEqual(result["State"], state, repr(bad))
+                self.assertEqual(result["Message"], message, repr(bad))
+                self.assertIsNone(result["Host"])
+                self.assertEqual(result["Executable"], os.path.normpath(str(self.cli)))
+            self.assertIsNone(selected["Listening"])
+            self.assertIsNone(disabled["Listening"])
+
+    def test_a_failing_job_does_not_stop_the_ollama_start(self) -> None:
+        manifest = self.full_launch_manifest()
+        real_run = subprocess.run
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            if cmd[0] != "tmux":
+                return real_run(cmd, **kwargs)
+            if cmd[1] == "new-session":
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        started = {"State": "started", "Host": "127.0.0.1:1", "Message": ""}
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(af, "start_ollama_server", return_value=started) as start:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.run_main(self.main_args(manifest))
+        start.assert_called_once()
+        # a launch that fails after it called before_attach does not start the service twice
+        def late_failure(*args: object, **kwargs: object) -> int:
+            kwargs["before_attach"]()
+            raise subprocess.CalledProcessError(1, ["tmux", "attach-session"])
+
+        with mock.patch.object(af, "launch_tmux", side_effect=late_failure), \
+                mock.patch.object(af, "start_ollama_server", return_value=started) as start:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.run_main(self.main_args(manifest))
+        start.assert_called_once()
+
+    def test_a_choice_that_cannot_be_saved_is_one_line_and_starts_nothing(self) -> None:
+        choice = {"Jobs": {"job-1": True, "job-2": True, "job-3": True}, "Ollama": True, "DontAskAgain": False}
+        manifest = self.manifest()
+        manifest["Ollama"] = str(self.cli)
+        with mock.patch.object(af, "is_interactive_session", return_value=True), \
+                mock.patch.object(af, "prompt_launch_selection", return_value=choice), \
+                mock.patch.object(af, "write_launch_preferences", side_effect=PermissionError(13, "denied")), \
+                mock.patch.object(af, "launch_tmux") as tmux, mock.patch.object(af, "start_ollama_server") as ollama:
+            code, out, err = self.run_main(self.main_args(manifest))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertEqual(err, fleet_message("N4", error=PermissionError(13, "denied")) + "\n")
+        self.assertTrue(err.startswith("Agent Fleet could not save your launch choice, so it started nothing: "), err)
+        self.assertIn("denied", err)
+        self.assertNotIn("Traceback", err + out)
+        tmux.assert_not_called()
+        ollama.assert_not_called()
+
+    def test_status_watch_shows_the_launch_selection(self) -> None:
+        self.save_prefs({"job-1": True, "job-2": False, "job-3": True})
+        snap = af.status_snapshot(self.manifest(), self.install)
+        watch = af.format_status_watch(snap)
+        self.assertIn("Launch selection (saved): job-1, job-3; skipped: job-2", watch)
+        self.assertIn(af.format_launch_line(snap["Launch"]), watch)
+
+    def test_tmux_targets_name_the_session_exactly(self) -> None:
+        calls: list = []
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "job-1\n", "")
+
+        with mock.patch.object(af.subprocess, "run", side_effect=fake_run):
+            af.tmux_has_session("fleet-a")
+            af.tmux_session_jobs("fleet-a")
+            af.tmux_attach("attach-session", "fleet-a")
+            af.tmux_attach("switch-client", "fleet-a", "note")
+        launched, _ = self.run_launch_tmux(False, None, tty=True)
+        calls.extend(launched)
+        named = [c for c in calls if c[1] in ("has-session", "show-options", "set-option", "attach-session", "switch-client")]
+        self.assertEqual(len(named), 6)
+        for command in named:
+            self.assertEqual(command[command.index("-t") + 1], "=fleet-a", command)
+
+    def test_status_does_not_report_a_job_that_the_running_session_does_not_hold(self) -> None:
+        manifest = self.manifest()
+        states = lambda: [row["Session"]["State"] for row in af.status_snapshot(manifest, self.install)["Jobs"]]
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), mock.patch.object(af, "tmux_has_session", return_value=True):
+            with mock.patch.object(af, "tmux_session_jobs", return_value=["job-1", "job-3"]):
+                self.assertEqual(states(), ["observed", "absent", "observed"])
+            # a session of an older Fleet records nothing, so its existence is all that is known
+            with mock.patch.object(af, "tmux_session_jobs", return_value=None):
+                self.assertEqual(states(), ["observed"] * 3)
+            # a JobWindows session is named after its job
+            manifest["JobsLayout"] = "JobWindows"
+            with mock.patch.object(af, "tmux_session_jobs", return_value=["job-1"]):
+                self.assertEqual(states(), ["observed"] * 3)
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), mock.patch.object(af, "tmux_has_session", return_value=False):
+            self.assertEqual(states(), ["absent"] * 3)
+
+    def test_prompt_treats_only_ascii_digits_as_numbers(self) -> None:
+        result, shown = self.prompt(["\u00b2 \u00b3", "9" * 5000, "", ""])
+        self.assertIn("Unknown entry '\u00b2'", shown)
+        self.assertIn("Unknown entry '\u00b3'", shown)
+        self.assertEqual(shown.count("Unknown entry"), 3)
+        self.assertEqual(result["Jobs"], {"job-1": True, "job-2": True})
+
+    def test_a_jobs_value_that_is_not_a_list_gets_the_manifest_error(self) -> None:
+        for bad in (None, 5, {"Id": "job-1"}, "job-1"):
+            manifest = self.manifest()
+            manifest["Jobs"] = bad
+            message = "Configure 1 to 16 Jobs entries."
+            with self.assertRaisesRegex(ValueError, message):
+                af.launch_summary(manifest, self.install)
+            with self.assertRaisesRegex(ValueError, message):
+                af.status_snapshot(manifest, self.install)
+            with self.assertRaisesRegex(ValueError, message):
+                af.run_launch_selection(manifest, self.install, interactive=True, selector=mock.Mock())
+            for flag in ("--print-plan", "--status"):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.run_main(self.main_args(manifest, flag))
+
+    def test_a_remembered_choice_that_selects_nothing_is_not_remembered(self) -> None:
+        # job-1 was the only selected job, and it left the manifest
+        self.save_prefs({"gone": True, "job-1": False, "job-2": False, "job-3": False}, dont_ask=True)
+        seen: list = []
+        choice = {"Jobs": {"job-2": True}, "Ollama": False, "DontAskAgain": True}
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=True, selector=lambda model: seen.append(model) or choice)
+        self.assertEqual(outcome["Reason"], "selected")
+        self.assertFalse(seen[0]["DontAskAgain"])
+        self.assertEqual([j["Checked"] for j in seen[0]["Jobs"]], [False, False, False])
+        # without a terminal nothing launches, and the line names the way to choose
+        self.save_prefs({"gone": True, "job-1": False, "job-2": False, "job-3": False}, dont_ask=True)
+        with mock.patch.object(af, "is_interactive_session", return_value=False), mock.patch.object(af, "launch_tmux") as tmux:
+            code, out, err = self.run_main(self.main_args(self.manifest()))
+        self.assertEqual((code, out, err), (0, "", fleet_message("N2") + "\n"))
+        tmux.assert_not_called()
+        # a remembered ollama is a service, so that choice stands
+        self.save_prefs({"job-1": False, "job-2": False, "job-3": False}, ollama=True, dont_ask=True)
+        selector = mock.Mock()
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=True, selector=selector)
+        self.assertEqual(outcome["Reason"], "remembered")
+        selector.assert_not_called()
+
+    def test_a_session_of_an_older_fleet_says_that_its_jobs_cannot_be_told(self) -> None:
+        line = fleet_message("N7", session="fleet-a")
+        calls, out = self.run_launch_tmux(True, None, before_attach=lambda: "note", tty=True, code=1)
+        self.assertEqual(out, line + "\n")
+        self.assertNotIn("already running without", out)
+        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", f"{line} note"])
+        # a JobWindows session holds the one job that its name says
+        _, out = self.run_launch_tmux(True, None, layout="JobWindows")
+        self.assertNotIn("older Fleet", out)
+        # a session that records its jobs is not an older Fleet
+        _, out = self.run_launch_tmux(True, "job-1,job-3")
+        self.assertNotIn("older Fleet", out)
+
+    # parity batch: launch preferences
+
+    def test_launch_preference_cases_follow_the_shared_fixture(self) -> None:
+        cases = json.loads((SHARED_TESTS / "launch-preferences-cases.json").read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 20)
+        self.install.mkdir(parents=True)
+        for case in cases:
+            with self.subTest(case["name"]):
+                self.prefs_path().write_bytes(bytes.fromhex(case["hex"]) if "hex" in case else case["text"].encode("utf-8"))
+                summary = af.launch_summary(self.manifest(), self.install)
+                if "reason" in case:
+                    expected = fleet_message("pref.problem", reason=fleet_message("pref." + case["reason"]), path=self.prefs_path())
+                    self.assertEqual(summary["Problem"], expected)
+                    with self.assertRaises(ValueError) as caught:
+                        af.read_launch_preferences(self.prefs_path())
+                    self.assertEqual(str(caught.exception), expected)
+                    # an invalid file launches every job
+                    self.assertEqual((summary["Selection"], summary["SelectedJobs"]), ("default", ["job-1", "job-2", "job-3"]))
+                    self.assertEqual(af.format_launch_problem(summary), [fleet_message("status.problem", Problem=expected)])
+                else:
+                    expect = case["expect"]
+                    prefs = af.read_launch_preferences(self.prefs_path())
+                    self.assertEqual(summary["Problem"], "")
+                    self.assertEqual((prefs["DontAskAgain"], prefs["Jobs"], prefs["Services"]["Ollama"]), (expect["DontAskAgain"], expect["Jobs"], expect["Ollama"]))
+
+    def test_a_file_with_a_byte_order_mark_is_honored(self) -> None:
+        self.install.mkdir(parents=True)
+        self.prefs_path().write_bytes(b"\xef\xbb\xbf" + b'{"SchemaVersion":1,"Jobs":{"job-1":false},"DontAskAgain":true}')
+        summary = af.launch_summary(self.manifest(), self.install)
+        self.assertEqual((summary["Problem"], summary["SkippedJobs"], summary["DontAskAgain"]), ("", ["job-1"], True))
+        selector = mock.Mock()
+        outcome = af.run_launch_selection(self.manifest(), self.install, interactive=True, selector=selector)
+        self.assertEqual(outcome["Reason"], "remembered")
+        selector.assert_not_called()
+
+    def test_a_preferences_path_that_is_a_directory_is_a_read_problem(self) -> None:
+        self.prefs_path().mkdir(parents=True)
+        summary = af.launch_summary(self.manifest(), self.install)
+        self.assertEqual(summary["Problem"], fleet_message("pref.problem", reason=fleet_message("pref.read"), path=self.prefs_path()))
+        self.assertEqual((summary["Selection"], summary["SelectedJobs"]), ("default", ["job-1", "job-2", "job-3"]))
+
+    # parity batch: the job list is checked before anything is read or asked
+
+    def test_a_job_list_that_cannot_launch_is_refused_before_anything_is_asked(self) -> None:
+        def entry(number: int, **changes: object) -> dict:
+            return {"Id": f"job-{number}", "Client": "Codex", "Directory": str(self.worktrees[0]), **changes}
+
+        bad_id = "Every Jobs entry needs an explicit lowercase ASCII ID of 1 to 32 filename-safe characters."
+        count = "Configure 1 to 16 Jobs entries."
+        cases = [
+            ([], count),
+            ([entry(i) for i in range(1, 18)], count),
+            ([entry(1), "job-2"], "Each Jobs entry must be an object."),
+            ([entry(1), entry(2, Id="Bad_ID")], bad_id),
+            ([entry(1), entry(2, Id="BAD")], bad_id),
+            ([entry(1), entry(1)], "The Jobs ID is duplicated: job-1"),
+            ([entry(1, Id="BAD"), "x"], bad_id),  # the first entry in manifest order that fails names the error
+        ]
+        for jobs, message in cases:
+            with self.subTest(message=message, jobs=len(jobs)):
+                manifest = self.manifest()
+                manifest["Jobs"] = jobs
+                spy = mock.Mock()
+                with self.assertRaises(ValueError) as caught:
+                    af.run_launch_selection(manifest, self.install, interactive=True, selector=spy)
+                self.assertEqual(str(caught.exception), message)
+                spy.assert_not_called()
+                self.assertFalse(self.prefs_path().exists())
+                for flag in ("--print-plan", "--status"):
+                    with self.assertRaises(ValueError) as caught:
+                        self.run_main(self.main_args(manifest, flag))
+                    self.assertEqual(str(caught.exception), message)
+                for interactive, extra in ((False, []), (True, []), (True, ["--select"]), (False, ["--select"])):
+                    with mock.patch.object(af, "is_interactive_session", return_value=interactive), \
+                            mock.patch.object(af, "prompt_launch_selection") as prompt, \
+                            mock.patch.object(af, "launch_tmux") as tmux, mock.patch.object(af, "start_ollama_server") as ollama:
+                        code, out, err = self.run_main(self.main_args(manifest, *extra))
+                    self.assertEqual((code, out, err), (1, "", message + "\n"), (interactive, extra))
+                    for spy_call in (prompt, tmux, ollama):
+                        spy_call.assert_not_called()
+                    self.assertFalse(self.prefs_path().exists())
+
+    def test_force_select_opens_a_stale_remembered_choice_unchecked(self) -> None:
+        self.save_prefs({"job-1": False, "job-2": False, "job-3": False}, dont_ask=True)
+        seen: list = []
+        af.run_launch_selection(self.manifest(), self.install, force_select=True, interactive=True, selector=lambda model: seen.append(model) or None)
+        self.assertFalse(seen[0]["DontAskAgain"])
+
+    # parity batch: selector text
+
+    def test_the_selector_model_has_a_title_and_trimmed_tabs(self) -> None:
+        manifest = self.manifest()
+        manifest["Jobs"][2]["Tab"] = " agy "
+        for profile, title in (("work", "Agent Fleet (work)"), ("", "Agent Fleet")):
+            seen: list = []
+            af.run_launch_selection(manifest, self.install, profile=profile, interactive=True, selector=lambda model: seen.append(model) or None)
+            self.assertEqual(seen[0]["Title"], title)
+            self.assertEqual([j["Tab"] for j in seen[0]["Jobs"]], ["fleet", "fleet", "agy"])
+
+    def test_the_prompt_shows_title_tab_and_the_way_back(self) -> None:
+        model = self.model()
+        model["Title"] = "Agent Fleet (work)"
+        model["Jobs"].append({"Id": "job-3", "Client": "Antigravity", "Tab": " agy ", "Checked": True})
+        _, shown = self.prompt(["q"], model)
+        lines = shown.splitlines()
+        self.assertEqual(lines[:2], ["Agent Fleet (work)", "Choose what Agent Fleet starts."])
+        self.assertIn("  1. [x] job-1 (Codex)", lines)
+        self.assertIn("  3. [x] job-3 (Antigravity), tab agy", lines)
+        remember = lines.index("  5. [ ] Do not ask again (remember my choices)")
+        self.assertEqual(lines[remember + 1], "     Run agent-fleet --select to show this prompt again.")
+        self.assertEqual(self.prompt(["q"])[1].splitlines()[0], "Agent Fleet")
+
+    # parity batch: status lines
+
+    def test_status_lines_follow_the_shared_fixture(self) -> None:
+        def launch_line(selection: str, dont_ask: bool, selected: list, skipped: list) -> str:
+            return af.format_launch_line({"Selection": selection, "DontAskAgain": dont_ask, "SelectedJobs": selected, "SkippedJobs": skipped})
+
+        self.assertEqual(
+            launch_line("saved", True, [], ["job-1"]),
+            fleet_message("status.launch", Selection="saved", remembered=", remembered", selected="no jobs", skipped="; skipped: job-1"),
+        )
+        self.assertEqual(launch_line("saved", True, [], ["job-1"]), "Launch selection (saved, remembered): no jobs; skipped: job-1")
+        self.assertEqual(
+            launch_line("default", False, ["job-1", "job-2"], []),
+            fleet_message("status.launch", Selection="default", remembered="", selected="job-1, job-2", skipped=""),
+        )
+        self.assertEqual(launch_line("default", False, ["job-1", "job-2"], []), "Launch selection (default): job-1, job-2")
+
+        def ollama_line(host: str | None) -> str:
+            state = "unavailable" if not host else "not-running"
+            return af.format_ollama_line({"Services": {"Ollama": {"State": state, "Host": host}}})
+
+        self.assertEqual(ollama_line(None), fleet_message("status.ollama", State="unavailable", hostSuffix=""))
+        self.assertEqual(ollama_line(""), "ollama serve: unavailable")
+        self.assertEqual(ollama_line("127.0.0.1:11434"), fleet_message("status.ollama", State="not-running", hostSuffix=" (127.0.0.1:11434)"))
+        self.assertEqual(ollama_line("127.0.0.1:11434"), "ollama serve: not-running (127.0.0.1:11434)")
+        # a broken OllamaEnv names no address, and the text and the watch view show none
+        manifest = self.manifest()
+        manifest["OllamaEnv"] = {"A=B": "x"}
+        _, out, _ = self.run_main(self.main_args(manifest, "--status"))
+        self.assertEqual(out.splitlines()[-1], "ollama serve: disabled")
+        self.assertEqual(af.format_status_watch(af.status_snapshot(manifest, self.install)).splitlines()[-1], "ollama serve: disabled")
+
+    # parity batch: jobs that share a directory
+
+    def test_jobs_that_share_a_directory_are_refused_by_text_when_one_is_not_selected(self) -> None:
+        manifest = self.manifest()
+        manifest["Jobs"][1]["Directory"] = str(self.worktrees[0]) + os.sep + "."  # another spelling of the first directory
+        expected = fleet_message("N8", a="job-1", b="job-2", dir=os.path.normpath(str(self.worktrees[0])))
+        self.assertEqual(expected, f"Jobs job-1 and job-2 use the same worktree: {os.path.normpath(str(self.worktrees[0]))}")
+        for selected in (["job-1"], ["job-2"], ["job-1", "job-3"], ["job-3"]):
+            with mock.patch.object(af.subprocess, "run", side_effect=AssertionError("Git ran")):
+                with self.assertRaises(ValueError, msg=selected) as caught:
+                    af.validate_manifest(manifest, job_ids=selected)
+            self.assertEqual(str(caught.exception), expected)
+        # two selected jobs keep the check by Git
+        with self.assertRaisesRegex(ValueError, "Jobs must identify distinct Git worktrees."):
+            af.validate_manifest(manifest, job_ids=["job-1", "job-2"])
+        # distinct directories pass
+        _, definitions = af.validate_manifest(self.manifest(), job_ids=["job-1"])
+        self.assertEqual([d["Id"] for d in definitions], ["job-1"])
+
+    # parity batch: tmux sessions
+
+    def test_a_session_that_only_open_tab_created_holds_no_job(self) -> None:
+        self.assertEqual(af.FLEET_JOBS_OPTION, "@agent_fleet_jobs")
+        with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "-\n", "")):
+            self.assertEqual(af.tmux_session_jobs("fleet-a"), [])
+        calls, out = self.run_launch_tmux(True, "-", code=1)
+        self.assertEqual(out.splitlines()[0], fleet_message("N6", session="fleet-a", ids="job-1, job-3"))
+        self.assertIn("already running without job-1, job-3", out)
+        self.assertNotIn("older Fleet", out)
+        # a session of Fleet's own records its jobs
+        calls, _ = self.run_launch_tmux(False, None)
+        self.assertEqual(calls[-1][-1], "job-1,job-3")
+        # every job of that session is absent in the status
+        real_run = subprocess.run
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            if cmd[0] != "tmux":
+                return real_run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "-\n" if cmd[1] == "show-options" else "", "")
+
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), mock.patch.object(af.subprocess, "run", side_effect=fake_run):
+            rows = af.status_snapshot(self.manifest(), self.install)["Jobs"]
+        self.assertEqual([row["Session"]["State"] for row in rows], ["absent"] * 3)
+
+    def test_open_tab_records_no_job_for_the_session_that_it_creates(self) -> None:
+        manifest = self.manifest()
+        manifest["Antigravity"] = str(self.cli)
+        manifest_path = self.write_manifest(manifest)
+        real_run = subprocess.run
+        session = af.tmux_session_name(self.install, "single")
+
+        def run_open_tab(existing: bool) -> list:
+            calls: list = []
+
+            def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+                if cmd[0] != "tmux":
+                    return real_run(cmd, **kwargs)
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                    mock.patch.object(af, "tmux_has_session", return_value=existing), \
+                    mock.patch.object(af.subprocess, "run", side_effect=fake_run):
+                af.open_tab(manifest, self.install, "Antigravity", directory=str(self.repo), manifest_path=manifest_path)
+            return calls
+
+        calls = run_open_tab(False)
+        self.assertEqual([c[1] for c in calls], ["new-session", "set-option"])
+        self.assertEqual(calls[1], ["tmux", "set-option", "-t", "=" + session, "@agent_fleet_jobs", "-"])
+        self.assertEqual([c[1] for c in run_open_tab(True)], ["new-window"])
+
+    # parity batch: the choice cannot be saved
+
+    def test_a_choice_that_cannot_be_saved_gives_the_shared_message(self) -> None:
+        choice = {"Jobs": {"job-1": True, "job-2": True, "job-3": True}, "Ollama": False, "DontAskAgain": False}
+        with mock.patch.object(af, "is_interactive_session", return_value=True), \
+                mock.patch.object(af, "prompt_launch_selection", return_value=choice), \
+                mock.patch.object(af, "write_launch_preferences", side_effect=OSError("x")), \
+                mock.patch.object(af, "launch_tmux") as tmux:
+            code, out, err = self.run_main(self.main_args(self.manifest()))
+        self.assertEqual((code, out, err), (1, "", fleet_message("N4", error="x") + "\n"))
+        self.assertEqual(fleet_message("N4", error="x"), "Agent Fleet could not save your launch choice, so it started nothing: x")
+        tmux.assert_not_called()
+
+    # parity batch: ollama
+
+    def ollama_manifest(self, port: int) -> dict:
+        return {"Ollama": str(self.cli), "OllamaEnv": {"OLLAMA_HOST": f"127.0.0.1:{port}"}}
+
+    def start_with(self, manifest: dict, answers: list, process: object, ready_timeout: float = 5.0, **kwargs: object) -> tuple:
+        """Run start_ollama_server with a scripted probe, a fake process and a fake clock. Returns the result and the spawns."""
+        spawned: list = []
+
+        def popen(cmd: list, **options: object) -> object:
+            spawned.append((cmd, options))
+            return process
+
+        with mock.patch.object(af, "tcp_listening", probe_script(answers)), mock.patch.object(af, "time", FakeClock()):
+            result = af.start_ollama_server(manifest, self.work / "state", ready_timeout=ready_timeout, popen=popen, **kwargs)
+        return result, spawned
+
+    def test_ollama_messages_follow_the_shared_fixture(self) -> None:
+        port = 4321
+        addr = f"127.0.0.1:{port}"
+        manifest = self.ollama_manifest(port)
+        log = self.work / "state" / "ollama-serve.log"
+        # plan and status: the order is not selected, OllamaEnv problem, port 0, probe
+        self.assertEqual(af.ollama_state(manifest, False)["Message"], fleet_message("O1"))
+        self.assertEqual(af.ollama_state({"OllamaEnv": "bad"}, False)["Message"], "ollama serve is not selected.")
+        self.assertEqual(af.ollama_state({"OllamaEnv": {"OLLAMA_HOST": "127.0.0.1:0"}}, False)["Message"], fleet_message("O1"))
+        with mock.patch.object(af, "tcp_listening", return_value=True):
+            state = af.ollama_state(manifest, True)
+        self.assertEqual((state["State"], state["Message"]), ("already-running", fleet_message("O2", addr=addr)))
+        with mock.patch.object(af, "tcp_listening", return_value=False):
+            state = af.ollama_state(manifest, True)
+        self.assertEqual((state["State"], state["Message"]), ("not-running", fleet_message("O3", addr=addr)))
+        # launch
+        result, spawned = self.start_with(manifest, [True], FakeProcess())
+        self.assertEqual((result["State"], result["Message"], spawned), ("already-running", fleet_message("O4", addr=addr), []))
+        result, _ = self.start_with(manifest, [False, True], FakeProcess(wait_code=0))
+        self.assertEqual((result["State"], result["Message"]), ("already-running", fleet_message("O5", addr=addr)))
+        result, _ = self.start_with(manifest, [False, True], FakeProcess())
+        self.assertEqual((result["State"], result["Message"]), ("started", fleet_message("O6", addr=addr)))
+        result, _ = self.start_with(manifest, [False], FakeProcess(poll_code=7))
+        self.assertEqual((result["State"], result["Message"]), ("unavailable", fleet_message("O7", code=7, addr=addr, log=log)))
+        result, _ = self.start_with(manifest, [False], FakeProcess(), ready_timeout=5.0)
+        self.assertEqual((result["State"], result["Message"]), ("started", fleet_message("O8", seconds=5, addr=addr, log=log)))
+        self.assertEqual(fleet_message("O8", seconds=5, addr=addr, log=log), f"Started ollama serve, but it did not listen on {addr} within 5 seconds. See {log}.")
+
+        def failing(cmd: list, **options: object) -> object:
+            raise OSError("no spawn")
+
+        with mock.patch.object(af, "tcp_listening", return_value=False):
+            result = af.start_ollama_server(manifest, self.work / "state", popen=failing)
+        self.assertEqual((result["State"], result["Message"]), ("unavailable", fleet_message("O9", error="no spawn")))
+        # port 0 names the value as it was read, before trimming
+        zero = {"Ollama": str(self.cli), "OllamaEnv": {"OLLAMA_HOST": " 127.0.0.1:0 "}}
+        message = fleet_message("O10", raw=" 127.0.0.1:0 ")
+        for result in (af.ollama_state(zero, True), af.start_ollama_server(zero, self.work / "state", popen=mock.Mock())):
+            self.assertEqual((result["State"], result["Host"], result["Message"]), ("unavailable", "127.0.0.1:0", message))
+        with mock.patch.dict(os.environ, {"OLLAMA_HOST": "[::1]:0"}):
+            self.assertEqual(af.ollama_state({"Ollama": str(self.cli)}, True)["Message"], fleet_message("O10", raw="[::1]:0"))
+        # OllamaEnv problems
+        for env, key in (("bad", "O11"), (["A"], "O11"), ({"A=B": "x"}, "O12"), ({"": "x"}, "O12"), ({" ": "x"}, "O12"), ({"A": 1}, "O12")):
+            broken = {"Ollama": str(self.cli), "OllamaEnv": env}
+            self.assertEqual(af.parse_ollama_env(broken)[1], fleet_message(key), repr(env))
+            for result in (af.ollama_state(broken, True), af.start_ollama_server(broken, self.work / "state", popen=mock.Mock())):
+                self.assertEqual((result["State"], result["Host"], result["Message"]), ("unavailable", None, fleet_message(key)), repr(env))
+            self.assertEqual(af.find_ollama(broken)["Note"], fleet_message(key), repr(env))
+
+    def test_ollama_search_messages_follow_the_shared_fixture(self) -> None:
+        exe = self.work / "ollama"
+        exe.write_text("x\n", encoding="utf-8")
+        exe.chmod(0o755)
+        normal = os.path.normpath(str(exe))
+        # nothing found
+        with mock.patch.object(af.shutil, "which", return_value=None):
+            self.assertEqual(af.find_ollama({}), {"Path": None, "Source": None, "Note": fleet_message("O13")})
+            with mock.patch.object(af, "tcp_listening", return_value=False):
+                state = af.ollama_state({}, True)
+        self.assertEqual((state["State"], state["Message"]), ("unavailable", fleet_message("O13")))
+        self.assertEqual(fleet_message("O13"), "ollama was not found. Install Ollama, or set Ollama in manifest.json.")
+        # a detected path is made absolute and must pass the path rule of the manifest field
+        for name in ("caf\u00e9", "50%"):
+            folder = self.work / name
+            folder.mkdir()
+            program = folder / "ollama"
+            program.write_text("x\n", encoding="utf-8")
+            program.chmod(0o755)
+            with mock.patch.object(af.shutil, "which", return_value=str(program)):
+                found = af.find_ollama({})
+            self.assertEqual(found, {"Path": None, "Source": None, "Note": fleet_message("O14", path=os.path.abspath(str(program)))}, name)
+        old = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, old)
+        with mock.patch.object(af.shutil, "which", return_value="ollama"):
+            found = af.find_ollama({})
+        self.assertEqual((found["Path"], found["Source"]), (os.path.abspath("ollama"), "detected"))
+        self.assertTrue(os.path.isabs(found["Path"]))
+        # a manifest path that breaks the rule has one note, and the manifest is still the source
+        for bad in ("relative/ollama", "", 5, str(exe) + '"', str(exe) + "%x", str(exe) + "\u00e9"):
+            self.assertEqual(af.find_ollama({"Ollama": bad}), {"Path": None, "Source": "manifest", "Note": fleet_message("O15")}, repr(bad))
+        # a path that is missing or not a program names the normalized path
+        gone = os.path.normpath(str(self.work / "nope"))
+        self.assertEqual(af.find_ollama({"Ollama": str(self.work / "sub" / ".." / "nope")}), {"Path": None, "Source": "manifest", "Note": fleet_message("O16", path=gone)})
+        with mock.patch.object(af.os, "access", return_value=False):  # no execute bit
+            self.assertEqual(af.find_ollama({"Ollama": str(exe)}), {"Path": None, "Source": "manifest", "Note": fleet_message("O16", path=normal)})
+        # the path is normalized
+        self.assertEqual(af.find_ollama({"Ollama": str(self.work / "sub" / ".." / "ollama")}), {"Path": normal, "Source": "manifest", "Note": ""})
+
+    def test_executable_is_the_search_result_in_every_state(self) -> None:
+        exe = os.path.normpath(str(self.cli))
+        popen = mock.Mock()
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            manifest = self.ollama_manifest(server.getsockname()[1])
+            self.assertEqual(af.start_ollama_server(manifest, self.work / "state", popen=popen)["Executable"], exe)
+            popen.assert_not_called()
+        zero = self.ollama_manifest(0)
+        self.assertEqual(af.ollama_state(zero, True)["Executable"], exe)
+        self.assertEqual(af.start_ollama_server(zero, self.work / "state", popen=popen)["Executable"], exe)
+
+        def failing(cmd: list, **options: object) -> object:
+            raise OSError("no spawn")
+
+        with mock.patch.object(af, "tcp_listening", return_value=False):
+            self.assertEqual(af.start_ollama_server(self.ollama_manifest(4321), self.work / "state", popen=failing)["Executable"], exe)
+        # a search that finds nothing gives None
+        missing = {"Ollama": str(self.work / "nope"), "OllamaEnv": {"OLLAMA_HOST": "127.0.0.1:0"}}
+        self.assertIsNone(af.start_ollama_server(missing, self.work / "state", popen=popen)["Executable"])
+
+    def test_a_server_that_replaces_the_one_fleet_started_is_already_running(self) -> None:
+        manifest = self.ollama_manifest(4321)
+        exe = os.path.normpath(str(self.cli))
+        # Fleet's process exits within the settle time, so the server that answers is another one
+        exited = FakeProcess(wait_code=0)
+        result, _ = self.start_with(manifest, [False, True], exited, settle=10.0)
+        self.assertEqual((result["State"], result["Listening"], result["Pid"], result["Executable"]), ("already-running", True, None, exe))
+        self.assertEqual(exited.wait_timeouts, [10.0])
+        # Fleet's process keeps running
+        alive = FakeProcess(pid=77)
+        result, _ = self.start_with(manifest, [False, True], alive, settle=0.2)
+        self.assertEqual((result["State"], result["Listening"], result["Pid"], result["Executable"]), ("started", True, 77, exe))
+        self.assertEqual(alive.wait_timeouts, [0.2])
+        # the settle time is one second unless it is given
+        default = FakeProcess()
+        self.start_with(manifest, [False, True], default)
+        self.assertEqual(default.wait_timeouts, [1.0])
+        # without a successful probe the settle time is not used
+        for process, state in ((FakeProcess(poll_code=1), "unavailable"), (FakeProcess(), "started")):
+            result, _ = self.start_with(manifest, [False], process)
+            self.assertEqual((result["State"], result["Listening"]), (state, False))
+            self.assertEqual(process.wait_timeouts, [])
+
+    def test_the_server_starts_in_the_folder_of_the_program(self) -> None:
+        _, spawned = self.start_with(self.ollama_manifest(4321), [False, True], FakeProcess())
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0][0], [os.path.normpath(str(self.cli)), "serve"])
+        self.assertEqual(spawned[0][1]["cwd"], os.path.dirname(os.path.normpath(str(self.cli))))
+
+    def test_an_ollama_result_keeps_its_key_order(self) -> None:
+        expected = ["Selected", "State", "Host", "Listening", "Executable", "Pid", "Message"]
+        self.assertEqual(list(af.ollama_state({}, False)), expected)
+        with mock.patch.object(af, "tcp_listening", return_value=False):
+            self.assertEqual(list(af.ollama_state({}, True)), expected)
+        self.assertEqual(list(af.start_ollama_server({"OllamaEnv": "bad"}, self.work / "state")), expected)
+
+    def test_an_unspecified_address_is_never_probed(self) -> None:
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            port = server.getsockname()[1]
+            self.assertFalse(af.tcp_listening("0", port))
+            self.assertNotEqual(af.ollama_state({"OllamaEnv": {"OLLAMA_HOST": f"0:{port}"}}, True)["State"], "already-running")
+        # a resolver that returns only wildcard addresses must not make a connection to this machine
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.0.0.0", 5)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::", 5, 0, 0)),
+        ]
+        with mock.patch.object(af.socket, "getaddrinfo", return_value=infos), mock.patch.object(af.socket, "socket") as made:
+            self.assertFalse(af.tcp_listening("wild", 5))
+        made.assert_not_called()
+
+    def test_a_name_of_separator_characters_is_a_valid_ollama_env_name(self) -> None:
+        # Go and .NET keep U+001C to U+001F, which Python strip() removes
+        self.assertEqual(af.parse_ollama_env({"OllamaEnv": {"\x1c": "x"}}), ({"\x1c": "x"}, ""))
+        self.assertEqual(af.parse_ollama_env({"OllamaEnv": {"\u00a0": "x"}})[1], fleet_message("O12"))
+
+    def test_the_selector_marks_ollama_unavailable_for_a_bad_ollama_env_only(self) -> None:
+        manifest = self.manifest()
+        manifest["Ollama"] = str(self.cli)
+        manifest["OllamaEnv"] = {"A=B": "x"}
+        seen: list = []
+        af.run_launch_selection(manifest, self.install, interactive=True, selector=lambda model: seen.append(model) or None)
+        self.assertEqual(seen[0]["Ollama"], {"Available": False, "Checked": False, "Note": fleet_message("O12")})
+        # a port 0 address does not change availability
+        manifest["OllamaEnv"] = {"OLLAMA_HOST": "127.0.0.1:0"}
+        af.run_launch_selection(manifest, self.install, interactive=True, selector=lambda model: seen.append(model) or None)
+        self.assertTrue(seen[1]["Ollama"]["Available"])
+
+    def test_init_records_the_detected_ollama_path(self) -> None:
+        fake = self.work / "ollama"
+        fake.write_text("x\n", encoding="utf-8")
+        fake.chmod(0o755)
+        found = {"ollama": str(fake), "codex": str(self.cli)}
+        with mock.patch.object(af.shutil, "which", side_effect=found.get):
+            manifest = af.init_manifest(self.work / "one" / "manifest.json", [str(self.worktrees[0])])
+        self.assertEqual(manifest["Ollama"], os.path.abspath(str(fake)))
+        self.assertLess(list(manifest).index("Ollama"), list(manifest).index("Jobs"))
+        self.assertEqual(json.loads((self.work / "one" / "manifest.json").read_text(encoding="utf-8")), manifest)
+        del found["ollama"]
+        with mock.patch.object(af.shutil, "which", side_effect=found.get):
+            manifest = af.init_manifest(self.work / "two" / "manifest.json", [str(self.worktrees[0])])
+        self.assertNotIn("Ollama", manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

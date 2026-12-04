@@ -1,0 +1,58 @@
+{
+ "_rules": [
+  "Test-only fixture: tests/Test-Fleet.ps1 and unix/test_agent_fleet.py read it; the runtime keeps its own literals.",
+  "Substitute the platform values first, then the item values. N6 and N7 are printed only on macOS and Linux. The -Select / --select message for a session that cannot ask is platform wording and is not here.",
+  "status.launch: {remembered} is ', remembered' when DontAskAgain is true, else empty; {selected} is the selected IDs joined by ', ' or 'no jobs'; {skipped} is '; skipped: ' plus the skipped IDs joined by ', ' when any, else empty. status.ollama: {hostSuffix} is ' ({Host})' when Host is not null or empty, else empty."
+ ],
+ "platform": {
+  "windows": {
+   "prog": "ollama.exe",
+   "select": "-Select",
+   "logSuffix": ""
+  },
+  "unix": {
+   "prog": "ollama",
+   "select": "--select",
+   "logSuffix": " See {log}."
+  }
+ },
+ "messages": {
+  "O1": "ollama serve is not selected.",
+  "O2": "A server listens on {addr}.",
+  "O3": "Nothing listens on {addr}. A launch starts ollama serve.",
+  "O4": "A server already listens on {addr}. Fleet did not start another.",
+  "O5": "A server already listens on {addr}. The ollama serve that Fleet started stopped.",
+  "O6": "Started ollama serve on {addr}.",
+  "O7": "ollama serve exited with code {code} before it listened on {addr}.{logSuffix}",
+  "O8": "Started ollama serve, but it did not listen on {addr} within {seconds} seconds.{logSuffix}",
+  "O9": "ollama serve could not start: {error}",
+  "O10": "OLLAMA_HOST asks for port 0, a random port. Fleet cannot check a server there, so it does not start one: {raw}",
+  "O11": "The OllamaEnv manifest field must be an object that maps names to strings.",
+  "O12": "The OllamaEnv manifest field must map non-empty names without '=' to strings.",
+  "O13": "{prog} was not found. Install Ollama, or set Ollama in manifest.json.",
+  "O14": "{prog} is at {path}, but Fleet accepts only a path with printable ASCII characters and no quote or percent sign. Install Ollama in such a folder and set Ollama in manifest.json.",
+  "O15": "The Ollama manifest field must be an absolute path to {prog} with printable ASCII characters only and no double quote or percent sign.",
+  "O16": "The configured {prog} was not found or is not a program: {path}",
+  "N1": "Launch cancelled. Nothing was started.",
+  "N2": "Agent Fleet started nothing, because your saved choice selects no job and no service. Run agent-fleet {select} to choose again.",
+  "N3": "Agent Fleet could not start ollama serve. {Message}",
+  "N4": "Agent Fleet could not save your launch choice, so it started nothing: {error}",
+  "N6": "tmux session {session} is already running without {ids}. Close it (tmux kill-session -t {session}) and run agent-fleet again to open them.",
+  "N7": "tmux session {session} was started by an older Fleet, so Fleet cannot tell which selected jobs it holds. Close it (tmux kill-session -t {session}) and run agent-fleet again to open them.",
+  "N7b": "{select} only applies to a full launch and cannot be combined with {flags}.",
+  "N8": "Jobs {a} and {b} use the same worktree: {dir}",
+  "status.launch": "Launch selection ({Selection}{remembered}): {selected}{skipped}",
+  "status.problem": "Launch preferences: {Problem}",
+  "status.ollama": "ollama serve: {State}{hostSuffix}",
+  "pref.problem": "{reason}: {path}",
+  "pref.read": "The launch preferences file cannot be read",
+  "pref.json": "The launch preferences file is not valid JSON",
+  "pref.object": "The launch preferences file must hold a JSON object",
+  "pref.schema": "The launch preferences SchemaVersion must be 1",
+  "pref.dontask": "The launch preferences DontAskAgain value must be true or false",
+  "pref.jobs-object": "The launch preferences Jobs value must be an object",
+  "pref.jobs-map": "The launch preferences Jobs value must map job IDs to true or false",
+  "pref.services-object": "The launch preferences Services value must be an object",
+  "pref.services-ollama": "The launch preferences Services.Ollama value must be true or false"
+ }
+}
