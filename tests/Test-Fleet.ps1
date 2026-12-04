@@ -26,6 +26,35 @@ function Wait-TestStubRun([string]$StubExe) {
     throw "The stub wrote no record: $record"
 }
 
+# A free loopback port: the listener is stopped at once, so that a stub server can bind the port.
+function Get-TestFreePort {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    try { ([Net.IPEndPoint]$listener.LocalEndpoint).Port } finally { $listener.Stop() }
+}
+
+# The process IDs that the stub recorded in serve mode, in the order that the runs started.
+function Get-TestServeRuns([string]$StubExe) {
+    $record = Join-Path (Split-Path -Parent $StubExe) 'serve-runs.txt'
+    if (-not (Test-Path -LiteralPath $record)) { return @() }
+    @([IO.File]::ReadAllLines($record) | Where-Object { $_ })
+}
+
+# Ends every serve run of the stub. A recorded ID can belong to another program by now, so this stops only a process
+# that runs the stub.
+function Stop-TestServeRuns([string]$StubExe) {
+    $stubPath = [IO.Path]::GetFullPath($StubExe)
+    foreach ($recorded in @(Get-TestServeRuns $StubExe)) {
+        try {
+            $process = Get-Process -Id ([int]$recorded) -ErrorAction SilentlyContinue
+            if ($process -and $process.Path -ieq $stubPath) {
+                $process.Kill()
+                [void]$process.WaitForExit(10000)
+            }
+        } catch { }
+    }
+}
+
 $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ('agent-fleet-test-' + [Guid]::NewGuid().ToString('n'))
 [void][IO.Directory]::CreateDirectory($tmpRoot)
 
@@ -55,6 +84,15 @@ using System.IO;
 using System.Text.Json;
 class Program {
     static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "serve") {
+            // Stands in for ollama serve: records its process ID, listens on OLLAMA_HOST, and ends after two minutes.
+            var address = Environment.GetEnvironmentVariable("OLLAMA_HOST") ?? "";
+            File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "serve-runs.txt"), Environment.ProcessId + "\n");
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, int.Parse(address.Substring(address.LastIndexOf(':') + 1)));
+            listener.Start();
+            System.Threading.Thread.Sleep(120000);
+            return 0;
+        }
         // Written on every run, beside the stub, so that a run with the sign-in environment also leaves a record.
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "last-run.json"), JsonSerializer.Serialize(new {
             Args = args,
@@ -939,6 +977,506 @@ public static class FleetTestWindows {
     try { [void](Invoke-FleetRemoteBootstrap -Repo 'fergeley/agent-fleet' -Branch 'main' -StageRoot $bootStageBad -RunInstaller:$false) } catch { if ($_.Exception.Message -match 'SHA-256 verification failed') { $tamperRejected = $true } }
     if (-not $tamperRejected) { throw 'install.ps1 accepted a tampered file.' }
     Write-Output 'PASS: -Profile watch mode and install.ps1 SHA-256 verification / tamper rejection.'
+
+    # 10. The launch selector, the saved launch preferences, and the optional headless ollama serve.
+    # The stub in serve mode stands in for ollama serve. Every serve run is stopped in the finally block below, and no test
+    # uses the real port 11434.
+    function New-TestLaunchManifest([object[]]$Jobs, [string]$OllamaPath, [int]$Port) {
+        $launchManifest = [ordered]@{
+            DefaultMode = 'Jobs'; PowerShell = $pwshExe; Terminal = $stubExe; Codex = $stubExe; Claude = $stubExe
+            Antigravity = $stubExe; OpenCode = $stubExe; Jobs = $Jobs
+        }
+        if ($OllamaPath) {
+            $launchManifest.Ollama = $OllamaPath
+            $launchManifest.OllamaEnv = @{ OLLAMA_HOST = "127.0.0.1:$Port" }
+        }
+        $launchManifest
+    }
+    function New-TestAnswer([hashtable]$Jobs, [bool]$Ollama, [bool]$DontAskAgain) {
+        [pscustomobject]@{ Jobs = $Jobs; Ollama = $Ollama; DontAskAgain = $DontAskAgain }
+    }
+    # The one selector scriptblock reads only global variables, so that it behaves the same when Start-Fleet and Fleet.ps1
+    # call it. Answer $null is a Cancel.
+    function Set-TestSelector($Answer, [string]$Throw = '') {
+        $global:FleetTestSelector = @{ Calls = 0; Model = $null; Answer = $Answer; Before = $null; Throw = $Throw }
+    }
+    $testSelector = {
+        param($model)
+        $record = $global:FleetTestSelector
+        $record.Calls++
+        $record.Model = $model
+        if ($record.Before) { & $record.Before }
+        if ($record.Throw) { throw $record.Throw }
+        $record.Answer
+    }
+    function Read-TestPreferences([string]$Path) { [IO.File]::ReadAllText($Path) | ConvertFrom-Json }
+    function Invoke-TestStartFleet([string]$StartCommand, [hashtable]$Arguments) {
+        $global:LASTEXITCODE = 0
+        $everything = @(& $StartCommand @Arguments *>&1)
+        [pscustomobject]@{
+            ExitCode = $LASTEXITCODE
+            Text = ($everything | Where-Object { $_ -is [string] } | Out-String)
+            Other = ($everything | Where-Object { $_ -isnot [string] } | Out-String)
+        }
+    }
+    function ConvertFrom-TestJsonOutput([string]$Text) {
+        $first = $Text.IndexOf('{')
+        $last = $Text.LastIndexOf('}')
+        if ($first -lt 0 -or $last -le $first) { throw "The output holds no JSON object: $Text" }
+        $Text.Substring($first, $last - $first + 1) | ConvertFrom-Json
+    }
+
+    $olJobs = @(
+        @{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] },
+        @{ Id = 'job-2'; Client = 'Claude'; Directory = $workers[1]; Tab = 'ops' },
+        @{ Id = 'job-3'; Client = 'OpenCode'; Directory = $workers[2] }
+    )
+    $oldOllamaHost = [Environment]::GetEnvironmentVariable('OLLAMA_HOST', 'Process')
+    $global:FleetTestSelector = @{ Calls = 0; Model = $null; Answer = $null; Before = $null; Throw = '' }
+    try {
+        # 10a. Saved launch preferences: first-run prompt, Do not ask again, -Select, Cancel, no prompt without a desktop.
+        $olRoot = Join-Path $tmpRoot 'prefs-install'
+        [void][IO.Directory]::CreateDirectory((Join-Path $olRoot 'state'))
+        $olManifest = New-TestLaunchManifest $olJobs $stubExe (Get-TestFreePort)
+        [IO.File]::WriteAllText((Join-Path $olRoot 'manifest.json'), ($olManifest | ConvertTo-Json -Depth 7))
+        $olPrefs = Get-FleetLaunchPreferencesPath $olRoot
+        if ($olPrefs -cne (Join-Path $olRoot 'launch-preferences.json') -or
+            (Get-FleetLaunchPreferencesPath $olRoot 'work') -cne (Join-Path (Join-Path (Join-Path $olRoot 'profiles') 'work') 'launch-preferences.json')) {
+            throw "The launch preferences path is wrong: $olPrefs"
+        }
+
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $true } $true $false)
+        $olResult = Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector
+        if ($global:FleetTestSelector.Calls -ne 1 -or $olResult.Result -cne 'launch' -or -not $olResult.Prompted -or $olResult.Reason -cne 'selected') {
+            throw "The first launch did not ask once and launch: calls $($global:FleetTestSelector.Calls), $($olResult | ConvertTo-Json -Compress)"
+        }
+        $olModel = $global:FleetTestSelector.Model
+        if ((@($olModel.Jobs | ForEach-Object Id) -join ',') -cne 'job-1,job-2,job-3' -or
+            (@($olModel.Jobs | ForEach-Object Client) -join ',') -cne 'Codex,Claude,OpenCode' -or
+            (@($olModel.Jobs | ForEach-Object Tab) -join ',') -cne 'fleet,ops,fleet' -or
+            @($olModel.Jobs | Where-Object { -not $_.Checked }).Count -ne 0) {
+            throw "The first-run model did not list every job with its client and tab, all checked: $($olModel.Jobs | ConvertTo-Json -Compress)"
+        }
+        if (-not $olModel.Ollama.Available -or $olModel.Ollama.Checked -or $olModel.Ollama.Path -cne $stubExe -or $olModel.DontAskAgain) {
+            throw "The first-run model shows the wrong ollama or remember state: $($olModel | ConvertTo-Json -Compress -Depth 4)"
+        }
+        $olSaved = Read-TestPreferences $olPrefs
+        if ($olSaved.SchemaVersion -ne 1 -or $olSaved.DontAskAgain -ne $false -or $olSaved.Jobs.'job-1' -ne $true -or $olSaved.Jobs.'job-2' -ne $false -or
+            $olSaved.Jobs.'job-3' -ne $true -or $olSaved.Services.Ollama -ne $true -or -not $olSaved.SavedAtUtc) {
+            throw "The saved preferences do not hold the answer: $($olSaved | ConvertTo-Json -Compress -Depth 4)"
+        }
+
+        # Do not ask again: the next call keeps the choice and does not call the selector.
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $true } $true $true)
+        [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector)
+        if ($global:FleetTestSelector.Calls -ne 1 -or (Read-TestPreferences $olPrefs).DontAskAgain -ne $true) { throw 'Do not ask again was not saved.' }
+        $olRemembered = [IO.File]::ReadAllText($olPrefs)
+        Set-TestSelector $null
+        $olResult = Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector
+        if ($global:FleetTestSelector.Calls -ne 0 -or $olResult.Result -cne 'launch' -or $olResult.Prompted -or $olResult.Reason -cne 'remembered' -or
+            [IO.File]::ReadAllText($olPrefs) -cne $olRemembered) {
+            throw "A remembered choice asked again or changed the file: calls $($global:FleetTestSelector.Calls), $($olResult | ConvertTo-Json -Compress)"
+        }
+
+        # -Select shows the selector although the choice is remembered, with the remembered state, so that it can be cleared.
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $true } $true $false)
+        $olResult = Invoke-FleetLaunchSelection $olManifest $olRoot '' $true $true $testSelector
+        $olModel = $global:FleetTestSelector.Model
+        if ($global:FleetTestSelector.Calls -ne 1 -or $olResult.Reason -cne 'selected' -or -not $olModel.DontAskAgain -or -not $olModel.Ollama.Checked -or
+            (@($olModel.Jobs | Where-Object Checked | ForEach-Object Id) -join ',') -cne 'job-1,job-3') {
+            throw "-Select did not show the remembered choice: calls $($global:FleetTestSelector.Calls), $($olModel | ConvertTo-Json -Compress -Depth 4)"
+        }
+        if ((Read-TestPreferences $olPrefs).DontAskAgain -ne $false) { throw 'Clearing Do not ask again was not saved.' }
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $true } $true $false)
+        [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector)
+        if ($global:FleetTestSelector.Calls -ne 1) { throw 'The launch did not ask again after Do not ask again was cleared.' }
+
+        # Cancel saves nothing.
+        $olBeforeCancel = [IO.File]::ReadAllText($olPrefs)
+        Set-TestSelector $null
+        $olResult = Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector
+        if ($olResult.Result -cne 'cancel' -or -not $olResult.Prompted -or $global:FleetTestSelector.Calls -ne 1 -or [IO.File]::ReadAllText($olPrefs) -cne $olBeforeCancel) {
+            throw "Cancel did not leave the preferences unchanged: $($olResult | ConvertTo-Json -Compress)"
+        }
+
+        # Without a desktop session nothing is asked, and -Select fails instead of waiting for a window.
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $false } $false $true)
+        $olResult = Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $false $testSelector
+        if ($global:FleetTestSelector.Calls -ne 0 -or $olResult.Result -cne 'launch' -or $olResult.Prompted -or $olResult.Reason -cne 'non-interactive' -or
+            [IO.File]::ReadAllText($olPrefs) -cne $olBeforeCancel) {
+            throw "A non-interactive launch asked or changed the preferences: calls $($global:FleetTestSelector.Calls), $($olResult | ConvertTo-Json -Compress)"
+        }
+        $olForced = $false
+        try { [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $true $false $testSelector) } catch { if ($_.Exception.Message -match 'interactive') { $olForced = $true } }
+        if (-not $olForced -or $global:FleetTestSelector.Calls -ne 0) { throw '-Select without an interactive session did not fail with a clear message.' }
+
+        # A job that the manifest gained after the choice is selected, and a job that the choice skipped stays skipped.
+        $olGrown = [ordered]@{} + $olManifest
+        $olGrown.Jobs = @($olJobs) + @(@{ Id = 'job-4'; Client = 'Antigravity'; Directory = $workers[3] })
+        $olSelection = Get-FleetSavedLaunchSelection $olGrown $olRoot
+        if ($olSelection.Selection -cne 'saved' -or $olSelection.Problem -or (@($olSelection.SelectedJobs) -join ',') -cne 'job-1,job-3,job-4' -or
+            (@($olSelection.SkippedJobs) -join ',') -cne 'job-2') {
+            throw "A job added after the choice was not selected by default: $($olSelection | ConvertTo-Json -Compress)"
+        }
+        Set-TestSelector $null
+        [void](Invoke-FleetLaunchSelection $olGrown $olRoot '' $true $true $testSelector)
+        if ((@($global:FleetTestSelector.Model.Jobs | Where-Object Checked | ForEach-Object Id) -join ',') -cne 'job-1,job-3,job-4') {
+            throw 'The selector did not check the job that the manifest gained.'
+        }
+
+        # A preferences file that cannot be read counts as no choice, and the status says why.
+        foreach ($olBad in @('{bad', '[]', '{"SchemaVersion":2}', '{"SchemaVersion":1,"DontAskAgain":"yes"}', '{"SchemaVersion":1,"Jobs":{"job-1":"yes"}}',
+            '{"SchemaVersion":1,"Jobs":{"Job_1":true}}', '{"SchemaVersion":1,"Services":{"Ollama":1}}')) {
+            [IO.File]::WriteAllText($olPrefs, $olBad)
+            $olSelection = Get-FleetSavedLaunchSelection $olManifest $olRoot
+            if (-not $olSelection.Problem -or $olSelection.Selection -cne 'default' -or @($olSelection.SelectedJobs).Count -ne 3 -or @($olSelection.SkippedJobs).Count -ne 0 -or $olSelection.Ollama) {
+                throw "An invalid preferences file was not treated as no choice: $olBad -> $($olSelection | ConvertTo-Json -Compress)"
+            }
+        }
+        [IO.File]::WriteAllText($olPrefs, '{bad')
+        $olStatus = Get-FleetLifecycleStatus $olRoot (Get-FleetLaunchLockHash $olRoot) ''
+        if (@($olStatus.Diagnostics | Where-Object { $_.Code -ceq 'launch-preferences-invalid' }).Count -ne 1 -or $olStatus.Result -cne 'degraded' -or
+            $olStatus.Launch.Selection -cne 'default' -or @($olStatus.Launch.SelectedJobs).Count -ne 3) {
+            throw "The status did not report the invalid preferences: $($olStatus.Diagnostics | ConvertTo-Json -Compress)"
+        }
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $false } $false $false)
+        [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector)
+        if ($global:FleetTestSelector.Calls -ne 1 -or @($global:FleetTestSelector.Model.Jobs | Where-Object { -not $_.Checked }).Count -ne 0) {
+            throw 'An invalid preferences file was not offered as all jobs checked.'
+        }
+        $olStatus = Get-FleetLifecycleStatus $olRoot (Get-FleetLaunchLockHash $olRoot) ''
+        if (@($olStatus.Diagnostics | Where-Object { $_.Code -ceq 'launch-preferences-invalid' }).Count -ne 0 -or (@($olStatus.Launch.SkippedJobs) -join ',') -cne 'job-3') {
+            throw "A new choice did not replace the invalid preferences: $($olStatus.Launch | ConvertTo-Json -Compress -Depth 4)"
+        }
+
+        # Ollama is saved as false when ollama is not available, and the selector shows it unchecked.
+        $olMissing = Join-Path $tmpRoot 'missing\ollama.exe'
+        $olNoOllama = New-TestLaunchManifest $olJobs $olMissing (Get-TestFreePort)
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true } $true $false)
+        [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $false $true $testSelector)
+        if (-not (Read-TestPreferences $olPrefs).Services.Ollama) { throw 'The ollama choice was not saved while ollama is available.' }
+        Set-TestSelector $null
+        [void](Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $true $true $testSelector)
+        $olModel = $global:FleetTestSelector.Model
+        if ($olModel.Ollama.Available -or $olModel.Ollama.Checked -or $null -ne $olModel.Ollama.Path -or $olModel.Ollama.Note -notmatch 'was not found') {
+            throw "The model offers ollama as available or checked without ollama.exe: $($olModel.Ollama | ConvertTo-Json -Compress)"
+        }
+        Remove-Item -LiteralPath $olPrefs
+        [void](Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $false $true $testSelector)
+        if (Test-Path -LiteralPath $olPrefs) { throw 'Cancel created a preferences file.' }
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true } $true $false)
+        [void](Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $false $true $testSelector)
+        if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false) { throw 'The ollama choice was saved as true although ollama.exe is not available.' }
+        Write-Output 'PASS: Launch selection: first-run prompt, Do not ask again, -Select, Cancel, no prompt without a desktop, new jobs, invalid preferences, and no ollama.'
+
+        # 10b. OLLAMA_HOST endpoint, ollama path, and OllamaEnv validation.
+        foreach ($case in @(
+            @{ In = $null; Host = '127.0.0.1'; Port = 11434; Display = '127.0.0.1:11434' },
+            @{ In = ''; Host = '127.0.0.1'; Port = 11434; Display = '127.0.0.1:11434' },
+            @{ In = '0.0.0.0:1234'; Host = '127.0.0.1'; Port = 1234; Display = '127.0.0.1:1234' },
+            @{ In = '0.0.0.0'; Host = '127.0.0.1'; Port = 11434; Display = '127.0.0.1:11434' },
+            @{ In = 'http://host:99/path'; Host = 'host'; Port = 99; Display = 'host:99' },
+            @{ In = 'https://example.test'; Host = 'example.test'; Port = 11434; Display = 'example.test:11434' },
+            @{ In = '[::1]:5'; Host = '::1'; Port = 5; Display = '[::1]:5' },
+            @{ In = '[::]:9'; Host = '127.0.0.1'; Port = 9; Display = '127.0.0.1:9' },
+            @{ In = ':7'; Host = '127.0.0.1'; Port = 7; Display = '127.0.0.1:7' },
+            @{ In = 'myhost'; Host = 'myhost'; Port = 11434; Display = 'myhost:11434' },
+            @{ In = ' localhost:8080 '; Host = 'localhost'; Port = 8080; Display = 'localhost:8080' })) {
+            $endpoint = Get-FleetOllamaEndpoint $case.In
+            if ($endpoint.Host -cne $case.Host -or $endpoint.Port -ne $case.Port -or $endpoint.Display -cne $case.Display) {
+                throw "OLLAMA_HOST '$($case.In)' gave $($endpoint | ConvertTo-Json -Compress), expected $($case.Host) $($case.Port) $($case.Display)."
+            }
+        }
+        foreach ($badHost in @('host:0', 'host:65536', ':0', '[::1]:70000')) {
+            $refusedPort = $false
+            try { [void](Get-FleetOllamaEndpoint $badHost) } catch { if ($_.Exception.Message -match 'port is invalid') { $refusedPort = $true } }
+            if (-not $refusedPort) { throw "OLLAMA_HOST '$badHost' did not fail with an invalid port message." }
+        }
+
+        $accent = [string][char]0xE9
+        foreach ($case in @(
+            @{ Path = "C:\tools\olla${accent}ma.exe"; Match = 'ASCII' },
+            @{ Path = 'C:\to"ols\ollama.exe'; Match = 'double quote' },
+            @{ Path = 'C:\%TEMP%\ollama.exe'; Match = 'percent' },
+            @{ Path = 'ollama.exe'; Match = 'absolute' },
+            @{ Path = '.\ollama.exe'; Match = 'absolute' },
+            @{ Path = 'bin\ollama.exe'; Match = 'absolute' },
+            @{ Path = 'C:ollama.exe'; Match = 'absolute' },
+            @{ Path = '\ollama.exe'; Match = 'absolute' },
+            @{ Path = '   '; Match = 'must be a path' },
+            @{ Path = 42; Match = 'must be a path' })) {
+            $problem = Get-FleetOllamaPathProblem $case.Path
+            if (-not $problem -or $problem -notmatch $case.Match) { throw "The ollama path '$($case.Path)' was not rejected for '$($case.Match)': '$problem'" }
+        }
+        if (Get-FleetOllamaPathProblem 'C:\Tools\Ollama\ollama.exe') { throw 'A plain absolute ollama path was rejected.' }
+
+        $envParsed = Get-FleetOllamaEnv ([pscustomobject]@{ OllamaEnv = [pscustomobject]@{ OLLAMA_HOST = '127.0.0.1:9'; OLLAMA_MODELS = 'D:\m' } })
+        if ((@($envParsed.Keys) -join ',') -cne 'OLLAMA_HOST,OLLAMA_MODELS' -or $envParsed['OLLAMA_HOST'] -cne '127.0.0.1:9' -or (Get-FleetOllamaEnv @{ Jobs = @() }).Count -ne 0) {
+            throw 'Get-FleetOllamaEnv did not read an object or a missing field.'
+        }
+        foreach ($badEnv in @('text', @('a'), 5, @{ A = 1 }, @{ 'A=B' = 'c' }, @{ ' ' = 'c' })) {
+            $refusedEnv = $false
+            try { [void](Get-FleetOllamaEnv @{ OllamaEnv = $badEnv }) } catch { if ($_.Exception.Message -match 'OllamaEnv') { $refusedEnv = $true } }
+            if (-not $refusedEnv) { throw "OllamaEnv was accepted: $($badEnv | ConvertTo-Json -Compress)" }
+        }
+        $found = Find-FleetOllamaExecutable @{ Ollama = $stubExe }
+        if ($found.Path -cne $stubExe -or $found.Source -cne 'manifest' -or $found.Note) { throw "The manifest ollama path was not used: $($found | ConvertTo-Json -Compress)" }
+        $found = Find-FleetOllamaExecutable @{ Ollama = $olMissing }
+        if ($null -ne $found.Path -or $found.Note -notmatch 'was not found' -or -not $found.Note.Contains($olMissing)) { throw "A missing ollama.exe was not reported with its path: $($found | ConvertTo-Json -Compress)" }
+        $found = Find-FleetOllamaExecutable @{ Ollama = 'C:\a"b\ollama.exe' }
+        if ($null -ne $found.Path -or $found.Note -notmatch 'double quote') { throw "A quoted ollama path was not reported: $($found | ConvertTo-Json -Compress)" }
+        Write-Output 'PASS: OLLAMA_HOST endpoints, ollama path and OllamaEnv validation.'
+
+        # 10c. Start-FleetOllamaServer and Get-FleetOllamaState against the stub in serve mode.
+        $serverPort = Get-TestFreePort
+        $serverManifest = New-TestLaunchManifest $olJobs $stubExe $serverPort
+        $disabled = Get-FleetOllamaState $serverManifest $false
+        $notRunning = Get-FleetOllamaState $serverManifest $true
+        if ($disabled.State -cne 'disabled' -or $disabled.Listening -or $disabled.Selected -or $disabled.Host -cne "127.0.0.1:$serverPort" -or
+            $notRunning.State -cne 'not-running' -or $notRunning.Listening -or -not $notRunning.Selected -or $notRunning.Executable -cne $stubExe) {
+            throw "Get-FleetOllamaState before any server: $($disabled | ConvertTo-Json -Compress) / $($notRunning | ConvertTo-Json -Compress)"
+        }
+        $started = Start-FleetOllamaServer $serverManifest 15000
+        $runs = @(Get-TestServeRuns $stubExe)
+        if ($started.State -cne 'started' -or -not $started.Listening -or -not $started.Pid -or $runs.Count -ne 1 -or [string]$started.Pid -cne $runs[0]) {
+            throw "The first Start-FleetOllamaServer did not start one server: $($started | ConvertTo-Json -Compress), runs $($runs -join ',')"
+        }
+        # An unset variable can come back as an empty string, which no program reads as a host, so compare as text.
+        if ([string][Environment]::GetEnvironmentVariable('OLLAMA_HOST', 'Process') -cne [string]$oldOllamaHost) { throw 'Start-FleetOllamaServer left OLLAMA_HOST changed in this process.' }
+        $running = Get-FleetOllamaState $serverManifest $true
+        if ($running.State -cne 'already-running' -or -not $running.Listening) { throw "A listening server was not reported: $($running | ConvertTo-Json -Compress)" }
+        $again = Start-FleetOllamaServer $serverManifest 15000
+        if ($again.State -cne 'already-running' -or -not $again.Listening -or $null -ne $again.Pid -or @(Get-TestServeRuns $stubExe).Count -ne 1) {
+            throw "The second Start-FleetOllamaServer started another server: $($again | ConvertTo-Json -Compress), runs $(@(Get-TestServeRuns $stubExe).Count)"
+        }
+        Stop-TestServeRuns $stubExe
+        Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'serve-runs.txt')
+
+        # A server that another program runs is not started again.
+        $heldPort = Get-TestFreePort
+        $heldListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $heldPort)
+        $heldListener.Start()
+        try {
+            $held = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $stubExe $heldPort) 15000
+        } finally {
+            $heldListener.Stop()
+        }
+        if ($held.State -cne 'already-running' -or -not $held.Listening -or @(Get-TestServeRuns $stubExe).Count -ne 0) {
+            throw "A port held by another program started a server: $($held | ConvertTo-Json -Compress)"
+        }
+
+        # A missing ollama.exe is a result, not an exception, and nothing starts.
+        $missingResult = $null
+        try { $missingResult = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $olMissing (Get-TestFreePort)) } catch { throw "Start-FleetOllamaServer threw for a missing ollama.exe: $($_.Exception.Message)" }
+        if ($missingResult.State -cne 'unavailable' -or $missingResult.Listening -or $null -ne $missingResult.Pid -or -not $missingResult.Message.Contains($olMissing) -or @(Get-TestServeRuns $stubExe).Count -ne 0) {
+            throw "A missing ollama.exe was not reported as unavailable with its path: $($missingResult | ConvertTo-Json -Compress)"
+        }
+        $missingState = Get-FleetOllamaState (New-TestLaunchManifest $olJobs $olMissing (Get-TestFreePort)) $true
+        if ($missingState.State -cne 'unavailable' -or -not $missingState.Message.Contains($olMissing)) { throw "Get-FleetOllamaState did not report a missing ollama.exe: $($missingState | ConvertTo-Json -Compress)" }
+        # A server that exits at once is reported with its exit code.
+        $exitedResult = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $pwshExe (Get-TestFreePort)) 15000
+        if ($exitedResult.State -cne 'unavailable' -or $exitedResult.Message -notmatch 'exited with code') { throw "A server that exited was not reported: $($exitedResult | ConvertTo-Json -Compress)" }
+        Write-Output 'PASS: Start-FleetOllamaServer starts once, never twice, and reports a missing or failed ollama as unavailable.'
+
+        # 10d. Invoke-FleetJobBatch applies -SelectedIds to a full launch only. A state file that no job owns makes the
+        # state uncertain, so any job that the batch would open is blocked before it opens a window.
+        $jbState = Join-Path $tmpRoot 'batch-state'
+        [void][IO.Directory]::CreateDirectory($jbState)
+        $jbHash = Get-FleetLaunchLockHash $olRoot
+        $jbManifest = [pscustomobject]@{ PowerShell = $pwshExe; Terminal = $stubExe; Jobs = @($olJobs | ForEach-Object { [pscustomobject]$_ }) }
+        [IO.File]::WriteAllText((Join-Path $jbState 'job-unowned.bogus.json'), '{}')
+        Clear-TestStubRun $stubExe
+        $jbNone = Invoke-FleetJobBatch $jbManifest '' $false $false $jbState $jbHash $olRoot '' @()
+        if ($jbNone.Result -cne 'skipped' -or @($jbNone.Jobs).Count -ne 3 -or @($jbNone.Jobs | Where-Object { $_.Result -cne 'skipped' -or $_.Message -notmatch 'Not selected' }).Count -ne 0) {
+            throw "An empty selection did not skip every job without scanning windows: $($jbNone | ConvertTo-Json -Compress -Depth 4)"
+        }
+        $jbSome = Invoke-FleetJobBatch $jbManifest '' $false $false $jbState $jbHash $olRoot '' @('job-1')
+        $jbSomeResults = (@($jbSome.Jobs | Sort-Object Id | ForEach-Object { "$($_.Id)=$($_.Result)" })) -join ','
+        if ($jbSome.Result -cne 'partial' -or $jbSomeResults -cne 'job-1=blocked,job-2=skipped,job-3=skipped') {
+            throw "A one-job selection did not open only job-1: $jbSomeResults"
+        }
+        $jbJob = Invoke-FleetJobBatch $jbManifest 'job-2' $false $false $jbState $jbHash $olRoot '' @('job-1')
+        if ($jbJob.Result -cne 'partial' -or @($jbJob.Jobs).Count -ne 1 -or $jbJob.Jobs[0].Id -cne 'job-2' -or $jbJob.Jobs[0].Result -cne 'blocked') {
+            throw "-Job did not ignore the selection: $($jbJob | ConvertTo-Json -Compress -Depth 4)"
+        }
+        $jbAll = Invoke-FleetJobBatch $jbManifest '' $false $false $jbState $jbHash $olRoot ''
+        if ($jbAll.Result -cne 'partial' -or @($jbAll.Jobs | Where-Object { $_.Result -cne 'blocked' }).Count -ne 0) {
+            throw "A launch without a selection did not try every job: $($jbAll | ConvertTo-Json -Compress -Depth 4)"
+        }
+        if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'last-run.json')) { throw 'A batch that must not open a window ran the Terminal stub.' }
+        Write-Output 'PASS: Invoke-FleetJobBatch -SelectedIds skips unselected jobs, and -Job ignores the selection.'
+
+        # 10e. Start-Fleet applies the selector and the saved choice to a full launch.
+        $lrPkg = Join-Path $tmpRoot 'pkg-launch'
+        $lrRoot = Join-Path $tmpRoot 'launch-install'
+        [void][IO.Directory]::CreateDirectory($lrPkg)
+        [void][IO.Directory]::CreateDirectory($lrRoot)
+        foreach ($file in Get-FleetUpdateFiles 3) {
+            Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $lrPkg $file) -Force
+        }
+        $hLaunch = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 3) { $hLaunch[$f] = Get-FleetReleaseHash (Join-Path $lrPkg $f) }
+        Write-FleetUpdateJson (Join-Path $lrPkg 'release.json') @{ Protocol = 3; Version = '2.2.0'; Files = $hLaunch }
+        $ptrLaunch = Publish-FleetGeneration $lrRoot $lrPkg (Read-FleetRelease (Join-Path $lrPkg 'release.json'))
+        Write-FleetUpdateJson (Join-Path $lrRoot 'installation.json') @{
+            InstallRoot = $lrRoot; UpdateProtocol = 3; ReleaseVersion = '2.2.0'
+            RuntimeDirectory = $ptrLaunch; SourceCommit = ''; AutoUpdateEnabled = $false; InstalledAtUtc = [DateTime]::UtcNow.ToString('o')
+        }
+        foreach ($f in @('Start-Fleet.ps1', 'FleetUpdate.ps1')) {
+            Copy-Item -LiteralPath (Join-Path $runtimeRoot $f) -Destination (Join-Path $lrRoot $f) -Force
+        }
+        $lrPort = Get-TestFreePort
+        $lrManifest = New-TestLaunchManifest $olJobs $stubExe $lrPort
+        [IO.File]::WriteAllText((Join-Path $lrRoot 'manifest.json'), ($lrManifest | ConvertTo-Json -Depth 7))
+        $lrStart = Join-Path $lrRoot 'Start-Fleet.ps1'
+        $lrPrefs = Join-Path $lrRoot 'launch-preferences.json'
+        $lrState = Join-Path $lrRoot 'state'
+        $lrRuntime = Resolve-FleetRuntime $lrRoot (Get-Content -LiteralPath (Join-Path $lrRoot 'installation.json') -Raw | ConvertFrom-Json)
+        $lrServeFile = Join-Path (Split-Path -Parent $stubExe) 'serve-runs.txt'
+        if (Test-Path -LiteralPath $lrServeFile) { Remove-Item -LiteralPath $lrServeFile }
+
+        # The selector runs before the launch lock: a second process takes the lock while the selector waits for the person.
+        $lrMutexName = "Local\AgentFleet.$(Get-FleetEntryLockHash $lrRoot).Launch"
+        $global:FleetTestPwsh = $pwshExe
+        $global:FleetTestProbe = "`$probe = [Threading.Mutex]::new(`$false, '$lrMutexName'); try { if (`$probe.WaitOne(0)) { 'free'; `$probe.ReleaseMutex() } else { 'held' } } finally { `$probe.Dispose() }"
+        $global:FleetTestMutexAnswer = ''
+        $lrControl = [Threading.Mutex]::new($false, $lrMutexName)
+        try {
+            [void]$lrControl.WaitOne(0)
+            $lrHeld = (& $pwshExe -NoLogo -NoProfile -Command $global:FleetTestProbe | Out-String).Trim()
+        } finally {
+            $lrControl.ReleaseMutex()
+            $lrControl.Dispose()
+        }
+        if ($lrHeld -cne 'held') { throw "The mutex probe cannot see a held launch lock, so the selector check proves nothing: '$lrHeld'" }
+        Clear-TestStubRun $stubExe
+        Set-TestSelector $null
+        $global:FleetTestSelector.Before = { $global:FleetTestMutexAnswer = (& $global:FleetTestPwsh -NoLogo -NoProfile -Command $global:FleetTestProbe | Out-String).Trim() }
+
+        # Cancel starts nothing and saves nothing.
+        $lrRun = Invoke-TestStartFleet $lrStart @{ LaunchSelector = $testSelector; NoUpdate = $true }
+        if ($global:FleetTestMutexAnswer -cne 'free') { throw "Start-Fleet held the launch lock while the selector was open: '$($global:FleetTestMutexAnswer)'" }
+        $lrRecord = Join-Path (Split-Path -Parent $stubExe) 'last-run.json'
+        if ($lrRun.ExitCode -ne 0 -or $global:FleetTestSelector.Calls -ne 1) { throw "Cancel did not exit 0 after one prompt: exit $($lrRun.ExitCode), calls $($global:FleetTestSelector.Calls), $($lrRun.Text) $($lrRun.Other)" }
+        if (@(Get-ChildItem -LiteralPath $lrState -Filter 'job-*.pending.json' -ErrorAction SilentlyContinue).Count -ne 0 -or (Test-Path -LiteralPath $lrPrefs) -or
+            (Test-Path -LiteralPath $lrRecord) -or @(Get-TestServeRuns $stubExe).Count -ne 0 -or (Test-FleetTcpListening '127.0.0.1' $lrPort)) {
+            throw 'Cancel saved a choice, wrote a pending launch, ran the Terminal stub, or started ollama.'
+        }
+        $global:FleetTestSelector.Before = $null
+
+        # Without a desktop session a full launch does not ask. The child runs with -NonInteractive, so no window can open.
+        $lrChild = & $pwshExe -NoLogo -NoProfile -NonInteractive -File (Join-Path $lrRuntime 'Fleet.ps1') -InstallRoot $lrRoot -SelectLaunch 2>&1 | Out-String
+        $lrDecision = ConvertFrom-TestJsonOutput $lrChild
+        if ($LASTEXITCODE -ne 0 -or $lrDecision.Result -cne 'launch' -or $lrDecision.Prompted -or $lrDecision.Reason -cne 'non-interactive' -or (Test-Path -LiteralPath $lrPrefs)) {
+            throw "A non-interactive -SelectLaunch asked or saved: exit $LASTEXITCODE, $lrChild"
+        }
+        $lrChild = (& $pwshExe -NoLogo -NoProfile -NonInteractive -File $lrStart -Select 2>&1 | Out-String) -replace '\s+', ' '
+        if ($LASTEXITCODE -eq 0 -or $lrChild -notmatch 'interactive desktop session' -or (Test-Path -LiteralPath $lrPrefs) -or (Test-Path -LiteralPath $lrRecord)) {
+            throw "Start-Fleet -Select without a desktop session did not fail cleanly: exit $LASTEXITCODE, $lrChild"
+        }
+
+        # Every job off, ollama on, remembered: the launch opens no window and starts the server once.
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $false; 'job-2' = $false; 'job-3' = $false } $true $true)
+        $lrRun = Invoke-TestStartFleet $lrStart @{ LaunchSelector = $testSelector; NoUpdate = $true }
+        if ($lrRun.ExitCode -ne 0 -or $global:FleetTestSelector.Calls -ne 1) { throw "The launch with no job selected failed: exit $($lrRun.ExitCode), calls $($global:FleetTestSelector.Calls), $($lrRun.Text) $($lrRun.Other)" }
+        $lrOutcome = ConvertFrom-TestJsonOutput $lrRun.Text
+        if ($lrOutcome.Result -cne 'skipped' -or @($lrOutcome.Jobs).Count -ne 3 -or @($lrOutcome.Jobs | Where-Object { $_.Result -cne 'skipped' }).Count -ne 0) {
+            throw "A launch with no job selected did not skip every job: $($lrRun.Text)"
+        }
+        $lrOllama = $lrOutcome.Launch.Services.Ollama
+        if ($lrOutcome.Launch.Selection -cne 'saved' -or -not $lrOutcome.Launch.DontAskAgain -or @($lrOutcome.Launch.SelectedJobs).Count -ne 0 -or
+            @($lrOutcome.Launch.SkippedJobs).Count -ne 3 -or $lrOllama.State -cne 'started' -or -not $lrOllama.Listening -or -not $lrOllama.Pid) {
+            throw "The launch report is wrong: $($lrOutcome.Launch | ConvertTo-Json -Compress -Depth 5)"
+        }
+        $lrPrefsSaved = Read-TestPreferences $lrPrefs
+        if ($lrPrefsSaved.DontAskAgain -ne $true -or $lrPrefsSaved.Services.Ollama -ne $true -or $lrPrefsSaved.Jobs.'job-2' -ne $false) { throw 'The launch did not save the answer.' }
+        if (@(Get-TestServeRuns $stubExe).Count -ne 1 -or (Test-Path -LiteralPath $lrRecord) -or
+            @(Get-ChildItem -LiteralPath $lrState -Filter 'job-*.pending.json' -ErrorAction SilentlyContinue).Count -ne 0) {
+            throw 'The launch with no job selected opened a window or started ollama more or less than once.'
+        }
+
+        # A second launch keeps the choice: the selector does not run, and the running server is not started again.
+        Set-TestSelector $null 'The selector ran although the choice is remembered.'
+        $lrRun = Invoke-TestStartFleet $lrStart @{ LaunchSelector = $testSelector; NoUpdate = $true }
+        $lrOutcome = ConvertFrom-TestJsonOutput $lrRun.Text
+        if ($global:FleetTestSelector.Calls -ne 0 -or $lrRun.ExitCode -ne 0 -or $lrOutcome.Result -cne 'skipped' -or $lrOutcome.Launch.Services.Ollama.State -cne 'already-running' -or
+            @(Get-TestServeRuns $stubExe).Count -ne 1) {
+            throw "The second launch asked again or started ollama again: calls $($global:FleetTestSelector.Calls), exit $($lrRun.ExitCode), $($lrRun.Text), runs $(@(Get-TestServeRuns $stubExe).Count)"
+        }
+
+        # -Select asks again although the choice is remembered, and shows it.
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $false; 'job-2' = $false; 'job-3' = $false } $true $true)
+        $lrRun = Invoke-TestStartFleet $lrStart @{ Select = $true; LaunchSelector = $testSelector; NoUpdate = $true }
+        if ($global:FleetTestSelector.Calls -ne 1 -or $lrRun.ExitCode -ne 0 -or -not $global:FleetTestSelector.Model.DontAskAgain -or (ConvertFrom-TestJsonOutput $lrRun.Text).Result -cne 'skipped') {
+            throw "-Select did not open the selector over a remembered choice: calls $($global:FleetTestSelector.Calls), exit $($lrRun.ExitCode), $($lrRun.Text) $($lrRun.Other)"
+        }
+        Write-Output 'PASS: Start-Fleet asks before the launch lock, cancels cleanly, remembers the choice, starts ollama once, and -Select asks again.'
+
+        # 10f. The saved choice shows in -PrintPlan and -Status, and -Select is refused for every targeted command.
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $true } $true $true)
+        [void](Invoke-FleetLaunchSelection $lrManifest $lrRoot '' $true $true $testSelector)
+        $lrPrefsText = [IO.File]::ReadAllText($lrPrefs)
+        $lrRun = Invoke-TestStartFleet $lrStart @{ PrintPlan = $true }
+        $lrPlan = ConvertFrom-TestJsonOutput $lrRun.Text
+        if ($lrRun.ExitCode -ne 0 -or (@($lrPlan.Windows[0].Jobs | ForEach-Object Id) -join ',') -cne 'job-1,job-3' -or (@($lrPlan.Launch.SkippedJobs) -join ',') -cne 'job-2' -or
+            (@($lrPlan.Launch.SelectedJobs) -join ',') -cne 'job-1,job-3' -or $lrPlan.Launch.Selection -cne 'saved' -or $lrPlan.Launch.Services.Ollama.State -cne 'already-running') {
+            throw "-PrintPlan did not show the saved selection: exit $($lrRun.ExitCode), $($lrRun.Text) $($lrRun.Other)"
+        }
+        $lrRun = Invoke-TestStartFleet $lrStart @{ PrintPlan = $true; Job = 'job-2' }
+        $lrPlan = ConvertFrom-TestJsonOutput $lrRun.Text
+        if ($lrRun.ExitCode -ne 0 -or (@($lrPlan.Windows | ForEach-Object Id) -join ',') -cne 'job-2' -or $null -ne $lrPlan.Launch) {
+            throw "-PrintPlan -Job applied the saved selection: $($lrRun.Text) $($lrRun.Other)"
+        }
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $false; 'job-2' = $false; 'job-3' = $false } $false $true)
+        [void](Invoke-FleetLaunchSelection $lrManifest $lrRoot '' $true $true $testSelector)
+        $lrRun = Invoke-TestStartFleet $lrStart @{ PrintPlan = $true }
+        $lrPlan = ConvertFrom-TestJsonOutput $lrRun.Text
+        if ($lrRun.ExitCode -ne 0 -or @($lrPlan.Windows).Count -ne 0 -or @($lrPlan.Launch.SkippedJobs).Count -ne 3 -or $lrPlan.Launch.Services.Ollama.State -cne 'disabled') {
+            throw "-PrintPlan with no job selected did not plan an empty launch: $($lrRun.Text) $($lrRun.Other)"
+        }
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $true } $true $true)
+        [void](Invoke-FleetLaunchSelection $lrManifest $lrRoot '' $true $true $testSelector)
+        $lrPrefsText = [IO.File]::ReadAllText($lrPrefs)
+
+        $lrRun = Invoke-TestStartFleet $lrStart @{ Status = $true; Json = $true }
+        $lrStatus = ConvertFrom-TestJsonOutput $lrRun.Text
+        $lrLaunch = $lrStatus.Launch
+        if ($null -eq $lrLaunch -or $lrLaunch.Selection -cne 'saved' -or -not $lrLaunch.DontAskAgain -or (@($lrLaunch.SelectedJobs) -join ',') -cne 'job-1,job-3' -or
+            (@($lrLaunch.SkippedJobs) -join ',') -cne 'job-2' -or -not $lrLaunch.Services.Ollama.Selected -or $lrLaunch.Services.Ollama.State -cne 'already-running' -or
+            $lrLaunch.Services.Ollama.Host -cne "127.0.0.1:$lrPort") {
+            throw "-Status -Json lacks the launch selection: $($lrRun.Text)"
+        }
+        $lrRun = Invoke-TestStartFleet $lrStart @{ Status = $true }
+        if ($lrRun.Text -notmatch 'Launch selection \(saved, remembered\): job-1, job-3; skipped: job-2' -or $lrRun.Text -notmatch "ollama serve: already-running \(127\.0\.0\.1:$lrPort\)") {
+            throw "-Status text lacks the launch selection lines: $($lrRun.Text)"
+        }
+        Stop-TestServeRuns $stubExe
+        $lrRun = Invoke-TestStartFleet $lrStart @{ Status = $true; Json = $true }
+        $lrLaunch = (ConvertFrom-TestJsonOutput $lrRun.Text).Launch
+        if ($lrLaunch.Services.Ollama.State -cne 'not-running' -or $lrLaunch.Services.Ollama.Listening) { throw "-Status did not see that the server stopped: $($lrLaunch | ConvertTo-Json -Compress -Depth 5)" }
+
+        foreach ($case in @(
+            @{ Arguments = @('-Status', '-Select'); Message = 'or -Select' },
+            @{ Arguments = @('-PrintPlan', '-Select'); Message = 'opens the launch selector' },
+            @{ Arguments = @('-Job', 'job-1', '-Select'); Message = 'opens the launch selector' })) {
+            # -NonInteractive: a command that wrongly reaches the selector fails at once instead of opening the window.
+            $rejected = (& $pwshExe -NoLogo -NoProfile -NonInteractive -File $lrStart @($case.Arguments) 2>&1 | Out-String) -replace '\s+', ' '
+            if ($LASTEXITCODE -ne 2 -or $rejected -notmatch [regex]::Escape($case.Message)) {
+                throw "Start-Fleet $($case.Arguments -join ' ') was not refused with exit 2: exit $LASTEXITCODE, $rejected"
+            }
+        }
+        Set-TestSelector $null
+        $lrRun = Invoke-TestStartFleet $lrStart @{ Job = 'job-1'; LaunchSelector = $testSelector }
+        if ($lrRun.ExitCode -ne 2 -or $global:FleetTestSelector.Calls -ne 0) { throw "-Job with -LaunchSelector was not refused with exit 2: exit $($lrRun.ExitCode), calls $($global:FleetTestSelector.Calls), $($lrRun.Text) $($lrRun.Other)" }
+        if ([IO.File]::ReadAllText($lrPrefs) -cne $lrPrefsText -or @(Get-TestServeRuns $stubExe).Count -ne 1) { throw 'A refused -Select changed the preferences or started ollama.' }
+        Write-Output 'PASS: -PrintPlan and -Status show the saved selection, and -Select is refused for targeted commands.'
+
+    } finally {
+        Stop-TestServeRuns $stubExe
+        [Environment]::SetEnvironmentVariable('OLLAMA_HOST', $oldOllamaHost, 'Process')
+        foreach ($globalName in @('FleetTestSelector', 'FleetTestPwsh', 'FleetTestProbe', 'FleetTestMutexAnswer')) {
+            Remove-Variable -Name $globalName -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
         Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
