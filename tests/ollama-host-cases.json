@@ -2,7 +2,7 @@
  "_rules": [
   "Derived from ollama/ollama main envconfig/config.go: Var() = strings.Trim(strings.TrimSpace(v), \"\\\"'\"); Host() = TrimSpace again, bare 'ollama.com' -> ollama.com:443, scheme cut at first '://' (http default 80, https 443, other or none 11434), cut at first '/', net.SplitHostPort; on split error host=127.0.0.1, port=default, then ParseIP(strings.Trim(hostport,'[]')) -> ip.String(), else non-empty hostport is the host; port via strconv.ParseInt(port,10,32): optional sign, ASCII digits only, any leading zeros, int32 overflow or <0 or >65535 -> default.",
   "TrimSpace is Go unicode.IsSpace: \\t \\n \\v \\f \\r space U+0085 U+00A0 and Unicode White_Space; it does NOT trim U+001C..U+001F (Python str.strip does, so Python must not use bare strip()).",
-  "Fleet probe host: if the host parses as an IP (zone '%...' stripped for this test), use its canonical form (IPv4-mapped IPv6 -> IPv4); an unspecified address (0.0.0.0, ::, any spelling, any zone) -> 127.0.0.1. An empty host (as in ':7') also means every interface -> 127.0.0.1. Otherwise the host text as is.",
+  "Fleet probe host: an IPv6 literal with a zone ('%...', cut at the first '%') is an unspecified address when the part before the zone is; a zone is cut only from an IPv6 literal, and zoned IPv4 text is kept as written. An unspecified address (0.0.0.0 or :: in any spelling, with or without an IPv6 zone) or an empty host (as in ':7') means every interface -> 127.0.0.1. Any other zoned address keeps its text. Otherwise, if the host parses as an IP, use its canonical form (IPv4-mapped IPv6 -> IPv4; IPv4-compatible IPv6 such as ::1.2.3.4 -> ::102:304, as Go prints it). Otherwise the host text as is.",
   "Display: '[host]:port' when host contains ':', else 'host:port'.",
   "Port 0 after parsing: refuse; the message contains 'port 0'. Host for status is still the display 'host:0'."
  ],
@@ -229,6 +229,46 @@
   {
    "in": "\"h:0\"",
    "error": "port 0"
+  },
+  {
+   "in": "[127.0.0.1]",
+   "host": "127.0.0.1",
+   "port": 11434
+  },
+  {
+   "in": "[0.0.0.0]",
+   "host": "127.0.0.1",
+   "port": 11434
+  },
+  {
+   "in": "0.0.0.0%1:80",
+   "host": "0.0.0.0%1",
+   "port": 80
+  },
+  {
+   "in": "0.0.0.0%1",
+   "host": "0.0.0.0%1",
+   "port": 11434
+  },
+  {
+   "in": "[::%1%2]:80",
+   "host": "127.0.0.1",
+   "port": 80
+  },
+  {
+   "in": "[fe80::1%1%2]:5",
+   "host": "fe80::1%1%2",
+   "port": 5
+  },
+  {
+   "in": "[::1.2.3.4]:5",
+   "host": "::102:304",
+   "port": 5
+  },
+  {
+   "in": "::1.2.3.4",
+   "host": "::102:304",
+   "port": 11434
   }
  ]
 }

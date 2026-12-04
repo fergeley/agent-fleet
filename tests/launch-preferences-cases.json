@@ -1,0 +1,149 @@
+{
+ "_rules": [
+  "Test-only fixture read by tests/Test-Fleet.ps1 and unix/test_agent_fleet.py. Write 'text' as UTF-8 without a BOM, or 'hex' as raw bytes, to launch-preferences.json.",
+  "A case with 'reason' must give Launch.Problem equal to messages['pref.problem'] of tests/fleet-messages.json with {reason} = messages['pref.' + reason] and {path} = the full path. A case with 'expect' must be accepted with those values; a missing Jobs is {} and a missing Services.Ollama is false."
+ ],
+ "cases": [
+  {
+   "name": "valid minimal",
+   "text": "{\"SchemaVersion\":1}",
+   "expect": {
+    "DontAskAgain": false,
+    "Jobs": {},
+    "Ollama": false
+   }
+  },
+  {
+   "name": "schema 2",
+   "text": "{\"SchemaVersion\":2}",
+   "reason": "schema"
+  },
+  {
+   "name": "schema 1.0",
+   "text": "{\"SchemaVersion\":1.0}",
+   "reason": "schema"
+  },
+  {
+   "name": "schema 1e0",
+   "text": "{\"SchemaVersion\":1e0}",
+   "reason": "schema"
+  },
+  {
+   "name": "schema 10E-1",
+   "text": "{\"SchemaVersion\":10E-1}",
+   "reason": "schema"
+  },
+  {
+   "name": "schema true",
+   "text": "{\"SchemaVersion\":true}",
+   "reason": "schema"
+  },
+  {
+   "name": "schema missing",
+   "text": "{}",
+   "reason": "schema"
+  },
+  {
+   "name": "jobs null",
+   "text": "{\"SchemaVersion\":1,\"Jobs\":null}",
+   "reason": "jobs-object"
+  },
+  {
+   "name": "services null",
+   "text": "{\"SchemaVersion\":1,\"Services\":null}",
+   "reason": "services-object"
+  },
+  {
+   "name": "dontask null",
+   "text": "{\"SchemaVersion\":1,\"DontAskAgain\":null}",
+   "reason": "dontask"
+  },
+  {
+   "name": "services ollama null",
+   "text": "{\"SchemaVersion\":1,\"Services\":{\"Ollama\":null}}",
+   "reason": "services-ollama"
+  },
+  {
+   "name": "jobs bad id",
+   "text": "{\"SchemaVersion\":1,\"Jobs\":{\"Bad_ID\":true}}",
+   "reason": "jobs-map"
+  },
+  {
+   "name": "jobs non-bool",
+   "text": "{\"SchemaVersion\":1,\"Jobs\":{\"job-1\":1}}",
+   "reason": "jobs-map"
+  },
+  {
+   "name": "top-level array",
+   "text": "[]",
+   "reason": "object"
+  },
+  {
+   "name": "empty text",
+   "text": "",
+   "reason": "json"
+  },
+  {
+   "name": "trailing comma",
+   "text": "{\"SchemaVersion\":1,}",
+   "reason": "json"
+  },
+  {
+   "name": "comment",
+   "text": "{\"SchemaVersion\":1 /* c */}",
+   "reason": "json"
+  },
+  {
+   "name": "single quotes",
+   "text": "{'SchemaVersion':1}",
+   "reason": "json"
+  },
+  {
+   "name": "NaN",
+   "text": "{\"SchemaVersion\":1,\"x\":NaN}",
+   "reason": "json"
+  },
+  {
+   "name": "Infinity",
+   "text": "{\"SchemaVersion\":1,\"x\":Infinity}",
+   "reason": "json"
+  },
+  {
+   "name": "BOM valid",
+   "hex": "EFBBBF7B22536368656D6156657273696F6E223A312C22446F6E7441736B416761696E223A747275652C224A6F6273223A7B226A6F622D31223A66616C73657D7D",
+   "expect": {
+    "DontAskAgain": true,
+    "Jobs": {
+     "job-1": false
+    },
+    "Ollama": false
+   }
+  },
+  {
+   "name": "invalid UTF-8",
+   "hex": "FFFE",
+   "reason": "read"
+  },
+  {
+   "name": "duplicate key last wins",
+   "text": "{\"SchemaVersion\":1,\"DontAskAgain\":true,\"DontAskAgain\":false}",
+   "expect": {
+    "DontAskAgain": false,
+    "Jobs": {},
+    "Ollama": false
+   }
+  },
+  {
+   "name": "full valid",
+   "text": "{\"SchemaVersion\":1,\"SavedAtUtc\":\"2026-12-04T08:00:00.0000000Z\",\"DontAskAgain\":true,\"Jobs\":{\"job-1\":true,\"job-2\":false},\"Services\":{\"Ollama\":true}}",
+   "expect": {
+    "DontAskAgain": true,
+    "Jobs": {
+     "job-1": true,
+     "job-2": false
+    },
+    "Ollama": true
+   }
+  }
+ ]
+}
