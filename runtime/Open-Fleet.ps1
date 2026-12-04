@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'FleetSources.ps1')
 Assert-FleetProfileName $Profile
 $contextPane = $Pane -ne 'None'
-$manifest = if ($contextPane) { $null } elseif ($null -ne $ManifestSnapshot) { $ManifestSnapshot } else { Get-Content -LiteralPath (Get-FleetManifestPath $InstallRoot $Profile) -Raw | ConvertFrom-Json }
+$manifest = if ($contextPane) { $null } elseif ($null -ne $ManifestSnapshot) { $ManifestSnapshot } else { ConvertFrom-FleetManifestJson (Get-Content -LiteralPath (Get-FleetManifestPath $InstallRoot $Profile) -Raw) }
 
 if ($Pane -ne 'None') {
     Assert-FleetAbsolutePath $Directory

@@ -85,12 +85,21 @@ function Get-FleetLaunchLockHash([string]$InstallRoot, [string]$Profile = '') {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($installKey))).Substring(0, 16)
 }
 
-function Read-FleetSharedText([string]$Path) {
+# -Utf8Only reads UTF-8 with or without a BOM and refuses every other byte order mark, where the default switches to UTF-16
+# or UTF-32 when the file starts with their mark.
+function Read-FleetSharedText([string]$Path, [switch]$Utf8Only) {
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     try {
-        $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true))
+        $reader = if ($Utf8Only) { [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($true, $true), $false) } else { [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true)) }
         try { $reader.ReadToEnd() } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
+}
+
+# ConvertFrom-Json turns a string such as "2025-01-01T10:00:00" into a date, which a manifest field must not become.
+function ConvertFrom-FleetManifestJson([string]$Text) {
+    $options = @{ ErrorAction = 'Stop' }
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }
+    $Text | ConvertFrom-Json @options
 }
 
 function Move-FleetFileReplacing([string]$Source, [string]$Destination) {
@@ -253,16 +262,6 @@ function Parse-FleetJobTab($Entry, [string]$Id) {
     return $tab
 }
 
-# The canonical Git directory of a worktree, or $null when the path is not a worktree that git can read.
-function Get-FleetWorktreeGitDirectory($Directory) {
-    if ($Directory -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($Directory)) { return $null }
-    $trimmed = [IO.Path]::TrimEndingDirectorySeparator($Directory)
-    if (-not (Test-Path -LiteralPath $trimmed -PathType Container)) { return $null }
-    $gitDirectory = & git -C $trimmed rev-parse --absolute-git-dir 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($gitDirectory)) { return $null }
-    Get-FleetFinalDirectoryPath ([string]$gitDirectory).Trim()
-}
-
 function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$SelectedIds = $null) {
     $ids = @(Get-FleetJobIds $Manifest)
     $entries = @($Manifest.Jobs)
@@ -310,20 +309,31 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
         })
     }
     if ($selected.Count -eq 0) { throw "The Jobs ID is not configured: $JobId" }
+    if ($null -ne $SelectedIds) {
+        # A job that the launch selection skips shares no directory with another job either, or two agents could work in one
+        # worktree after the next selection. The directories are compared as text, so a skipped job whose directory is missing
+        # or hangs blocks nothing. Limit: two spellings of one worktree (a symlink, a subfolder) are caught only when both jobs
+        # are selected, by the Git check below.
+        $normalized = @{}
+        foreach ($entry in $entries) {
+            if ($entry.Directory -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($entry.Directory)) { continue }
+            $normalized[$entry.Id] = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($entry.Directory))
+        }
+        for ($first = 0; $first -lt $entries.Count; $first++) {
+            for ($second = $first + 1; $second -lt $entries.Count; $second++) {
+                $one = $entries[$first].Id
+                $other = $entries[$second].Id
+                if ($one -cin $SelectedIds -and $other -cin $SelectedIds) { continue }
+                if ($normalized.ContainsKey($one) -and $normalized.ContainsKey($other) -and $normalized[$one] -ieq $normalized[$other]) {
+                    throw "Jobs $one and $other use the same worktree: $($normalized[$one])"
+                }
+            }
+        }
+    }
     $verified = Assert-FleetDistinctWorktrees @($selected | ForEach-Object Directory) $selected.Count
     $gitDirs = [Collections.Generic.List[string]]::new()
     foreach ($dir in $verified.Worktrees) {
         $gitDirs.Add((Get-FleetFinalDirectoryPath ((& git -C $dir rev-parse --absolute-git-dir).Trim())))
-    }
-    if ($null -ne $SelectedIds) {
-        # A job that the launch selection skips shares no worktree with a selected job either, or two agents could work in one worktree
-        # after the next selection. Only a skipped job whose directory is a worktree counts, so one with a missing directory blocks nothing.
-        $seenGitDirs = [Collections.Generic.HashSet[string]]::new($gitDirs, [StringComparer]::OrdinalIgnoreCase)
-        foreach ($entry in $entries) {
-            if ($entry.Id -cin $SelectedIds) { continue }
-            $skippedGitDir = Get-FleetWorktreeGitDirectory $entry.Directory
-            if ($skippedGitDir -and -not $seenGitDirs.Add($skippedGitDir)) { throw 'Workers must identify distinct Git worktrees.' }
-        }
     }
     $resolved = [Collections.Generic.List[object]]::new()
     for ($index = 0; $index -lt $selected.Count; $index++) {
@@ -345,10 +355,10 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
 # The optional Ollama path of a manifest must be absolute and printable ASCII, the same rule as the PowerShell path,
 # with no quote or percent sign, which a command line could read differently. Returns the reason, or '' when it is valid.
 function Get-FleetOllamaPathProblem($Path) {
-    if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path)) { return 'The Ollama manifest field must be a path to ollama.exe.' }
-    if ($Path -cmatch '[^\x20-\x7E]') { return 'The Ollama path must use printable ASCII characters only.' }
-    if ($Path.Contains('"') -or $Path.Contains('%')) { return 'The Ollama path cannot contain a double quote or a percent sign.' }
-    try { Assert-FleetAbsolutePath $Path } catch { return $_.Exception.Message }
+    $problem = 'The Ollama manifest field must be an absolute path to ollama.exe with printable ASCII characters only and no double quote or percent sign.'
+    if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path)) { return $problem }
+    if ($Path -cmatch '[^\x20-\x7E]' -or $Path.Contains('"') -or $Path.Contains('%')) { return $problem }
+    try { Assert-FleetAbsolutePath $Path } catch { return $problem }
     ''
 }
 
@@ -362,7 +372,7 @@ function Get-FleetOllamaEnv($Manifest) {
     foreach ($pair in $pairs) {
         $name = [string]$pair.Key
         if ([string]::IsNullOrWhiteSpace($name) -or $name.Contains('=') -or $pair.Value -isnot [string]) {
-            throw 'The OllamaEnv manifest field must map non-empty names to strings.'
+            throw 'The OllamaEnv manifest field must map non-empty names without ''='' to strings.'
         }
         $parsed[$name] = $pair.Value
     }
@@ -375,10 +385,11 @@ function Find-FleetOllamaExecutable($Manifest) {
     if ((Test-FleetProperty $Manifest 'Ollama') -and $null -ne $Manifest.Ollama) {
         $problem = Get-FleetOllamaPathProblem $Manifest.Ollama
         if ($problem) { return [pscustomobject]@{ Path = $null; Source = 'manifest'; Note = $problem } }
-        if (-not (Test-Path -LiteralPath $Manifest.Ollama -PathType Leaf)) {
-            return [pscustomobject]@{ Path = $null; Source = 'manifest'; Note = "The configured ollama.exe was not found: $($Manifest.Ollama)" }
+        $full = [IO.Path]::GetFullPath($Manifest.Ollama)
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf) -or [IO.Path]::GetExtension($full) -ine '.exe') {
+            return [pscustomobject]@{ Path = $null; Source = 'manifest'; Note = "The configured ollama.exe was not found or is not a program: $full" }
         }
-        return [pscustomobject]@{ Path = [string]$Manifest.Ollama; Source = 'manifest'; Note = '' }
+        return [pscustomobject]@{ Path = $full; Source = 'manifest'; Note = '' }
     }
     $candidates = [Collections.Generic.List[string]]::new()
     $command = Get-Command ollama.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -397,9 +408,30 @@ function Find-FleetOllamaExecutable($Manifest) {
     [pscustomobject]@{ Path = $null; Source = $null; Note = $note }
 }
 
-# What Go's strings.TrimSpace removes: the Unicode White_Space characters. .NET Trim() with no argument also removes
-# U+001C to U+001F, which Go keeps.
+# What Go's strings.TrimSpace removes: the Unicode White_Space characters, the same set as .NET Char.IsWhiteSpace.
+# Go and .NET keep U+001C to U+001F; Python str.strip() removes them (see GO_SPACE in agent_fleet.py).
 $script:FleetGoSpace = [char[]]@(9, 10, 11, 12, 13, 32, 0x85, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)
+
+# The text of an address as Go and Python print it. .NET prints an IPv4-compatible address such as ::1.2.3.4 with a
+# dotted quad, where they print eight hex groups with the longest run of zero groups (two or more) as "::".
+function Format-FleetIPAddressText($Address) {
+    $text = $Address.ToString()
+    if ($Address.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetworkV6 -or -not $text.Contains('.')) { return $text }
+    $bytes = $Address.GetAddressBytes()
+    $groups = @(for ($index = 0; $index -lt 16; $index += 2) { [int]$bytes[$index] * 256 + $bytes[$index + 1] })
+    $runStart = -1
+    $runLength = 1
+    for ($index = 0; $index -lt 8; $index++) {
+        if ($groups[$index] -ne 0) { continue }
+        $end = $index
+        while ($end -lt 8 -and $groups[$end] -eq 0) { $end++ }
+        if ($end - $index -gt $runLength) { $runStart = $index; $runLength = $end - $index }
+        $index = $end
+    }
+    $hex = @($groups | ForEach-Object { $_.ToString('x') })
+    if ($runStart -lt 0) { return $hex -join ':' }
+    (@($hex | Select-Object -First $runStart) -join ':') + '::' + (@($hex | Select-Object -Skip ($runStart + $runLength)) -join ':')
+}
 
 function Get-FleetOllamaPortZeroMessage([string]$HostValue) {
     "OLLAMA_HOST asks for port 0, a random port. Fleet cannot check a server there, so it does not start one: $HostValue"
@@ -446,7 +478,9 @@ function Get-FleetOllamaEndpoint([string]$HostValue, [switch]$AllowPortZero) {
         $hostName = '127.0.0.1'
         $bare = $hostPort.Trim('[', ']')
         $ip = $null
-        if ($bare.Contains(':') -and $bare -cmatch '^[0-9A-Fa-f:.]+$' -and [Net.IPAddress]::TryParse($bare, [ref]$ip)) { $hostName = $ip.ToString() }
+        # IPv4 text is an address only as a strict dotted quad, as Go's ParseIP reads it: no leading zeros, no short forms.
+        $isAddress = ($bare.Contains(':') -and $bare -cmatch '^[0-9A-Fa-f:.]+$') -or $bare -cmatch '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$'
+        if ($isAddress -and [Net.IPAddress]::TryParse($bare, [ref]$ip)) { $hostName = $ip.ToString() }
         elseif ($hostPort) { $hostName = $hostPort }
     }
 
@@ -462,13 +496,13 @@ function Get-FleetOllamaEndpoint([string]$HostValue, [switch]$AllowPortZero) {
     if ($port -eq 0 -and -not $AllowPortZero) { throw (Get-FleetOllamaPortZeroMessage $HostValue) }
 
     # The host that Fleet probes. A zone ("%1") is cut only for the wildcard test: ollama serve listens everywhere then.
-    if ($hostName.Contains(':') -and $hostName -cmatch '^[0-9A-Fa-f:.]+(%[^%]*)?$') {
+    if ($hostName.Contains(':') -and $hostName -cmatch '^[0-9A-Fa-f:.]+(%.*)?$') {
         $zone = $hostName.IndexOf([char]'%')
         $address = $null
         if ([Net.IPAddress]::TryParse($(if ($zone -ge 0) { $hostName.Substring(0, $zone) } else { $hostName }), [ref]$address)) {
             if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
             if ($address.Equals([Net.IPAddress]::IPv6Any) -or $address.Equals([Net.IPAddress]::Any)) { $hostName = '127.0.0.1' }
-            elseif ($zone -lt 0) { $hostName = $address.ToString() }
+            elseif ($zone -lt 0) { $hostName = Format-FleetIPAddressText $address }
         }
     }
     if ($hostName -ceq '' -or $hostName -ceq '0.0.0.0') { $hostName = '127.0.0.1' }

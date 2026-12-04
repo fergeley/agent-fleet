@@ -63,13 +63,29 @@ if ($Json -and -not $Status) { Write-Error '-Json requires -Status.' -ErrorActio
 if ($Watch -and -not $Status) { Write-Error '-Watch requires -Status.' -ErrorAction Continue; exit 2 }
 if ($Watch -and $Json) { Write-Error '-Watch cannot be combined with -Json.' -ErrorAction Continue; exit 2 }
 
+# -Select opens the launch selector for a full launch, so it cannot go with a command that is not one. The flags are
+# named in the order that the Unix launcher uses, then the Windows-only ones.
+$selectConflicts = @(
+    $(if ($PrintPlan) { '-PrintPlan' }), $(if ($Status) { '-Status' }), $(if ($Job) { '-Job' }), $(if ($NewWorktree) { '-NewWorktree' }),
+    $(if ($CleanWorktree) { '-CleanWorktree' }), $(if ($Rollback) { '-Rollback' }), $(if ($OpenTab) { '-OpenTab' }), $(if ($Update) { '-Update' }),
+    $(if ($Dispatch) { '-Dispatch' }), $(if ($Queue) { '-Queue' }), $(if ($ResetPending) { '-ResetPending' }), $(if ($Arrange) { '-Arrange' }),
+    $(if ($UpdateStatus) { '-UpdateStatus' }), $(if ($AutoUpdate) { '-AutoUpdate' }), $(if ($InstallNotifications) { '-InstallNotifications' }),
+    $(if ($UninstallNotifications) { '-UninstallNotifications' }), $(if ($TestNotifications) { '-TestNotifications' }),
+    $(if ($StatusNotifications) { '-StatusNotifications' }), $(if ($MuteNotifications) { '-MuteNotifications' }),
+    $(if ($UnmuteNotifications) { '-UnmuteNotifications' }), $(if ($ProbeNotifications) { '-ProbeNotifications' })
+) | Where-Object { $_ }
+if (($Select -or $LaunchSelector) -and $selectConflicts) {
+    Write-Error "-Select only applies to a full launch and cannot be combined with $($selectConflicts -join ', ')." -ErrorAction Continue
+    exit 2
+}
+
 if ($Status) {
     $started = [DateTime]::UtcNow.ToString('o')
     try {
         if ($PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $NoUpdate -or $Rollback -or
             $InstallNotifications -or $UninstallNotifications -or $TestNotifications -or $StatusNotifications -or
-            $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications -or $Select -or $LaunchSelector) {
-            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet. It cannot be combined with a notification command or -Select.'
+            $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications) {
+            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet. It cannot be combined with a notification command.'
         }
         . (Join-Path $installRoot 'FleetUpdate.ps1')
         $receipt = Get-Content -LiteralPath (Join-Path $installRoot 'installation.json') -Raw | ConvertFrom-Json
@@ -90,16 +106,10 @@ if ($Status) {
 }
 
 # Only a full launch asks what to start. Every targeted or maintenance command skips the launch selector.
-$fullLaunch = -not ($Job -or $PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $Rollback -or
-    $NewWorktree -or $CleanWorktree -or $OpenTab -or $Dispatch -or $Queue -or
-    $InstallNotifications -or $UninstallNotifications -or $TestNotifications -or $StatusNotifications -or
-    $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications)
-if (($Select -or $LaunchSelector) -and -not $fullLaunch) {
-    Write-Error '-Select opens the launch selector for a full launch. It cannot be combined with -Job, -PrintPlan, -Arrange, -ResetPending, an update, worktree, dispatch, queue, or notification command.' -ErrorAction Continue
-    exit 2
-}
+$fullLaunch = -not $selectConflicts
 
 $notice = $null
+$noticeExitCode = 1
 $rollbackHint = $true
 try {
     . (Join-Path $installRoot 'FleetUpdate.ps1')
@@ -123,7 +133,17 @@ try {
             if ($Select) { $selectArgs.Select = $true }
             if ($LaunchSelector) { $selectArgs.LaunchSelector = $LaunchSelector }
             $decision = (& $selectorScript @selectArgs | Out-String) | ConvertFrom-Json
-            if ($decision.Result -ceq 'cancel') { exit 0 }
+            if ($decision.Result -ceq 'cancel') {
+                if (-not $Quiet) { Write-Output 'Launch cancelled. Nothing was started.' }
+                exit 0
+            }
+            if ($decision.Result -ceq 'error' -and $decision.Reason -ceq 'not-interactive') {
+                # A usage error: -Select was asked where no one can answer. A quiet launch shows it as the popup, without the -Rollback hint.
+                if (-not $Quiet) { Write-Error $decision.Message -ErrorAction Continue; exit 2 }
+                $rollbackHint = $false
+                $noticeExitCode = 2
+                throw $decision.Message
+            }
             if ($decision.Result -ceq 'error') {
                 # For example, the choice could not be saved: -Rollback would not help.
                 $rollbackHint = $false
@@ -291,5 +311,5 @@ try {
 if ($notice) {
     $shell = New-Object -ComObject WScript.Shell
     [void]$shell.Popup($notice, 15, 'Agent Fleet', 48)
-    exit 1
+    exit $noticeExitCode
 }

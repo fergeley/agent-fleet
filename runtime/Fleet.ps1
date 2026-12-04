@@ -116,14 +116,14 @@ if ($notificationCommands.Count -eq 1) {
 
 $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
 # -SelectLaunch reads the manifest itself, so that a manifest it cannot read does not stop it.
-$manifestForOps = if (-not $SelectLaunch -and (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json } else { $null }
+$manifestForOps = if (-not $SelectLaunch -and (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $manifestPath -Raw) } else { $null }
 
 # Start-Fleet runs this before it takes the launch lock. It prints one JSON line: Result is launch, cancel or error. Without
 # -Select, a manifest that cannot be read lets the launch go on, so that the launch reports the real error.
 if ($SelectLaunch) {
     try {
         if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "The Fleet manifest is missing: $manifestPath" }
-        $selectManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        $selectManifest = ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $manifestPath -Raw)
         $interactive = if ($LaunchSelector) { $true } else { Test-FleetInteractiveSession }
         $decision = Invoke-FleetLaunchSelection $selectManifest $InstallRoot $Profile ([bool]$Select) $interactive $LaunchSelector
     } catch {
@@ -262,8 +262,11 @@ $launchIds = $null
 if ($launchSelection) { $launchIds = [string[]]@($launchSelection.SelectedJobs) }
 $outcome = $null
 $ollama = $null
+$batchError = $null
 try {
     $outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile -LaunchIds $launchIds
+} catch {
+    $batchError = $_
 } finally {
     # After the windows, so that a missing or slow server never holds them back. A job that fails to launch, even with an
     # exception, does not stop it: the two do not affect each other.
@@ -271,6 +274,13 @@ try {
         $ollama = if ($launchSelection.Ollama) { Start-FleetOllamaServer $manifest } else { Get-FleetOllamaState $manifest $false }
         if ($null -eq $outcome -and $ollama.State -ceq 'unavailable' -and -not $Quiet) { Write-Warning "Agent Fleet could not start ollama serve. $($ollama.Message)" }
     }
+}
+if ($batchError) {
+    # A quiet launch shows one popup, so it names the ollama failure too. A terminal already printed it as a warning.
+    if ($Quiet -and $ollama -and $ollama.State -ceq 'unavailable') {
+        throw "$($batchError.Exception.Message)`n`nAgent Fleet could not start ollama serve. $($ollama.Message)"
+    }
+    throw $batchError
 }
 $sideNotice = ''
 if ($launchSelection) {

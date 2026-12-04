@@ -216,7 +216,7 @@ function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [str
     $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
     $state = Get-FleetStateDirectory $InstallRoot $Profile
     $diagnostics = [Collections.Generic.List[object]]::new()
-    $manifest = Read-FleetSharedText $manifestPath | ConvertFrom-Json -ErrorAction Stop
+    $manifest = ConvertFrom-FleetManifestJson (Read-FleetSharedText $manifestPath)
     $ids = @(Get-FleetJobIds $manifest)
     if ($JobId -and $JobId -cnotin $ids) { throw "The Jobs ID is not configured: $JobId" }
     $selectedIds = if ($JobId) { @($JobId) } else { $ids }
@@ -930,30 +930,40 @@ function Get-FleetLaunchPreferencesPath([string]$InstallRoot, [string]$Profile =
     Join-Path (Join-Path (Join-Path $InstallRoot 'profiles') $Profile) 'launch-preferences.json'
 }
 
-# The saved launch choices, or $null when none are saved. A file that is not valid throws.
+# The saved launch choices, or $null when no file exists. A file that is not valid throws "{reason}: {path}", with the first
+# reason that applies: the same reasons and order as the Unix launcher.
 function Read-FleetLaunchPreferences([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-    $invalid = "The launch preferences are invalid: $Path"
-    $raw = try { Read-FleetSharedText $Path | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { throw $invalid }
-    if ($raw -isnot [Collections.IDictionary] -or $raw['SchemaVersion'] -isnot [long] -or $raw['SchemaVersion'] -ne 1) { throw $invalid }
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $invalid = { param([string]$Reason) "${Reason}: $Path" }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw (& $invalid 'The launch preferences file cannot be read') }
+    $text = try { Read-FleetSharedText $Path -Utf8Only } catch { throw (& $invalid 'The launch preferences file cannot be read') }
+    # ConvertFrom-Json accepts comments, trailing commas, single quotes and NaN. The preferences are strict JSON.
+    $raw = try {
+        [Text.Json.JsonDocument]::Parse($text).Dispose()
+        $text | ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
+    } catch { throw (& $invalid 'The launch preferences file is not valid JSON') }
+    if ($raw -isnot [Collections.IDictionary]) { throw (& $invalid 'The launch preferences file must hold a JSON object') }
+    if ($raw['SchemaVersion'] -isnot [long] -or $raw['SchemaVersion'] -ne 1) { throw (& $invalid 'The launch preferences SchemaVersion must be 1') }
     $dontAskAgain = $false
     if ($raw.Contains('DontAskAgain')) {
-        if ($raw['DontAskAgain'] -isnot [bool]) { throw $invalid }
+        if ($raw['DontAskAgain'] -isnot [bool]) { throw (& $invalid 'The launch preferences DontAskAgain value must be true or false') }
         $dontAskAgain = $raw['DontAskAgain']
     }
     $jobs = [ordered]@{}
-    if ($raw.Contains('Jobs') -and $null -ne $raw['Jobs']) {
-        if ($raw['Jobs'] -isnot [Collections.IDictionary]) { throw $invalid }
+    if ($raw.Contains('Jobs')) {
+        if ($raw['Jobs'] -isnot [Collections.IDictionary]) { throw (& $invalid 'The launch preferences Jobs value must be an object') }
         foreach ($key in @($raw['Jobs'].Keys)) {
-            if ($key -cnotmatch '^[a-z][a-z0-9-]{0,31}$' -or $raw['Jobs'][$key] -isnot [bool]) { throw $invalid }
+            if ($key -cnotmatch '^[a-z][a-z0-9-]{0,31}$' -or $raw['Jobs'][$key] -isnot [bool]) {
+                throw (& $invalid 'The launch preferences Jobs value must map job IDs to true or false')
+            }
             $jobs[$key] = $raw['Jobs'][$key]
         }
     }
     $ollama = $false
-    if ($raw.Contains('Services') -and $null -ne $raw['Services']) {
-        if ($raw['Services'] -isnot [Collections.IDictionary]) { throw $invalid }
+    if ($raw.Contains('Services')) {
+        if ($raw['Services'] -isnot [Collections.IDictionary]) { throw (& $invalid 'The launch preferences Services value must be an object') }
         if ($raw['Services'].Contains('Ollama')) {
-            if ($raw['Services']['Ollama'] -isnot [bool]) { throw $invalid }
+            if ($raw['Services']['Ollama'] -isnot [bool]) { throw (& $invalid 'The launch preferences Services.Ollama value must be true or false') }
             $ollama = $raw['Services']['Ollama']
         }
     }
@@ -1000,11 +1010,17 @@ function Get-FleetSavedLaunchSelection($Manifest, [string]$InstallRoot, [string]
     $selection
 }
 
+# A CI run is one where CI is set to anything but empty, 0 or false, ignoring white space and case.
+function Test-FleetCiRun([string]$Value) {
+    $ci = "$Value".Trim()
+    $ci -ne '' -and $ci -notin @('0', 'false')
+}
+
 # False for a service, a CI run, a shell started with -NonInteractive or one whose input is redirected, such as an
 # agent's shell. The launch selector shows its window only in an interactive session.
 function Test-FleetInteractiveSession {
     if (-not [Environment]::UserInteractive) { return $false }
-    if (-not [string]::IsNullOrWhiteSpace($env:CI) -and $env:CI -notin @('0', 'false')) { return $false }
+    if (Test-FleetCiRun $env:CI) { return $false }
     foreach ($argument in @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)) {
         if ($argument -match '^[-/]noni') { return $false }
         # The arguments after the script or command belong to it, not to pwsh.
@@ -1016,6 +1032,8 @@ function Test-FleetInteractiveSession {
 
 function New-FleetLaunchSelectorModel($Manifest, $Selection, [string]$Profile = '') {
     $ollama = Find-FleetOllamaExecutable $Manifest
+    # An OllamaEnv that is not valid means that no server can start, so the box is unavailable with that reason.
+    try { [void](Get-FleetOllamaEnv $Manifest) } catch { $ollama = [pscustomobject]@{ Path = $null; Source = $null; Note = $_.Exception.Message } }
     $jobs = foreach ($entry in @($Manifest.Jobs)) {
         [pscustomobject]@{
             Id = [string]$entry.Id
@@ -1050,7 +1068,8 @@ function Invoke-FleetLaunchSelection($Manifest, [string]$InstallRoot, [string]$P
         return [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'remembered' }
     }
     if (-not $Interactive) {
-        if ($ForceSelect) { throw '-Select needs an interactive desktop session.' }
+        # A usage error, not a failure: Start-Fleet prints the message and exits 2 without a stack trace.
+        if ($ForceSelect) { return [pscustomobject]@{ Result = 'error'; Prompted = $false; Reason = 'not-interactive'; Message = '-Select needs an interactive desktop session.' } }
         return [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'non-interactive' }
     }
     if ($selectsNothing) { $saved.DontAskAgain = $false }
@@ -1228,8 +1247,9 @@ function Get-FleetOllamaState($Manifest, [bool]$Selected) {
 }
 
 # Starts ollama serve without a window when nothing listens on its address yet, then waits a few seconds for it to
-# listen. It never throws and never stops a server: the result says what happened.
-function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 5000) {
+# listen, and up to $SettleMilliseconds more to see that it stays up. It never throws and never stops a server: the
+# result says what happened.
+function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 5000, [int]$SettleMilliseconds = 1000) {
     $result = [ordered]@{ Selected = $true; State = 'unavailable'; Host = $null; Listening = $false; Executable = $null; Pid = $null; Message = '' }
     try {
         $plan = Get-FleetOllamaPlan $Manifest
@@ -1278,10 +1298,11 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
         while ($true) {
             if (Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port 250) {
                 $result.Listening = $true
-                if ($process.HasExited) {
-                    # The second server stops at once when the address is in use, so this one answers for another program.
+                # The second server stops at once when the address is in use, so another one answers: give the process a moment to stop.
+                if ($process.WaitForExit($SettleMilliseconds)) {
+                    $result.State = 'already-running'
                     $result.Pid = $null
-                    $result.Message = "Another program listens on $address, and the ollama serve that Fleet started stopped. Fleet started no server."
+                    $result.Message = "A server already listens on $address. The ollama serve that Fleet started stopped."
                 } else {
                     $result.State = 'started'
                     $result.Message = "Started ollama serve on $address."

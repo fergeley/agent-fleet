@@ -195,7 +195,7 @@ if ($Init) {
     $generated['Jobs'] = $initJobs.ToArray()
     $manifestText = $generated | ConvertTo-Json -Depth 6
 } elseif ($ImportManifest) {
-    $imported = Get-Content -LiteralPath $ImportManifest -Raw | ConvertFrom-Json
+    $imported = ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $ImportManifest -Raw)
     $clean = [ordered]@{
         DefaultMode = 'Jobs'
         JobsLayout = if ($imported.PSObject.Properties.Match('JobsLayout').Count -gt 0 -and $imported.JobsLayout) { [string]$imported.JobsLayout } else { 'SingleWindow' }
@@ -218,7 +218,7 @@ if ($Init) {
 } else {
     $manifestText = Get-Content -LiteralPath $ManifestPath -Raw
 }
-$manifest = $manifestText | ConvertFrom-Json
+$manifest = ConvertFrom-FleetManifestJson $manifestText
 foreach ($field in @('PowerShell','Terminal')) {
     if ($manifest.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($manifest.$field) -or $manifest.$field.Contains('"')) {
         throw "The manifest field is missing or invalid: $field"
