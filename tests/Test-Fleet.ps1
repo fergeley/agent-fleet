@@ -1181,13 +1181,15 @@ public static class FleetTestWindows {
             @{ In = '[::]:9'; Host = '127.0.0.1'; Port = 9; Display = '127.0.0.1:9' },
             @{ In = ':7'; Host = '127.0.0.1'; Port = 7; Display = '127.0.0.1:7' },
             @{ In = 'myhost'; Host = 'myhost'; Port = 11434; Display = 'myhost:11434' },
-            @{ In = ' localhost:8080 '; Host = 'localhost'; Port = 8080; Display = 'localhost:8080' })) {
+            @{ In = ' localhost:8080 '; Host = 'localhost'; Port = 8080; Display = 'localhost:8080' },
+            @{ In = 'myhost:'; Host = 'myhost'; Port = 11434; Display = 'myhost:11434' },
+            @{ In = '::1'; Host = '::1'; Port = 11434; Display = '[::1]:11434' })) {
             $endpoint = Get-FleetOllamaEndpoint $case.In
             if ($endpoint.Host -cne $case.Host -or $endpoint.Port -ne $case.Port -or $endpoint.Display -cne $case.Display) {
                 throw "OLLAMA_HOST '$($case.In)' gave $($endpoint | ConvertTo-Json -Compress), expected $($case.Host) $($case.Port) $($case.Display)."
             }
         }
-        foreach ($badHost in @('host:0', 'host:65536', ':0', '[::1]:70000')) {
+        foreach ($badHost in @('host:0', 'host:65536', ':0', '[::1]:70000', 'host:123456', 'host:abc', '[::1]:x')) {
             $refusedPort = $false
             try { [void](Get-FleetOllamaEndpoint $badHost) } catch { if ($_.Exception.Message -match 'port is invalid') { $refusedPort = $true } }
             if (-not $refusedPort) { throw "OLLAMA_HOST '$badHost' did not fail with an invalid port message." }
@@ -1242,7 +1244,8 @@ public static class FleetTestWindows {
             throw "The first Start-FleetOllamaServer did not start one server: $($started | ConvertTo-Json -Compress), runs $($runs -join ',')"
         }
         # An unset variable can come back as an empty string, which no program reads as a host, so compare as text.
-        if ([string][Environment]::GetEnvironmentVariable('OLLAMA_HOST', 'Process') -cne [string]$oldOllamaHost) { throw 'Start-FleetOllamaServer left OLLAMA_HOST changed in this process.' }
+        $restoredOllamaHost = [Environment]::GetEnvironmentVariable('OLLAMA_HOST', 'Process')
+        if (($null -eq $restoredOllamaHost) -ne ($null -eq $oldOllamaHost) -or $restoredOllamaHost -cne $oldOllamaHost) { throw "Start-FleetOllamaServer left OLLAMA_HOST changed in this process: '$restoredOllamaHost'." }
         $running = Get-FleetOllamaState $serverManifest $true
         if ($running.State -cne 'already-running' -or -not $running.Listening) { throw "A listening server was not reported: $($running | ConvertTo-Json -Compress)" }
         $again = Start-FleetOllamaServer $serverManifest 15000
@@ -1278,7 +1281,7 @@ public static class FleetTestWindows {
         if ($exitedResult.State -cne 'unavailable' -or $exitedResult.Message -notmatch 'exited with code') { throw "A server that exited was not reported: $($exitedResult | ConvertTo-Json -Compress)" }
         Write-Output 'PASS: Start-FleetOllamaServer starts once, never twice, and reports a missing or failed ollama as unavailable.'
 
-        # 10d. Invoke-FleetJobBatch applies -SelectedIds to a full launch only. A state file that no job owns makes the
+        # 10d. Invoke-FleetJobBatch applies -LaunchIds to a full launch only. A state file that no job owns makes the
         # state uncertain, so any job that the batch would open is blocked before it opens a window.
         $jbState = Join-Path $tmpRoot 'batch-state'
         [void][IO.Directory]::CreateDirectory($jbState)
@@ -1304,7 +1307,7 @@ public static class FleetTestWindows {
             throw "A launch without a selection did not try every job: $($jbAll | ConvertTo-Json -Compress -Depth 4)"
         }
         if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'last-run.json')) { throw 'A batch that must not open a window ran the Terminal stub.' }
-        Write-Output 'PASS: Invoke-FleetJobBatch -SelectedIds skips unselected jobs, and -Job ignores the selection.'
+        Write-Output 'PASS: Invoke-FleetJobBatch -LaunchIds skips unselected jobs, and -Job ignores the selection.'
 
         # 10e. Start-Fleet applies the selector and the saved choice to a full launch.
         $lrPkg = Join-Path $tmpRoot 'pkg-launch'
@@ -1472,7 +1475,7 @@ public static class FleetTestWindows {
 
     } finally {
         Stop-TestServeRuns $stubExe
-        [Environment]::SetEnvironmentVariable('OLLAMA_HOST', $oldOllamaHost, 'Process')
+        [Environment]::SetEnvironmentVariable('OLLAMA_HOST', $(if ($null -eq $oldOllamaHost) { [NullString]::Value } else { $oldOllamaHost }), 'Process')
         foreach ($globalName in @('FleetTestSelector', 'FleetTestPwsh', 'FleetTestProbe', 'FleetTestMutexAnswer')) {
             Remove-Variable -Name $globalName -Scope Global -ErrorAction SilentlyContinue
         }

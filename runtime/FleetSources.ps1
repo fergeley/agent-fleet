@@ -381,12 +381,18 @@ function Get-FleetOllamaEndpoint([string]$HostValue) {
     if ($slash -ge 0) { $value = $value.Substring(0, $slash) }
     $hostName = $value
     $port = 11434
-    if ($value -match '^\[(?<host>[^\]]*)\](?::(?<port>\d{1,5}))?$') {
+    # One colon separates a port; a bare IPv6 address has several and keeps the default port. An empty port is the default.
+    $portText = ''
+    if ($value -match '^\[(?<host>[^\]]*)\](?::(?<port>.*))?$') {
         $hostName = $Matches.host
-        if ($Matches.port) { $port = [int]$Matches.port }
-    } elseif ($value -match '^(?<host>[^:]*):(?<port>\d{1,5})$') {
+        $portText = [string]$Matches.port
+    } elseif ($value -match '^(?<host>[^:]*):(?<port>[^:]*)$') {
         $hostName = $Matches.host
-        $port = [int]$Matches.port
+        $portText = $Matches.port
+    }
+    if ($portText) {
+        if ($portText -notmatch '^\d{1,5}$') { throw "The OLLAMA_HOST port is invalid: $HostValue" }
+        $port = [int]$portText
     }
     if ($port -lt 1 -or $port -gt 65535) { throw "The OLLAMA_HOST port is invalid: $HostValue" }
     if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName -in @('0.0.0.0', '::')) { $hostName = '127.0.0.1' }

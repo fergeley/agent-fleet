@@ -541,10 +541,11 @@ function Resolve-FleetPendingWindow($Evidence, [string]$StateDirectory, [string]
     return [long]$matches[0]
 }
 
-# $SelectedIds limits a full launch to the jobs of the launch selection; $null opens every job. -Job, -ResetPending and
-# -Arrange ignore it.
+# $LaunchIds limits a full launch to the jobs of the launch selection; $null opens every job. -Job, -ResetPending and
+# -Arrange ignore it. It must not be named SelectedIds: PowerShell names ignore case, and $selectedIds below is the
+# list of jobs that this call acts on.
 function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [bool]$Arrange,
-    [string]$StateDirectory, [string]$LockHash, [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '', [string[]]$SelectedIds = $null) {
+    [string]$StateDirectory, [string]$LockHash, [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '', [string[]]$LaunchIds = $null) {
     $retainedPending = $ResetPending -and $JobId -cmatch '^[a-z][a-z0-9-]{0,31}$' -and (Test-Path -LiteralPath (Get-FleetJobStatePath $StateDirectory $JobId 'pending') -PathType Leaf)
     $ids = @(try { Get-FleetJobIds $Manifest } catch { if (-not $retainedPending) { throw } })
     if ($JobId -and $JobId -cnotin $ids -and -not $retainedPending) { throw "The Jobs ID is not configured: $JobId" }
@@ -552,8 +553,8 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     if ($Arrange -and $JobId) { throw '-Arrange applies to the configured Jobs layout; omit -Job.' }
     if ($Arrange -and $ResetPending) { throw '-Arrange cannot be combined with -ResetPending.' }
     $selectedIds = if ($JobId) { @($JobId) } else { $ids }
-    $useSelection = $null -ne $SelectedIds -and -not $JobId -and -not $ResetPending -and -not $Arrange
-    if ($useSelection) { $selectedIds = @($ids | Where-Object { $_ -cin $SelectedIds }) }
+    $useSelection = $null -ne $LaunchIds -and -not $JobId -and -not $ResetPending -and -not $Arrange
+    if ($useSelection) { $selectedIds = @($ids | Where-Object { $_ -cin $LaunchIds }) }
     $results = [Collections.Generic.List[object]]::new()
     $byId = @{}
     foreach ($id in $selectedIds) {
@@ -1217,7 +1218,11 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
             # directory, so it never holds a worktree open.
             $process = Start-Process -FilePath $plan.Executable.Path -ArgumentList 'serve' -WindowStyle Hidden -PassThru -WorkingDirectory ([IO.Path]::GetDirectoryName($plan.Executable.Path))
         } finally {
-            foreach ($entry in $saved.GetEnumerator()) { [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process') }
+            # [NullString]::Value removes a variable that was not set; a plain $null would set it to an empty string.
+            foreach ($entry in $saved.GetEnumerator()) {
+                $value = if ($null -eq $entry.Value) { [NullString]::Value } else { [string]$entry.Value }
+                [Environment]::SetEnvironmentVariable($entry.Key, $value, 'Process')
+            }
         }
         $result.Pid = $process.Id
         $clock = [Diagnostics.Stopwatch]::StartNew()

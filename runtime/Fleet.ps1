@@ -266,9 +266,9 @@ if ($PrintPlan) {
 # -ResetPending and -Arrange act on jobs only.
 $launchSelection = if (-not $Job -and -not $ResetPending -and -not $Arrange) { Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile } else { $null }
 # Assigned directly: an if expression would turn an empty selection into $null, which means every job.
-$selectedIds = $null
-if ($launchSelection) { $selectedIds = [string[]]@($launchSelection.SelectedJobs) }
-$outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile -SelectedIds $selectedIds
+$launchIds = $null
+if ($launchSelection) { $launchIds = [string[]]@($launchSelection.SelectedJobs) }
+$outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile -LaunchIds $launchIds
 $ollamaNotice = ''
 if ($launchSelection) {
     # After the windows, so that a missing or slow server never holds them back.
