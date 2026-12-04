@@ -1153,7 +1153,12 @@ function Show-FleetLaunchSelector($Model) {
 # Tries each address of the host, IPv4 first, with its own timeout. localhost resolves to ::1 first, and a refused
 # connect on Windows takes about half a second, so one connect by name misses a server that listens on 127.0.0.1.
 function Test-FleetTcpListening([string]$HostName, [int]$Port, [int]$TimeoutMilliseconds = 500) {
-    $addresses = try { @([Net.Dns]::GetHostAddresses($HostName)) } catch { @() }
+    # The lookup has the same time limit as a connect, so a slow name server cannot hold the launch lock.
+    $addresses = @()
+    try {
+        $lookup = [Net.Dns]::GetHostAddressesAsync($HostName)
+        if ($lookup.Wait($TimeoutMilliseconds)) { $addresses = @($lookup.Result) }
+    } catch { }
     $ordered = @($addresses | Where-Object AddressFamily -eq 'InterNetwork') + @($addresses | Where-Object AddressFamily -ne 'InterNetwork')
     foreach ($address in $ordered) {
         $client = [Net.Sockets.TcpClient]::new($address.AddressFamily)

@@ -406,7 +406,14 @@ function Get-FleetOllamaEndpoint([string]$HostValue) {
         $port = [int]$parsed
     }
     if ($port -eq 0) { throw "OLLAMA_HOST asks for port 0, a random port. Fleet cannot check a server there, so it does not start one: $HostValue" }
-    if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName -in @('0.0.0.0', '::')) { $hostName = '127.0.0.1' }
+    # A wildcard host is probed on loopback. Only IPv6 text is parsed here: .NET reads "0" as 0.0.0.0, and Go does not.
+    $wildcard = $hostName -ceq '0.0.0.0'
+    $parsedHost = $null
+    if (-not $wildcard -and $hostName.Contains(':') -and -not $hostName.Contains('%') -and [Net.IPAddress]::TryParse($hostName, [ref]$parsedHost)) {
+        if ($parsedHost.IsIPv4MappedToIPv6) { $parsedHost = $parsedHost.MapToIPv4() }
+        $wildcard = $parsedHost.Equals([Net.IPAddress]::IPv6Any) -or $parsedHost.Equals([Net.IPAddress]::Any)
+    }
+    if ([string]::IsNullOrWhiteSpace($hostName) -or $wildcard) { $hostName = '127.0.0.1' }
     $display = if ($hostName.Contains(':')) { "[$hostName]:$port" } else { "${hostName}:$port" }
     [pscustomobject]@{ Host = $hostName; Port = $port; Display = $display }
 }

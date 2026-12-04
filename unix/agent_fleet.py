@@ -751,7 +751,10 @@ def start_ollama_server(
         state_dir = Path(state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
         log_path = state_dir / "ollama-serve.log"
-        with log_path.open("wb") as log_handle:  # each start replaces the log of the one before
+        # Each start replaces the log of the one before. O_APPEND keeps a server from an earlier
+        # start, which may still write to this file, writing at the end instead of past a hole.
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
+        with os.fdopen(fd, "wb") as log_handle:
             proc = popen([exe, "serve"], stdout=log_handle, **spawn_args)
         deadline = time.monotonic() + ready_timeout
         while True:
@@ -1421,7 +1424,9 @@ def tmux_attach(action: str, session: str, notice: str = "") -> None:
     if notice:
         # One tmux call, so that the message goes to the client that this call creates.
         proc = subprocess.run([*command, ";", "display-message", "-d", "10000", notice.replace("#", "##")])
-        if proc.returncode == 0:
+        # A tmux older than 3.2 rejects -d before it attaches, so the session still runs. A nonzero code
+        # after a real attach (for example "[server exited]") leaves no session, and attaching again would fail.
+        if proc.returncode == 0 or not tmux_has_session(session):
             return
     subprocess.run(command, check=True)
 
@@ -1437,6 +1442,7 @@ def launch_tmux(
     if not shutil.which("tmux"):
         raise RuntimeError("Agent Fleet on macOS/Linux requires tmux on PATH.")
     plan = build_launch_plan(manifest, install_root, job_id=job_id, profile=profile, job_ids=job_ids)
+    notices: list[str] = []
     for session_plan in plan["Sessions"]:
         session = session_plan["SessionName"]
         planned = [job["Id"] for job in session_plan.get("Jobs", [])]
@@ -1450,16 +1456,21 @@ def launch_tmux(
         held = tmux_session_jobs(session)
         missing = [name for name in planned if held is not None and name not in held]
         if missing:
-            print(
+            line = (
                 f"tmux session {session} is already running without {', '.join(missing)}. "
                 f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open them."
             )
+            print(line)
+            notices.append(line)
     # Attaching blocks until the person detaches, so work that must follow the sessions runs here.
     notice = before_attach() if before_attach is not None else None
+    if notice:
+        notices.append(notice)
     if len(plan["Sessions"]) == 1:
         session = plan["Sessions"][0]["SessionName"]
         if sys.stdout.isatty():
-            tmux_attach("switch-client" if os.environ.get("TMUX") else "attach-session", session, notice or "")
+            # The attach hides the lines printed above, so tmux shows them too.
+            tmux_attach("switch-client" if os.environ.get("TMUX") else "attach-session", session, " ".join(notices))
         else:
             print(f"tmux session ready: {session} (attach with: tmux attach -t {session})")
     else:

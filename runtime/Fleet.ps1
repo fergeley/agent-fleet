@@ -117,7 +117,7 @@ if ($notificationCommands.Count -eq 1) {
 $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
 $manifestForOps = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) { Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json } else { $null }
 
-# Start-Fleet runs this before it takes the launch lock. It prints one JSON line: Result is launch or cancel. Without
+# Start-Fleet runs this before it takes the launch lock. It prints one JSON line: Result is launch, cancel or error. Without
 # -Select, a manifest that cannot be read lets the launch go on, so that the launch reports the real error.
 if ($SelectLaunch) {
     try {

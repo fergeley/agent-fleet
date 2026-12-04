@@ -100,6 +100,7 @@ if (($Select -or $LaunchSelector) -and -not $fullLaunch) {
 }
 
 $notice = $null
+$rollbackHint = $true
 try {
     . (Join-Path $installRoot 'FleetUpdate.ps1')
     if ($fullLaunch) {
@@ -123,7 +124,11 @@ try {
             if ($LaunchSelector) { $selectArgs.LaunchSelector = $LaunchSelector }
             $decision = (& $selectorScript @selectArgs | Out-String) | ConvertFrom-Json
             if ($decision.Result -ceq 'cancel') { exit 0 }
-            if ($decision.Result -ceq 'error') { throw $decision.Message }
+            if ($decision.Result -ceq 'error') {
+                # For example, the choice could not be saved: -Rollback would not help.
+                $rollbackHint = $false
+                throw $decision.Message
+            }
             # The selector failed before anyone chose, for example without a desktop: the launch uses the saved choice.
             if ($decision.Reason -ceq 'unavailable' -and $decision.Message -and -not $Quiet) {
                 Write-Warning "The launch selector could not run, so Fleet uses the saved choice: $($decision.Message)"
@@ -279,7 +284,8 @@ try {
     }
 } catch {
     if (-not $Quiet) { throw }
-    $notice = "Agent Fleet could not start: $($_.Exception.Message)`n`nIf an update damaged this version, run agent-fleet -Rollback."
+    $notice = "Agent Fleet could not start: $($_.Exception.Message)"
+    if ($rollbackHint) { $notice += "`n`nIf an update damaged this version, run agent-fleet -Rollback." }
 }
 if ($notice) {
     $shell = New-Object -ComObject WScript.Shell

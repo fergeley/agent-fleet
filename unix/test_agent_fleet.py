@@ -874,6 +874,10 @@ class LaunchSelectorTests(unittest.TestCase):
         log.write_text("old run\n", encoding="utf-8")
 
         def popen(cmd, stdout, **kwargs):
+            if os.name != "nt":
+                import fcntl
+                # a server from an earlier start that still writes lands at the end, not past a hole
+                self.assertTrue(fcntl.fcntl(stdout.fileno(), fcntl.F_GETFL) & os.O_APPEND)
             stdout.write(b"new run\n")
             return mock.Mock(pid=1, poll=mock.Mock(return_value=3))
 
@@ -955,9 +959,21 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(calls[-1], ["tmux", "attach-session", "-t", "fleet-a"])
         # a tmux that rejects the notice still attaches
         outcomes = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]
-        with mock.patch.object(af.subprocess, "run", side_effect=outcomes) as run:
+        with mock.patch.object(af.subprocess, "run", side_effect=outcomes) as run, \
+                mock.patch.object(af, "tmux_has_session", return_value=True):
             af.tmux_attach("attach-session", "fleet-a", "note")
         self.assertEqual(run.call_args_list[1].args[0], ["tmux", "attach-session", "-t", "fleet-a"])
+        # an attach that worked and then lost its server does not attach again
+        with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run, \
+                mock.patch.object(af, "tmux_has_session", return_value=False):
+            af.tmux_attach("attach-session", "fleet-a", "note")
+        self.assertEqual(run.call_count, 1)
+
+    def test_a_missing_job_shows_inside_tmux_when_attaching(self) -> None:
+        calls, out = self.run_launch_tmux(True, "job-1", before_attach=lambda: "ollama serve unavailable: x", tty=True)
+        line = "tmux session fleet-a is already running without job-3. Close it (tmux kill-session -t fleet-a) and run agent-fleet again to open them."
+        self.assertIn(line, out)
+        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", f"{line} ollama serve unavailable: x"])
 
     def test_ollama_host_falls_back_to_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"OLLAMA_HOST": "envhost:1234"}):
