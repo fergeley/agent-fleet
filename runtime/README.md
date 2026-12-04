@@ -6,6 +6,7 @@ The shorter `fleet` command is an alias.
 - `SingleWindow` (default) opens up to 4 tabs (max 4 panes per tab, 16 jobs total) in one Windows Terminal window.
 - `JobWindows` opens one independent Terminal window per job.
 - `Claude` opens `claude agents` and `Codex` opens `codex agents` by default; `OpenCode` supports multi-session CLI tabs; `Antigravity` (`agy`) runs one conversation per pane and scales across `Tab` groups or `-OpenTab`.
+- Before a full launch in an interactive session, a small dialog asks which jobs to open and whether to start a headless `ollama serve`. "Do not ask again" saves the choice in `launch-preferences.json`. `agent-fleet -Select` shows the dialog again. Fleet never stops the `ollama serve` that it starts.
 - `-Profile <name>` isolates `profiles/<name>/manifest.json`, state, and window identity per workspace.
 - `-Status [-Watch]`, `-NewWorktree`, `-OpenTab`, `-CleanWorktree`, `-Dispatch`, and `-Queue` manage sessions and worktrees safely.
 - `-InstallNotifications` adds optional event-first sounds with a per-provider tone. The notifier lives in `%LOCALAPPDATA%\AgentFleet\notifications`; each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`, and a named profile also receives `FLEET_PROFILE`. `-OpenTab` does not receive these variables; `-Dispatch` inherits the calling shell's environment.

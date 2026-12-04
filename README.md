@@ -60,6 +60,8 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
   "Codex": "C:\\Users\\you\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe",
   "Claude": "C:\\Users\\you\\.local\\bin\\claude.exe",
   "Antigravity": "C:\\Users\\you\\AppData\\Local\\agy\\bin\\agy.exe",
+  "Ollama": "C:\\Users\\you\\AppData\\Local\\Programs\\Ollama\\ollama.exe",
+  "OllamaEnv": { "OLLAMA_HOST": "127.0.0.1:11434" },
   "Jobs": [
     { "Id": "job-1", "Tab": "hub", "Client": "Codex", "Directory": "C:\\worktrees\\wt-1" },
     { "Id": "job-2", "Tab": "hub", "Client": "Claude", "Directory": "C:\\worktrees\\wt-2", "Args": ["agents"], "Env": { "CLAUDE_CODE_EFFORT": "high" } },
@@ -73,10 +75,12 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 - `TabColors` optionally assigns `#RRGGBB` tab colors in Windows Terminal.
 - `WorktreeCopyFiles` copies listed gitignored regular files (for example `.env`) from the main repository root into new worktrees created by `-NewWorktree` or `-OpenTab`. Never overwrites existing files, rejects traversal/symlinks/`.git/`, and enforces a 10 MiB / 64-file limit.
 - Set `"AllowWorktreeInclude": true` (or pass `-AllowWorktreeInclude`) to also read relative file paths from a repository `.worktreeinclude` file.
+- `Ollama` and `OllamaEnv` are optional. They configure the headless `ollama serve` that the launch selector can start. `Ollama` is an absolute path to `ollama.exe` (`ollama` on macOS and Linux) with printable ASCII characters only and no `"` or `%`. `OllamaEnv` maps variable names to string values. Do not put keys or tokens in it: `-Init` writes only the path that it detects.
 
 ## Commands
 
-- `agent-fleet` (`fleet`): Open or focus your configured workspace window(s).
+- `agent-fleet` (`fleet`): Open or focus your configured workspace window(s). In an interactive session it first asks which jobs and services to start (see [Choosing what to launch](#choosing-what-to-launch)).
+- `agent-fleet -Select` (`--select` on macOS and Linux): Show the launch selector again, also after you chose "Do not ask again", then launch with the new choice.
 - `agent-fleet -Profile <name>`: Launch or manage an isolated workspace profile (`profiles/<name>/manifest.json`).
 - `agent-fleet -PrintPlan`: Inspect resolved tabs, worktrees, client args, and commit SHAs without launching.
 - `agent-fleet -Status [-Json | -Watch [-IntervalSeconds 3]]`: Inspect window/`tmux` state, Git branch/dirty counts, and live `claude agents --json --all` sessions.
@@ -89,6 +93,40 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 - `agent-fleet -Arrange`: Move the open job windows back to their tiles, or the shared window back to the monitor under the pointer.
 - `agent-fleet -Job <id> -ResetPending`: Clear the pending launch of one job. Run it only when no window or client of that launch is still running.
 - `agent-fleet -InstallNotifications`, `-TestNotifications`, `-StatusNotifications`, `-MuteNotifications`, `-UnmuteNotifications`, `-UninstallNotifications`: Manage the optional per-provider notification sounds.
+
+## Choosing what to launch
+
+Before a full launch, Agent Fleet shows a small dialog on Windows, or a numbered prompt in the terminal on macOS and Linux. It lists:
+
+- One checkbox for each configured job, with its `Id` and `Client`. The boxes start from your last choice. A job that you added to the manifest after that choice starts checked.
+- **Start headless ollama serve**, under background services. It is unavailable, with a short note, when Fleet finds no `ollama.exe`: not at the `Ollama` path of the manifest, not on `PATH`, and not in `%LOCALAPPDATA%\Programs\Ollama`.
+- **Do not ask again (remember my choices)**.
+
+Select **Launch** to start the checked items, or **Cancel** to stop. Cancel exits with 0 and opens nothing. Fleet saves each choice in `launch-preferences.json` next to `installation.json` (`profiles/<name>/launch-preferences.json` for a profile). The file is local to the installation and is not part of a release. When "Do not ask again" is checked, later launches use the saved choice without the dialog. Run `agent-fleet -Select` to show the dialog again and change the choice or clear "Do not ask again".
+
+Fleet asks only when it can:
+
+- Only a full launch asks. `-Status`, `-PrintPlan`, `-Arrange`, `-ResetPending`, `-Dispatch`, `-Queue`, `-Update`, `-UpdateStatus`, `-AutoUpdate`, `-Rollback`, `-NewWorktree`, `-CleanWorktree`, `-OpenTab`, the notification commands and `-Job <id>` never ask. `-Job <id>` opens that job and ignores the saved choice.
+- A session that is not interactive never asks. Examples are a service, a CI run (`CI` is set), a shell started with `-NonInteractive`, and an agent's shell with redirected input. It uses the saved choice, or every job when there is none. `-Select` in such a session fails with a message.
+- The dialog runs before Fleet takes its launch lock. While the dialog is open, `-Status`, `-Dispatch` or `-Arrange` in another shell do not wait for it.
+- A launch from the Startup shortcut shows the dialog too, because it runs in your desktop session. Check "Do not ask again" to start without it.
+
+`-PrintPlan` shows the saved choice: the plan lists only the selected jobs, and its `Launch` section lists `SelectedJobs`, `SkippedJobs` and the state of `ollama serve`. `-Status` and `-Status -Json` report the same `Launch` section. The other fields of the status JSON did not change. The launch result marks each job that you did not select as `skipped`.
+
+## Headless ollama serve
+
+Local Ollama clients, such as OpenCode, need an Ollama server. The Windows tray app (`ollama app.exe`) also runs an hourly updater that can download installers of about 1.9 GB and use about 4.4 GB of memory with no model loaded. Headless `ollama serve` uses about 30 MB when idle. Agent Fleet can start the headless server for you, so that you can remove `ollama app.exe` from Windows Startup.
+
+When you select **Start headless ollama serve**, each full launch does this after it opens the job windows:
+
+1. It reads the address from `OLLAMA_HOST`: first from `OllamaEnv`, then from the environment of the shell, else `127.0.0.1:11434`. A wildcard address such as `0.0.0.0` is checked on `127.0.0.1`.
+2. When a server already listens on that address, it starts nothing. The state is `already-running`. Repeated launches never start a second server.
+3. Otherwise it starts `ollama serve` without a window (`Start-Process -WindowStyle Hidden` on Windows, a new session on macOS and Linux) and waits up to 5 seconds for it to listen. The state is `started`. The server gets the environment of the shell that ran `agent-fleet`, plus `OllamaEnv`. On macOS and Linux it writes its output to `ollama-serve.log` in the state folder.
+4. When Fleet cannot start it, for example because `ollama.exe` is missing, the state is `unavailable`. The launch of the job windows is not affected and the exit code does not change. A launch from a terminal shows a warning. A launch from the desktop or Startup shortcut shows a notice.
+
+Fleet never stops `ollama serve`. Closing the Terminal windows does not end it. To stop it, end `ollama.exe` in Task Manager, or run `pkill -f "ollama serve"` on macOS and Linux.
+
+The `ollama serve` state is one of `disabled` (not selected), `already-running`, `started` or `unavailable`. `-PrintPlan` and `-Status` do not start the server, so they report `not-running` when the server is selected and nothing listens.
 
 ## Notification sounds
 
@@ -152,7 +190,7 @@ From 2.1.x, reinstall with `Install-AgentFleet.ps1` or the bootstrapper before u
 - **Window size.** Fleet moves or maximizes a window only after every pane in it has started. Windows Terminal 1.25 often stopped responding when its window changed size while it was still creating panes. The shared `SingleWindow` window then fills the monitor under the pointer. When a pane has not started after 20 seconds in a window that responds, the job still counts as open, Fleet leaves the window where Terminal opened it, and `agent-fleet -Arrange` places it later. A Terminal setting that opens every window maximized or full screen (`launchMode`) was not tested and can cause the same hang.
 - **Pending launches.** Fleet records a pending launch before it opens a window, and a pending launch blocks its job until Fleet finds that window. At the next launch after a restart, Fleet moves a pending launch of an earlier boot to `state\retired`, because a restart closes every window. A pending launch of the current boot keeps blocking its job, and the message names the `-ResetPending` command.
 - **A frozen Terminal.** When Windows Terminal does not answer within 5 seconds, Fleet reports every job of that window as blocked instead of focusing or moving it. If it does not recover within a minute, end it. Closing a frozen window or ending `WindowsTerminal.exe` in Task Manager ends every Terminal window and its sessions, so save what you need from the other Terminal windows first.
-- **Result.** `agent-fleet` exits with 0 when every job opened or was open, and with 1 when a job is blocked. A launch from the desktop or Startup shortcut shows a notice that lists the blocked jobs. The daily update check runs after either result.
+- **Result.** `agent-fleet` exits with 0 when every selected job opened or was open, and with 1 when a job is blocked. Cancel in the launch selector exits with 0. A launch from the desktop or Startup shortcut shows a notice that lists the blocked jobs. The daily update check runs after either result.
 
 ### Known limits
 
