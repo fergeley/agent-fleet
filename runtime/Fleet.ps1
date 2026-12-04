@@ -43,10 +43,14 @@ param(
     [switch]$ProbeNotifications,
     [string]$ConfigRoot = '',
     [switch]$IgnoreEnvironment,
+    [switch]$SelectLaunch,
+    [switch]$Select,
+    [scriptblock]$LaunchSelector = $null,
     [string]$InstallRoot = $PSScriptRoot
 )
 
 $ErrorActionPreference = 'Stop'
+if (($Select -or $LaunchSelector) -and -not $SelectLaunch) { Write-Error '-Select and -LaunchSelector require -SelectLaunch.' -ErrorAction Continue; exit 2 }
 if ($Json -and -not $Status) { Write-Error '-Json requires -Status.' -ErrorAction Continue; exit 2 }
 if ($Watch -and -not $Status) { Write-Error '-Watch requires -Status.' -ErrorAction Continue; exit 2 }
 if ($Watch -and $Json) { Write-Error '-Watch cannot be combined with -Json.' -ErrorAction Continue; exit 2 }
@@ -113,6 +117,21 @@ if ($notificationCommands.Count -eq 1) {
 $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
 $manifestForOps = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) { Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json } else { $null }
 
+# Start-Fleet runs this before it takes the launch lock. It prints one JSON line: Result is launch or cancel. Without
+# -Select, a manifest that cannot be read lets the launch go on, so that the launch reports the real error.
+if ($SelectLaunch) {
+    try {
+        if ($null -eq $manifestForOps) { throw "The Fleet manifest is missing: $manifestPath" }
+        $interactive = if ($LaunchSelector) { $true } else { Test-FleetInteractiveSession }
+        $decision = Invoke-FleetLaunchSelection $manifestForOps $InstallRoot $Profile ([bool]$Select) $interactive $LaunchSelector
+    } catch {
+        if ($Select) { throw }
+        $decision = [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'unavailable'; Message = $_.Exception.Message }
+    }
+    $decision | ConvertTo-Json -Compress
+    exit 0
+}
+
 if ($NewWorktree) {
     $repo = if ([string]::IsNullOrWhiteSpace($Repository)) { (Get-Location).Path } else { $Repository }
     $created = New-FleetWorktree -Repository $repo -Path $NewWorktree -BaseRef $BaseRef -Branch $Branch -Lock:$Lock -Manifest $manifestForOps -AllowWorktreeInclude:$AllowWorktreeInclude
@@ -174,7 +193,18 @@ function Format-FleetStatusWatchText($Snapshot, [string]$ProfileName) {
     if ($Snapshot.ProviderSessions -and $Snapshot.ProviderSessions.Claude -and $Snapshot.ProviderSessions.Claude.State -eq 'observed') {
         $lines.Add("Claude sessions: $(@($Snapshot.ProviderSessions.Claude.Sessions).Count)")
     }
+    foreach ($line in @(Format-FleetLaunchStatusLines $Snapshot.Launch)) { $lines.Add($line) }
     $lines -join [Environment]::NewLine
+}
+
+function Format-FleetLaunchStatusLines($Launch) {
+    if ($null -eq $Launch) { return @() }
+    $skipped = if (@($Launch.SkippedJobs).Count -gt 0) { "; skipped: $(@($Launch.SkippedJobs) -join ', ')" } else { '' }
+    $selected = if (@($Launch.SelectedJobs).Count -gt 0) { @($Launch.SelectedJobs) -join ', ' } else { 'no jobs' }
+    $remember = if ($Launch.DontAskAgain) { ', remembered' } else { '' }
+    $ollama = $Launch.Services.Ollama
+    $address = if ($ollama.Host) { " ($($ollama.Host))" } else { '' }
+    @("Launch selection ($($Launch.Selection)$remember): $selected$skipped", "ollama serve: $($ollama.State)$address")
 }
 
 if ($Status) {
@@ -222,6 +252,7 @@ if ($Status) {
         if ($snapshot.ProviderSessions -and $snapshot.ProviderSessions.Claude -and $snapshot.ProviderSessions.Claude.State -eq 'observed') {
             Write-Output "Claude sessions: $(@($snapshot.ProviderSessions.Claude.Sessions).Count)"
         }
+        foreach ($line in @(Format-FleetLaunchStatusLines $snapshot.Launch)) { Write-Output $line }
     }
     exit $snapshot.ExitCode
 }
@@ -231,8 +262,33 @@ if ($PrintPlan) {
     exit 0
 }
 
-$outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile
+# A full launch opens the jobs of the saved launch selection and starts the services that it selects. -Job,
+# -ResetPending and -Arrange act on jobs only.
+$launchSelection = if (-not $Job -and -not $ResetPending -and -not $Arrange) { Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile } else { $null }
+# Assigned directly: an if expression would turn an empty selection into $null, which means every job.
+$selectedIds = $null
+if ($launchSelection) { $selectedIds = [string[]]@($launchSelection.SelectedJobs) }
+$outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile -SelectedIds $selectedIds
+$ollamaNotice = ''
+if ($launchSelection) {
+    # After the windows, so that a missing or slow server never holds them back.
+    $ollama = if ($launchSelection.Ollama) { Start-FleetOllamaServer $manifest } else { Get-FleetOllamaState $manifest $false }
+    $outcome | Add-Member -NotePropertyName Launch -NotePropertyValue (New-FleetLaunchReport $launchSelection $ollama)
+    if ($ollama.State -ceq 'unavailable') { $ollamaNotice = "Agent Fleet could not start ollama serve. $($ollama.Message)" }
+}
 $outcome | ConvertTo-Json -Depth 8
+if ($ollamaNotice -and $outcome.Result -notin @('partial', 'error')) {
+    if ($Quiet) {
+        try {
+            $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ollamaNotice))
+            $popup = "`$null = (New-Object -ComObject WScript.Shell).Popup([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$text')), 30, 'Agent Fleet', 48)"
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popup))
+            Start-Process -FilePath $manifest.PowerShell -ArgumentList "-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand $encoded" -WindowStyle Hidden
+        } catch { }
+    } else {
+        Write-Warning $ollamaNotice
+    }
+}
 if ($outcome.Result -in @('partial', 'error')) {
     try {
         $notifyScript = Join-Path $InstallRoot 'notifications/FleetNotify.ps1'

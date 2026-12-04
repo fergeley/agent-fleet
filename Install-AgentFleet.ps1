@@ -189,6 +189,9 @@ if ($Init) {
     foreach ($clientName in $clientNames) {
         $generated[$clientName] = $detectedClients[$clientName]
     }
+    # The optional headless ollama serve of the launch selector. Only the path is recorded, never a key or a token.
+    $detectedOllama = Find-FleetOllamaExecutable ([pscustomobject]@{})
+    if ($detectedOllama.Path) { $generated['Ollama'] = $detectedOllama.Path }
     $generated['Jobs'] = $initJobs.ToArray()
     $manifestText = $generated | ConvertTo-Json -Depth 6
 } elseif ($ImportManifest) {
@@ -205,7 +208,7 @@ if ($Init) {
             $clean[$clientName] = [string]$imported.$clientName
         }
     }
-    foreach ($optField in @('TabColors', 'WorktreeCopyFiles', 'AllowWorktreeInclude')) {
+    foreach ($optField in @('TabColors', 'WorktreeCopyFiles', 'AllowWorktreeInclude', 'Ollama', 'OllamaEnv')) {
         if ($imported.PSObject.Properties.Match($optField).Count -gt 0 -and $null -ne $imported.$optField) {
             $clean[$optField] = $imported.$optField
         }
@@ -226,6 +229,11 @@ if ($manifest.PSObject.Properties.Match('DefaultMode').Count -gt 0 -and $manifes
     throw 'Agent Fleet 2.0 supports DefaultMode "Jobs" only.'
 }
 [void](Get-FleetJobsLayout $manifest)
+if ($manifest.PSObject.Properties.Match('Ollama').Count -gt 0 -and $null -ne $manifest.Ollama) {
+    $ollamaProblem = Get-FleetOllamaPathProblem $manifest.Ollama
+    if ($ollamaProblem) { throw $ollamaProblem }
+}
+[void](Get-FleetOllamaEnv $manifest)
 $jobs = @(Get-FleetJobDefinitions $manifest)
 if ($manifest.PowerShell -cmatch '[^\x00-\x7F]') { throw 'The PowerShell path must use ASCII characters only, because the command files are ASCII.' }
 if ($manifest.PowerShell.Contains('%')) { throw 'The PowerShell path must not contain a percent sign, because cmd expands it in the command files.' }

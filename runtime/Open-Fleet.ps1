@@ -75,18 +75,25 @@ if (-not $PrintPlan) {
     throw 'Open-Fleet.ps1 supports -PrintPlan or pane execution; launch via Fleet.ps1 or Start-Fleet.ps1.'
 }
 
+. (Join-Path $PSScriptRoot 'FleetJobs.ps1')
 $layout = Get-FleetJobsLayout $manifest
 $openFleetPath = $PSCommandPath
-$planned = @(Get-FleetJobs $manifest $InstallRoot $openFleetPath $Job $Profile)
+# A plan without -Job shows the saved launch selection, as a launch would apply it.
+$launchSelection = if (-not $Job) { Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile } else { $null }
+$planIds = $null
+if ($launchSelection) { $planIds = [string[]]@($launchSelection.SelectedJobs) }
+$launch = if ($launchSelection) { New-FleetLaunchReport $launchSelection (Get-FleetOllamaState $manifest $launchSelection.Ollama) } else { $null }
+$planned = if ($null -ne $planIds -and $planIds.Count -eq 0) { @() } else { @(Get-FleetJobs $manifest $InstallRoot $openFleetPath $Job $Profile $planIds) }
 $tabColors = Get-FleetTabColors $manifest
 $lockHash = Get-FleetLaunchLockHash $InstallRoot $Profile
 if ($layout -ceq 'SingleWindow' -and -not $Job) {
-    $single = New-FleetSingleWindowPlan $manifest.PowerShell $openFleetPath $InstallRoot $lockHash $planned[0].WindowNonce $planned $tabColors $Profile
+    $singleWindows = if (@($planned).Count -gt 0) { @(New-FleetSingleWindowPlan $manifest.PowerShell $openFleetPath $InstallRoot $lockHash $planned[0].WindowNonce $planned $tabColors $Profile) } else { @() }
     [pscustomobject]@{
         Mode = 'Jobs'
         Layout = 'SingleWindow'
         Profile = if ($Profile) { $Profile } else { $null }
-        Windows = @($single)
+        Windows = @($singleWindows)
+        Launch = $launch
     } | ConvertTo-Json -Depth 9
 } else {
     $windows = foreach ($jobPlan in $planned) {
@@ -108,5 +115,6 @@ if ($layout -ceq 'SingleWindow' -and -not $Job) {
         Layout = $layout
         Profile = if ($Profile) { $Profile } else { $null }
         Windows = @($windows)
+        Launch = $launch
     } | ConvertTo-Json -Depth 9
 }

@@ -282,12 +282,17 @@ function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [str
     }
 
     $claudeExe = if (Test-FleetProperty $manifest 'Claude') { [string]$manifest.Claude } else { '' }
+    $launchSelection = Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile
+    if ($launchSelection.Problem) {
+        Add-FleetStatusDiagnostic $diagnostics 'launch-preferences-invalid' "$($launchSelection.Problem) A launch uses every job until the selector saves a new choice." (Get-FleetLaunchPreferencesPath $InstallRoot $Profile)
+    }
     [pscustomobject]@{
         Jobs = $rows.ToArray()
         UnconfiguredBindings = $extras.ToArray()
         ProviderSessions = [pscustomobject]@{
             Claude = Get-FleetClaudeSessions $claudeExe
         }
+        Launch = New-FleetLaunchReport $launchSelection (Get-FleetOllamaState $manifest $launchSelection.Ollama)
         Diagnostics = $diagnostics.ToArray()
     }
 }
@@ -316,6 +321,7 @@ function Get-FleetLifecycleStatus([string]$InstallRoot, [string]$LockHash, [stri
                 Jobs = $collection.Jobs
                 UnconfiguredBindings = $collection.UnconfiguredBindings
                 ProviderSessions = $collection.ProviderSessions
+                Launch = $collection.Launch
                 Diagnostics = $diagList.ToArray()
                 ExitCode = if ($hasErrors) { 1 } else { 0 }
             }
@@ -535,8 +541,10 @@ function Resolve-FleetPendingWindow($Evidence, [string]$StateDirectory, [string]
     return [long]$matches[0]
 }
 
+# $SelectedIds limits a full launch to the jobs of the launch selection; $null opens every job. -Job, -ResetPending and
+# -Arrange ignore it.
 function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [bool]$Arrange,
-    [string]$StateDirectory, [string]$LockHash, [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '') {
+    [string]$StateDirectory, [string]$LockHash, [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '', [string[]]$SelectedIds = $null) {
     $retainedPending = $ResetPending -and $JobId -cmatch '^[a-z][a-z0-9-]{0,31}$' -and (Test-Path -LiteralPath (Get-FleetJobStatePath $StateDirectory $JobId 'pending') -PathType Leaf)
     $ids = @(try { Get-FleetJobIds $Manifest } catch { if (-not $retainedPending) { throw } })
     if ($JobId -and $JobId -cnotin $ids -and -not $retainedPending) { throw "The Jobs ID is not configured: $JobId" }
@@ -544,12 +552,20 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     if ($Arrange -and $JobId) { throw '-Arrange applies to the configured Jobs layout; omit -Job.' }
     if ($Arrange -and $ResetPending) { throw '-Arrange cannot be combined with -ResetPending.' }
     $selectedIds = if ($JobId) { @($JobId) } else { $ids }
+    $useSelection = $null -ne $SelectedIds -and -not $JobId -and -not $ResetPending -and -not $Arrange
+    if ($useSelection) { $selectedIds = @($ids | Where-Object { $_ -cin $SelectedIds }) }
     $results = [Collections.Generic.List[object]]::new()
     $byId = @{}
     foreach ($id in $selectedIds) {
         $result = [pscustomobject]@{ Id = $id; Result = 'error'; Message = ''; Notice = $false; Window = $null; FocusGranted = $null; ObservedHead = $null }
         $results.Add($result)
         $byId[$id] = $result
+    }
+    if ($useSelection) {
+        foreach ($id in @($ids | Where-Object { $_ -cnotin $selectedIds })) {
+            $results.Add([pscustomobject]@{ Id = $id; Result = 'skipped'; Message = 'Not selected for this launch. Run agent-fleet -Select to change the selection.'; Notice = $false; Window = $null; FocusGranted = $null; ObservedHead = $null })
+        }
+        if ($selectedIds.Count -eq 0) { return [pscustomobject]@{ Result = 'skipped'; Jobs = $results.ToArray() } }
     }
     [void](Move-FleetEarlierBootPendingMarkers $StateDirectory)
     $bindings = [Collections.Generic.List[object]]::new()
@@ -759,7 +775,9 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     $layout = Get-FleetJobsLayout $Manifest
     $tabColors = Get-FleetTabColors $Manifest
     $openFleetPath = Join-Path $PSScriptRoot 'Open-Fleet.ps1'
-    $allPlanned = @(Get-FleetJobs $Manifest $InstallRoot $openFleetPath '' $Profile)
+    $planIds = $null
+    if ($useSelection) { $planIds = [string[]]$selectedIds }
+    $allPlanned = @(Get-FleetJobs $Manifest $InstallRoot $openFleetPath '' $Profile $planIds)
     $byPlannedId = @{}
     foreach ($p in $allPlanned) { $byPlannedId[$p.Id] = $p }
     $toOpen = @($openIds | ForEach-Object { $byPlannedId[$_] })
@@ -903,4 +921,339 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     }
     $overall = if (@($results | Where-Object { $_.Result -eq 'blocked' }).Count -gt 0) { 'partial' } else { 'launched' }
     [pscustomobject]@{ Result = $overall; Jobs = $results.ToArray() }
+}
+
+function Get-FleetLaunchPreferencesPath([string]$InstallRoot, [string]$Profile = '') {
+    Assert-FleetProfileName $Profile
+    if ([string]::IsNullOrWhiteSpace($Profile)) { return (Join-Path $InstallRoot 'launch-preferences.json') }
+    Join-Path (Join-Path (Join-Path $InstallRoot 'profiles') $Profile) 'launch-preferences.json'
+}
+
+# The saved launch choices, or $null when none are saved. A file that is not valid throws.
+function Read-FleetLaunchPreferences([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $invalid = "The launch preferences are invalid: $Path"
+    $raw = try { Read-FleetSharedText $Path | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { throw $invalid }
+    if ($raw -isnot [Collections.IDictionary] -or $raw['SchemaVersion'] -isnot [long] -or $raw['SchemaVersion'] -ne 1) { throw $invalid }
+    $dontAskAgain = $false
+    if ($raw.Contains('DontAskAgain')) {
+        if ($raw['DontAskAgain'] -isnot [bool]) { throw $invalid }
+        $dontAskAgain = $raw['DontAskAgain']
+    }
+    $jobs = [ordered]@{}
+    if ($raw.Contains('Jobs') -and $null -ne $raw['Jobs']) {
+        if ($raw['Jobs'] -isnot [Collections.IDictionary]) { throw $invalid }
+        foreach ($key in @($raw['Jobs'].Keys)) {
+            if ($key -cnotmatch '^[a-z][a-z0-9-]{0,31}$' -or $raw['Jobs'][$key] -isnot [bool]) { throw $invalid }
+            $jobs[$key] = $raw['Jobs'][$key]
+        }
+    }
+    $ollama = $false
+    if ($raw.Contains('Services') -and $null -ne $raw['Services']) {
+        if ($raw['Services'] -isnot [Collections.IDictionary]) { throw $invalid }
+        if ($raw['Services'].Contains('Ollama')) {
+            if ($raw['Services']['Ollama'] -isnot [bool]) { throw $invalid }
+            $ollama = $raw['Services']['Ollama']
+        }
+    }
+    [pscustomobject]@{ DontAskAgain = $dontAskAgain; Jobs = $jobs; Ollama = $ollama }
+}
+
+function Write-FleetLaunchPreferences([string]$Path, $Preferences) {
+    $jobs = [ordered]@{}
+    foreach ($key in @($Preferences.Jobs.Keys)) { $jobs[[string]$key] = [bool]$Preferences.Jobs[$key] }
+    Write-FleetJobState $Path ([ordered]@{
+        SchemaVersion = 1
+        DontAskAgain = [bool]$Preferences.DontAskAgain
+        Jobs = $jobs
+        Services = [ordered]@{ Ollama = [bool]$Preferences.Ollama }
+        SavedAtUtc = [DateTime]::UtcNow.ToString('o')
+    })
+}
+
+# The jobs and services that a full launch starts. A job that the preferences do not name, such as a job added to the
+# manifest after the last choice, is selected.
+function Get-FleetLaunchSelection($Manifest, $Preferences) {
+    $selected = [Collections.Generic.List[string]]::new()
+    $skipped = [Collections.Generic.List[string]]::new()
+    foreach ($id in @(Get-FleetJobIds $Manifest)) {
+        if ($null -ne $Preferences -and $Preferences.Jobs.Contains($id) -and -not $Preferences.Jobs[$id]) { $skipped.Add($id) }
+        else { $selected.Add($id) }
+    }
+    [pscustomobject]@{
+        Selection = if ($null -ne $Preferences) { 'saved' } else { 'default' }
+        DontAskAgain = ($null -ne $Preferences -and [bool]$Preferences.DontAskAgain)
+        SelectedJobs = $selected.ToArray()
+        SkippedJobs = $skipped.ToArray()
+        Ollama = ($null -ne $Preferences -and [bool]$Preferences.Ollama)
+    }
+}
+
+# The saved selection of an installation or profile. A preferences file that cannot be read counts as no choice,
+# and Problem says why.
+function Get-FleetSavedLaunchSelection($Manifest, [string]$InstallRoot, [string]$Profile = '') {
+    $problem = ''
+    $preferences = try { Read-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) } catch { $problem = $_.Exception.Message; $null }
+    $selection = Get-FleetLaunchSelection $Manifest $preferences
+    $selection | Add-Member -NotePropertyName Problem -NotePropertyValue $problem
+    $selection
+}
+
+# False for a service, a CI run, a shell started with -NonInteractive or one whose input is redirected, such as an
+# agent's shell. The launch selector shows its window only in an interactive session.
+function Test-FleetInteractiveSession {
+    if (-not [Environment]::UserInteractive) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace($env:CI) -and $env:CI -notin @('0', 'false')) { return $false }
+    foreach ($argument in @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)) {
+        if ($argument -match '^[-/]noni') { return $false }
+        # The arguments after the script or command belong to it, not to pwsh.
+        if ($argument -match '^[-/](f|file|c|command|ec|e|encodedcommand)$') { break }
+    }
+    try { if ([Console]::IsInputRedirected) { return $false } } catch { }
+    $true
+}
+
+function New-FleetLaunchSelectorModel($Manifest, $Selection, [string]$Profile = '') {
+    $ollama = Find-FleetOllamaExecutable $Manifest
+    $jobs = foreach ($entry in @($Manifest.Jobs)) {
+        [pscustomobject]@{
+            Id = [string]$entry.Id
+            Client = [string]$entry.Client
+            Tab = if ((Test-FleetProperty $entry 'Tab') -and $entry.Tab -is [string] -and $entry.Tab.Trim()) { $entry.Tab.Trim() } else { 'fleet' }
+            Checked = ([string]$entry.Id -cin $Selection.SelectedJobs)
+        }
+    }
+    [pscustomobject]@{
+        Title = if ($Profile) { "Agent Fleet ($Profile)" } else { 'Agent Fleet' }
+        Jobs = @($jobs)
+        Ollama = [pscustomobject]@{
+            Available = ($null -ne $ollama.Path)
+            Checked = ([bool]$Selection.Ollama -and $null -ne $ollama.Path)
+            Path = $ollama.Path
+            Note = $ollama.Note
+        }
+        DontAskAgain = [bool]$Selection.DontAskAgain
+    }
+}
+
+# Asks what a full launch starts, when it should ask, and saves the answer. Start-Fleet runs it before it takes the
+# launch lock, so other Fleet commands do not wait for the person. $Selector receives the model and returns $null to
+# cancel, or an object with Jobs (job ID to bool), Ollama and DontAskAgain. Without one, the Windows dialog asks.
+function Invoke-FleetLaunchSelection($Manifest, [string]$InstallRoot, [string]$Profile = '', [bool]$ForceSelect = $false,
+    [bool]$Interactive = $true, [scriptblock]$Selector = $null) {
+    $saved = Get-FleetSavedLaunchSelection $Manifest $InstallRoot $Profile
+    if (-not $ForceSelect -and $saved.DontAskAgain) {
+        return [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'remembered' }
+    }
+    if (-not $Interactive) {
+        if ($ForceSelect) { throw '-Select needs an interactive desktop session.' }
+        return [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'non-interactive' }
+    }
+    $model = New-FleetLaunchSelectorModel $Manifest $saved $Profile
+    $choice = if ($Selector) { & $Selector $model } else { Show-FleetLaunchSelector $model }
+    if ($null -eq $choice) { return [pscustomobject]@{ Result = 'cancel'; Prompted = $true; Reason = 'cancelled' } }
+    $jobs = [ordered]@{}
+    foreach ($job in $model.Jobs) {
+        $jobs[$job.Id] = (Test-FleetProperty $choice.Jobs $job.Id) -and [bool]$choice.Jobs.($job.Id)
+    }
+    Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) ([pscustomobject]@{
+        DontAskAgain = [bool]$choice.DontAskAgain
+        Jobs = $jobs
+        Ollama = ([bool]$choice.Ollama -and $model.Ollama.Available)
+    })
+    [pscustomobject]@{ Result = 'launch'; Prompted = $true; Reason = 'selected' }
+}
+
+# The launch selector window. Returns $null when the person cancels.
+function Show-FleetLaunchSelector($Model) {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    [Windows.Forms.Application]::EnableVisualStyles()
+    $grow = [Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $form = [Windows.Forms.Form]::new()
+    try {
+        $form.Text = $Model.Title
+        $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
+        $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+        # A Startup launch has no window of its own, so the dialog must come to the front by itself.
+        $form.TopMost = $true
+        $form.AutoScaleMode = [Windows.Forms.AutoScaleMode]::Dpi
+        $form.Font = [Drawing.SystemFonts]::MessageBoxFont
+        $form.AutoSize = $true
+        $form.AutoSizeMode = $grow
+        $form.Padding = [Windows.Forms.Padding]::new(12)
+
+        $panel = [Windows.Forms.FlowLayoutPanel]@{ FlowDirection = 'TopDown'; WrapContents = $false; AutoSize = $true; AutoSizeMode = $grow }
+        $form.Controls.Add($panel)
+        $panel.Controls.Add([Windows.Forms.Label]@{ Text = 'Choose what Agent Fleet starts.'; AutoSize = $true; Margin = [Windows.Forms.Padding]::new(3, 0, 3, 8) })
+
+        $jobsGroup = [Windows.Forms.GroupBox]@{ Text = 'Jobs'; AutoSize = $true; AutoSizeMode = $grow; Padding = [Windows.Forms.Padding]::new(8) }
+        $jobsPanel = [Windows.Forms.FlowLayoutPanel]@{ FlowDirection = 'TopDown'; WrapContents = $false; AutoSize = $true; AutoSizeMode = $grow; Dock = 'Fill' }
+        $jobBoxes = [Collections.Generic.List[Windows.Forms.CheckBox]]::new()
+        foreach ($job in $Model.Jobs) {
+            $text = "$($job.Id) ($($job.Client))"
+            if ($job.Tab -cne 'fleet') { $text += ", tab $($job.Tab)" }
+            $box = [Windows.Forms.CheckBox]@{ Text = $text; AutoSize = $true; Checked = [bool]$job.Checked; Tag = $job.Id }
+            $jobsPanel.Controls.Add($box)
+            $jobBoxes.Add($box)
+        }
+        $jobsGroup.Controls.Add($jobsPanel)
+        $panel.Controls.Add($jobsGroup)
+
+        $servicesGroup = [Windows.Forms.GroupBox]@{ Text = 'Background services'; AutoSize = $true; AutoSizeMode = $grow; Padding = [Windows.Forms.Padding]::new(8) }
+        $servicesPanel = [Windows.Forms.FlowLayoutPanel]@{ FlowDirection = 'TopDown'; WrapContents = $false; AutoSize = $true; AutoSizeMode = $grow; Dock = 'Fill' }
+        $ollamaBox = [Windows.Forms.CheckBox]@{ Text = 'Start headless ollama serve'; AutoSize = $true; Checked = [bool]$Model.Ollama.Checked; Enabled = [bool]$Model.Ollama.Available }
+        $servicesPanel.Controls.Add($ollamaBox)
+        if (-not $Model.Ollama.Available) {
+            $servicesPanel.Controls.Add([Windows.Forms.Label]@{
+                Text = $Model.Ollama.Note; AutoSize = $true; MaximumSize = [Drawing.Size]::new(360, 0)
+                ForeColor = [Drawing.SystemColors]::GrayText; Margin = [Windows.Forms.Padding]::new(20, 0, 3, 3)
+            })
+        }
+        $servicesGroup.Controls.Add($servicesPanel)
+        $panel.Controls.Add($servicesGroup)
+        $groupWidth = [Math]::Max($jobsGroup.PreferredSize.Width, $servicesGroup.PreferredSize.Width)
+        foreach ($group in @($jobsGroup, $servicesGroup)) { $group.MinimumSize = [Drawing.Size]::new($groupWidth, 0) }
+
+        $dontAsk = [Windows.Forms.CheckBox]@{ Text = 'Do not ask again (remember my choices)'; AutoSize = $true; Checked = [bool]$Model.DontAskAgain; Margin = [Windows.Forms.Padding]::new(3, 8, 3, 0) }
+        $panel.Controls.Add($dontAsk)
+        $panel.Controls.Add([Windows.Forms.Label]@{ Text = 'Run agent-fleet -Select to show this window again.'; AutoSize = $true; ForeColor = [Drawing.SystemColors]::GrayText; Margin = [Windows.Forms.Padding]::new(20, 0, 3, 8) })
+
+        $buttons = [Windows.Forms.FlowLayoutPanel]@{ FlowDirection = 'LeftToRight'; WrapContents = $false; AutoSize = $true; AutoSizeMode = $grow; Anchor = 'Right' }
+        $launch = [Windows.Forms.Button]@{ Text = 'Launch'; DialogResult = 'OK'; AutoSize = $true; MinimumSize = [Drawing.Size]::new(88, 0) }
+        $cancel = [Windows.Forms.Button]@{ Text = 'Cancel'; DialogResult = 'Cancel'; AutoSize = $true; MinimumSize = [Drawing.Size]::new(88, 0) }
+        $buttons.Controls.Add($launch)
+        $buttons.Controls.Add($cancel)
+        $panel.Controls.Add($buttons)
+        $form.AcceptButton = $launch
+        $form.CancelButton = $cancel
+
+        # Launch needs at least one job or service.
+        $refresh = { $launch.Enabled = (@($jobBoxes | Where-Object Checked).Count -gt 0) -or ($ollamaBox.Enabled -and $ollamaBox.Checked) }.GetNewClosure()
+        foreach ($box in $jobBoxes) { $box.Add_CheckedChanged($refresh) }
+        $ollamaBox.Add_CheckedChanged($refresh)
+        & $refresh
+        $form.Add_Shown({ $this.Activate() })
+
+        if ($form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return $null }
+        $jobs = [ordered]@{}
+        foreach ($box in $jobBoxes) { $jobs[[string]$box.Tag] = $box.Checked }
+        [pscustomobject]@{ Jobs = $jobs; Ollama = ($ollamaBox.Enabled -and $ollamaBox.Checked); DontAskAgain = $dontAsk.Checked }
+    } finally {
+        $form.Dispose()
+    }
+}
+
+function Test-FleetTcpListening([string]$HostName, [int]$Port, [int]$TimeoutMilliseconds = 500) {
+    $client = [Net.Sockets.TcpClient]::new()
+    try {
+        $connect = $client.ConnectAsync($HostName, $Port)
+        if (-not $connect.Wait($TimeoutMilliseconds)) { return $false }
+        $client.Connected
+    } catch { $false } finally { $client.Dispose() }
+}
+
+function Get-FleetOllamaPlan($Manifest) {
+    $environment = Get-FleetOllamaEnv $Manifest
+    $hostValue = if ($environment.Contains('OLLAMA_HOST')) { $environment['OLLAMA_HOST'] } else { [Environment]::GetEnvironmentVariable('OLLAMA_HOST') }
+    [pscustomobject]@{ Executable = Find-FleetOllamaExecutable $Manifest; Env = $environment; Endpoint = Get-FleetOllamaEndpoint $hostValue }
+}
+
+# What a launch would find for ollama serve, without starting it: disabled, already-running, not-running or unavailable.
+function Get-FleetOllamaState($Manifest, [bool]$Selected) {
+    $result = [ordered]@{ Selected = $Selected; State = 'unavailable'; Host = $null; Listening = $false; Executable = $null; Pid = $null; Message = '' }
+    try {
+        $plan = Get-FleetOllamaPlan $Manifest
+        $result.Host = $plan.Endpoint.Display
+        $result.Executable = $plan.Executable.Path
+        $result.Listening = Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port
+        if (-not $Selected) {
+            $result.State = 'disabled'
+            $result.Message = 'ollama serve is not selected.'
+        } elseif ($result.Listening) {
+            $result.State = 'already-running'
+            $result.Message = "A server listens on $($plan.Endpoint.Display)."
+        } elseif (-not $plan.Executable.Path) {
+            $result.Message = $plan.Executable.Note
+        } else {
+            $result.State = 'not-running'
+            $result.Message = "Nothing listens on $($plan.Endpoint.Display). A launch starts ollama serve."
+        }
+    } catch {
+        $result.State = if ($Selected) { 'unavailable' } else { 'disabled' }
+        $result.Message = $_.Exception.Message
+    }
+    [pscustomobject]$result
+}
+
+# Starts ollama serve without a window when nothing listens on its address yet, then waits a few seconds for it to
+# listen. It never throws and never stops a server: the result says what happened.
+function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 5000) {
+    $result = [ordered]@{ Selected = $true; State = 'unavailable'; Host = $null; Listening = $false; Executable = $null; Pid = $null; Message = '' }
+    try {
+        $plan = Get-FleetOllamaPlan $Manifest
+        $address = $plan.Endpoint.Display
+        $result.Host = $address
+        $result.Executable = $plan.Executable.Path
+        if (Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port) {
+            $result.State = 'already-running'
+            $result.Listening = $true
+            $result.Message = "A server already listens on $address. Fleet did not start another."
+            return [pscustomobject]$result
+        }
+        if (-not $plan.Executable.Path) {
+            $result.Message = $plan.Executable.Note
+            return [pscustomobject]$result
+        }
+        $saved = [ordered]@{}
+        foreach ($name in @($plan.Env.Keys)) {
+            $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            [Environment]::SetEnvironmentVariable($name, $plan.Env[$name], 'Process')
+        }
+        try {
+            # Start-Process without redirection uses ShellExecute: the server gets its own hidden console, holds none of
+            # the handles of this shell, and keeps running when this window closes. Its folder is the working
+            # directory, so it never holds a worktree open.
+            $process = Start-Process -FilePath $plan.Executable.Path -ArgumentList 'serve' -WindowStyle Hidden -PassThru -WorkingDirectory ([IO.Path]::GetDirectoryName($plan.Executable.Path))
+        } finally {
+            foreach ($entry in $saved.GetEnumerator()) { [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process') }
+        }
+        $result.Pid = $process.Id
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            if (Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port 250) {
+                $result.State = 'started'
+                $result.Listening = $true
+                $result.Message = "Started ollama serve on $address."
+                break
+            }
+            if ($process.HasExited) {
+                $code = try { $process.ExitCode } catch { 'unknown' }
+                $result.Message = "ollama serve exited with code $code before it listened on $address."
+                break
+            }
+            if ($clock.ElapsedMilliseconds -ge $ReadyTimeoutMilliseconds) {
+                $result.State = 'started'
+                $result.Message = "Started ollama serve, but it did not listen on $address within $([int]($ReadyTimeoutMilliseconds / 1000)) seconds."
+                break
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    } catch {
+        $result.State = 'unavailable'
+        $result.Message = "ollama serve could not start: $($_.Exception.Message)"
+    }
+    [pscustomobject]$result
+}
+
+# The Launch section of a plan, a status or a launch result.
+function New-FleetLaunchReport($Selection, $Ollama) {
+    [pscustomobject]@{
+        Selection = $Selection.Selection
+        DontAskAgain = [bool]$Selection.DontAskAgain
+        SelectedJobs = @($Selection.SelectedJobs)
+        SkippedJobs = @($Selection.SkippedJobs)
+        Services = [pscustomobject]@{ Ollama = $Ollama }
+    }
 }

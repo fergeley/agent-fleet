@@ -253,7 +253,7 @@ function Parse-FleetJobTab($Entry, [string]$Id) {
     return $tab
 }
 
-function Get-FleetJobDefinitions($Manifest, [string]$JobId = '') {
+function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$SelectedIds = $null) {
     $ids = @(Get-FleetJobIds $Manifest)
     $entries = @($Manifest.Jobs)
     if ($JobId -and $JobId -cnotin $ids) { throw "The Jobs ID is not configured: $JobId" }
@@ -277,6 +277,8 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '') {
     $selected = [Collections.Generic.List[object]]::new()
     foreach ($entry in $entries) {
         if ($JobId -and $entry.Id -cne $JobId) { continue }
+        # A job that the launch selection skips is not checked, so a missing client of that job does not block the others.
+        if ($null -ne $SelectedIds -and $entry.Id -cnotin $SelectedIds) { continue }
         if ($entry.Client -isnot [string] -or $entry.Client -cnotin @('Codex','Claude','Antigravity','OpenCode')) {
             throw "The Jobs client is unsupported: $($entry.Client)"
         }
@@ -318,6 +320,78 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '') {
         })
     }
     return $resolved.ToArray()
+}
+
+# The optional Ollama path of a manifest must be an absolute ASCII path: the installer writes it into ASCII files,
+# and a quote or a percent sign would change a command line. Returns the reason, or '' when the path is valid.
+function Get-FleetOllamaPathProblem($Path) {
+    if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path)) { return 'The Ollama manifest field must be a path to ollama.exe.' }
+    if ($Path -cmatch '[^\x20-\x7E]') { return 'The Ollama path must use printable ASCII characters only.' }
+    if ($Path.Contains('"') -or $Path.Contains('%')) { return 'The Ollama path cannot contain a double quote or a percent sign.' }
+    try { Assert-FleetAbsolutePath $Path } catch { return $_.Exception.Message }
+    ''
+}
+
+# The OllamaEnv manifest field: an object that maps non-empty names to strings, or nothing.
+function Get-FleetOllamaEnv($Manifest) {
+    $parsed = [ordered]@{}
+    if (-not (Test-FleetProperty $Manifest 'OllamaEnv') -or $null -eq $Manifest.OllamaEnv) { return $parsed }
+    $raw = $Manifest.OllamaEnv
+    if ($raw -is [string] -or $raw -is [Array] -or $raw -is [ValueType]) { throw 'The OllamaEnv manifest field must be an object that maps names to strings.' }
+    $pairs = if ($raw -is [Collections.IDictionary]) { $raw.GetEnumerator() } else { @($raw.PSObject.Properties | ForEach-Object { [Collections.DictionaryEntry]::new($_.Name, $_.Value) }) }
+    foreach ($pair in $pairs) {
+        $name = [string]$pair.Key
+        if ([string]::IsNullOrWhiteSpace($name) -or $name.Contains('=') -or $pair.Value -isnot [string]) {
+            throw 'The OllamaEnv manifest field must map non-empty names to strings.'
+        }
+        $parsed[$name] = $pair.Value
+    }
+    $parsed
+}
+
+# The ollama.exe that Fleet can start: the manifest path when it is set, otherwise the one on PATH or in the default
+# per-user install folder. Path is $null when none is available, and Note says why.
+function Find-FleetOllamaExecutable($Manifest) {
+    if ((Test-FleetProperty $Manifest 'Ollama') -and $null -ne $Manifest.Ollama) {
+        $problem = Get-FleetOllamaPathProblem $Manifest.Ollama
+        if ($problem) { return [pscustomobject]@{ Path = $null; Source = 'manifest'; Note = $problem } }
+        if (-not (Test-Path -LiteralPath $Manifest.Ollama -PathType Leaf)) {
+            return [pscustomobject]@{ Path = $null; Source = 'manifest'; Note = "The configured ollama.exe was not found: $($Manifest.Ollama)" }
+        }
+        return [pscustomobject]@{ Path = [string]$Manifest.Ollama; Source = 'manifest'; Note = '' }
+    }
+    $candidates = [Collections.Generic.List[string]]::new()
+    $command = Get-Command ollama.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command -and $command.Source) { $candidates.Add($command.Source) }
+    if ($env:LOCALAPPDATA) { $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs/Ollama/ollama.exe')) }
+    foreach ($candidate in $candidates) {
+        $full = [IO.Path]::GetFullPath($candidate)
+        if ((Test-Path -LiteralPath $full -PathType Leaf) -and -not (Get-FleetOllamaPathProblem $full)) {
+            return [pscustomobject]@{ Path = $full; Source = 'detected'; Note = '' }
+        }
+    }
+    [pscustomobject]@{ Path = $null; Source = $null; Note = 'ollama.exe was not found. Install Ollama, or set Ollama in manifest.json.' }
+}
+
+# The address that ollama serve listens on, read as Ollama reads OLLAMA_HOST. A wildcard host is probed on loopback.
+function Get-FleetOllamaEndpoint([string]$HostValue) {
+    $value = if ([string]::IsNullOrWhiteSpace($HostValue)) { '127.0.0.1:11434' } else { $HostValue.Trim() }
+    $value = $value -replace '^[A-Za-z][A-Za-z0-9+.-]*://', ''
+    $slash = $value.IndexOf('/')
+    if ($slash -ge 0) { $value = $value.Substring(0, $slash) }
+    $hostName = $value
+    $port = 11434
+    if ($value -match '^\[(?<host>[^\]]*)\](?::(?<port>\d{1,5}))?$') {
+        $hostName = $Matches.host
+        if ($Matches.port) { $port = [int]$Matches.port }
+    } elseif ($value -match '^(?<host>[^:]*):(?<port>\d{1,5})$') {
+        $hostName = $Matches.host
+        $port = [int]$Matches.port
+    }
+    if ($port -lt 1 -or $port -gt 65535) { throw "The OLLAMA_HOST port is invalid: $HostValue" }
+    if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName -in @('0.0.0.0', '::')) { $hostName = '127.0.0.1' }
+    $display = if ($hostName.Contains(':')) { "[$hostName]:$port" } else { "${hostName}:$port" }
+    [pscustomobject]@{ Host = $hostName; Port = $port; Display = $display }
 }
 
 function Get-FleetJobsLayout($Manifest) {
@@ -504,8 +578,8 @@ function New-FleetSingleWindowPlan([string]$PowerShellExecutable, [string]$OpenF
     }
 }
 
-function Get-FleetJobs($Manifest, [string]$InstallRoot = $PSScriptRoot, [string]$OpenFleetPath = (Join-Path $PSScriptRoot 'Open-Fleet.ps1'), [string]$JobId = '', [string]$Profile = '') {
-    $definitions = @(Get-FleetJobDefinitions $Manifest $JobId)
+function Get-FleetJobs($Manifest, [string]$InstallRoot = $PSScriptRoot, [string]$OpenFleetPath = (Join-Path $PSScriptRoot 'Open-Fleet.ps1'), [string]$JobId = '', [string]$Profile = '', [string[]]$SelectedIds = $null) {
+    $definitions = @(Get-FleetJobDefinitions $Manifest $JobId $SelectedIds)
     $layout = Get-FleetJobsLayout $Manifest
     $lockHash = Get-FleetLaunchLockHash $InstallRoot $Profile
     $stateDirectory = Get-FleetStateDirectory $InstallRoot $Profile

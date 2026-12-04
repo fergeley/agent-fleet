@@ -47,7 +47,10 @@ param(
     [switch]$UnmuteNotifications,
     [switch]$ProbeNotifications,
     [string]$ConfigRoot = '',
-    [switch]$IgnoreEnvironment
+    [switch]$IgnoreEnvironment,
+    [switch]$Select,
+    # For tests and other PowerShell callers: replaces the launch selector window. A command line cannot pass it.
+    [scriptblock]$LaunchSelector = $null
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,8 +68,8 @@ if ($Status) {
     try {
         if ($PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $NoUpdate -or $Rollback -or
             $InstallNotifications -or $UninstallNotifications -or $TestNotifications -or $StatusNotifications -or
-            $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications) {
-            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet. It cannot be combined with a notification command.'
+            $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications -or $Select -or $LaunchSelector) {
+            throw '-Status accepts only -Job, -Profile, -Json, -Watch, -IntervalSeconds, -MaxIterations, and -Quiet. It cannot be combined with a notification command or -Select.'
         }
         . (Join-Path $installRoot 'FleetUpdate.ps1')
         $receipt = Get-Content -LiteralPath (Join-Path $installRoot 'installation.json') -Raw | ConvertFrom-Json
@@ -86,9 +89,44 @@ if ($Status) {
     }
 }
 
+# Only a full launch asks what to start. Every targeted or maintenance command skips the launch selector.
+$fullLaunch = -not ($Job -or $PrintPlan -or $ResetPending -or $Arrange -or $AutoUpdate -or $Update -or $UpdateStatus -or $Rollback -or
+    $NewWorktree -or $CleanWorktree -or $OpenTab -or $Dispatch -or $Queue -or
+    $InstallNotifications -or $UninstallNotifications -or $TestNotifications -or $StatusNotifications -or
+    $MuteNotifications -or $UnmuteNotifications -or $ProbeNotifications)
+if (($Select -or $LaunchSelector) -and -not $fullLaunch) {
+    Write-Error '-Select opens the launch selector for a full launch. It cannot be combined with -Job, -PrintPlan, -Arrange, -ResetPending, an update, worktree, dispatch, queue, or notification command.' -ErrorAction Continue
+    exit 2
+}
+
 $notice = $null
 try {
     . (Join-Path $installRoot 'FleetUpdate.ps1')
+    if ($fullLaunch) {
+        # The selector runs before the launch lock: the person can take as long as they like, and -Status, -Dispatch
+        # or -Arrange in another shell do not wait for them. The launch then applies the choice that it saved.
+        $selectorScript = $null
+        try {
+            $preReceipt = Get-Content -LiteralPath (Join-Path $installRoot 'installation.json') -Raw | ConvertFrom-Json
+            if ($preReceipt.InstallRoot -ne $installRoot) { throw 'The Fleet receipt identifies another installation.' }
+            $candidate = Join-Path (Resolve-FleetRuntime $installRoot $preReceipt) 'Fleet.ps1'
+            # A runtime from before 2.4.0, such as one that -Rollback selected, has no selector.
+            if ((Get-Command -Name $candidate -CommandType ExternalScript).Parameters.ContainsKey('SelectLaunch')) { $selectorScript = $candidate }
+        } catch {
+            # The locked launch below reads the receipt and runtime again and reports the failure.
+            if ($Select) { throw }
+        }
+        if ($selectorScript) {
+            $selectArgs = @{ InstallRoot = $installRoot; SelectLaunch = $true }
+            if ($Profile) { $selectArgs.Profile = $Profile }
+            if ($Select) { $selectArgs.Select = $true }
+            if ($LaunchSelector) { $selectArgs.LaunchSelector = $LaunchSelector }
+            $decision = (& $selectorScript @selectArgs | Out-String) | ConvertFrom-Json
+            if ($decision.Result -ceq 'cancel') { exit 0 }
+        } elseif ($Select) {
+            throw 'This Fleet runtime has no launch selector. Run agent-fleet -Update, or install Agent Fleet again.'
+        }
+    }
     $lockHash = Get-FleetEntryLockHash $installRoot $Profile
     $mutex = [Threading.Mutex]::new($false, "Local\AgentFleet.$lockHash.Launch")
     $acquired = $false
