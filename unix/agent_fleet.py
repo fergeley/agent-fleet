@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SUPPORTED_CLIENTS = ("Codex", "Claude", "Antigravity", "OpenCode")
 DEFAULT_CLIENT_ARGS = {
@@ -1340,7 +1340,14 @@ def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, A
     return {"Result": "updated", "Version": rel["Version"], "SourceCommit": head}
 
 
-def launch_tmux(manifest: dict[str, Any], install_root: Path, job_id: str = "", profile: str = "", job_ids: list[str] | None = None) -> int:
+def launch_tmux(
+    manifest: dict[str, Any],
+    install_root: Path,
+    job_id: str = "",
+    profile: str = "",
+    job_ids: list[str] | None = None,
+    before_attach: Callable[[], None] | None = None,
+) -> int:
     if not shutil.which("tmux"):
         raise RuntimeError("Agent Fleet on macOS/Linux requires tmux on PATH.")
     plan = build_launch_plan(manifest, install_root, job_id=job_id, profile=profile, job_ids=job_ids)
@@ -1349,6 +1356,9 @@ def launch_tmux(manifest: dict[str, Any], install_root: Path, job_id: str = "", 
         if not tmux_has_session(session):
             for cmd in session_plan["TmuxCommands"]:
                 subprocess.run(["tmux", *cmd], check=True)
+    # Attaching blocks until the person detaches, so work that must follow the sessions runs here.
+    if before_attach is not None:
+        before_attach()
     if len(plan["Sessions"]) == 1:
         session = plan["Sessions"][0]["SessionName"]
         if sys.stdout.isatty():
@@ -1439,21 +1449,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "", force_select: bool = False) -> int:
-    outcome = run_launch_selection(manifest, install_root, profile=profile, force_select=force_select)
+    try:
+        outcome = run_launch_selection(manifest, install_root, profile=profile, force_select=force_select)
+    except RuntimeError as exc:
+        if not force_select:
+            raise
+        print(str(exc), file=sys.stderr)
+        return 2
     if outcome["Result"] == "cancel":
         print("Launch cancelled. Nothing was started.")
         return 0
     launch = launch_summary(manifest, install_root, profile=profile)
-    if launch["Services"]["Ollama"]["Selected"]:
+
+    def start_services() -> None:
+        # After the tmux sessions, so that a missing or slow server never holds them back.
+        if not launch["Services"]["Ollama"]["Selected"]:
+            return
         result = start_ollama_server(manifest, resolve_state_dir(install_root, profile))
         if result["State"] == "unavailable":
             print(f"ollama serve unavailable: {result['Message']}", file=sys.stderr)
         else:
             print(f"ollama serve: {result['State']} ({result['Host']})")
+
     if not launch["SelectedJobs"]:
         print("No jobs are selected for this launch. Run agent-fleet --select to change the selection.")
+        start_services()
         return 0
-    return launch_tmux(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"])
+    return launch_tmux(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"], before_attach=start_services)
 
 
 def main(argv: list[str] | None = None) -> int:

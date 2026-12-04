@@ -600,17 +600,24 @@ class LaunchSelectorTests(unittest.TestCase):
         ollama.assert_not_called()
         self.assertFalse(self.prefs_path().exists())
 
-    def test_main_full_launch_applies_the_selection_and_starts_ollama_first(self) -> None:
+    def test_main_full_launch_applies_the_selection_and_starts_ollama_after_the_sessions(self) -> None:
         manifest = self.manifest()
         manifest["Ollama"] = str(self.cli)
         self.save_prefs({"job-1": True, "job-2": False, "job-3": True}, ollama=True, dont_ask=True)
         calls = mock.Mock()
         calls.start.return_value = {"State": "started", "Host": "127.0.0.1:1", "Message": ""}
-        calls.tmux.return_value = 0
+
+        def fake_tmux(*args: object, **kwargs: object) -> int:
+            calls.sessions_created()
+            kwargs["before_attach"]()
+            calls.attached()
+            return 0
+
+        calls.tmux.side_effect = fake_tmux
         with mock.patch.object(af, "start_ollama_server", calls.start), mock.patch.object(af, "launch_tmux", calls.tmux):
             code, out, _ = self.run_main(self.main_args(manifest))
         self.assertEqual(code, 0)
-        self.assertEqual([c[0] for c in calls.mock_calls], ["start", "tmux"])
+        self.assertEqual([c[0] for c in calls.mock_calls], ["tmux", "sessions_created", "start", "attached"])
         self.assertEqual(calls.tmux.call_args.kwargs["job_ids"], ["job-1", "job-3"])
         self.assertIn("ollama serve: started", out)
 
@@ -622,6 +629,33 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("no binary", err)
         calls.tmux.assert_called_once()
+
+    def test_launch_tmux_runs_before_attach_after_creating_sessions(self) -> None:
+        order: list[str] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            order.append("attach" if "attach-session" in cmd or "switch-client" in cmd else "create")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [["new-session", "-d", "-s", "fleet-a"], ["split-window", "-t", "fleet-a"]]}]}
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", return_value=False), \
+                mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(af.sys.stdout, "isatty", return_value=True), \
+                mock.patch.dict(af.os.environ, {"TMUX": ""}):
+            code = af.launch_tmux(self.manifest(), self.install, job_ids=["job-1"], before_attach=lambda: order.append("services"))
+        self.assertEqual(code, 0)
+        self.assertEqual(order, ["create", "create", "services", "attach"])
+
+    def test_main_select_without_a_terminal_exits_2_without_a_traceback(self) -> None:
+        with mock.patch.object(af, "is_interactive_session", return_value=False), \
+                mock.patch.object(af, "launch_tmux") as tmux:
+            code, _, err = self.run_main(self.main_args(self.manifest(), "--select"))
+        self.assertEqual(code, 2)
+        self.assertIn("--select needs an interactive terminal.", err)
+        self.assertNotIn("Traceback", err)
+        tmux.assert_not_called()
 
     def test_main_with_no_selected_jobs_skips_tmux(self) -> None:
         self.save_prefs({"job-1": False, "job-2": False, "job-3": False}, ollama=False, dont_ask=True)
