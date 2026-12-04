@@ -129,7 +129,8 @@ try {
                 $rollbackHint = $false
                 throw $decision.Message
             }
-            # The selector failed before anyone chose, for example without a desktop: the launch uses the saved choice.
+            # The selector threw before anyone chose, for example because WinForms could not load: the launch uses the saved
+            # choice. A session without a desktop does not get here: it answers 'non-interactive'.
             if ($decision.Reason -ceq 'unavailable' -and $decision.Message -and -not $Quiet) {
                 Write-Warning "The launch selector could not run, so Fleet uses the saved choice: $($decision.Message)"
             }

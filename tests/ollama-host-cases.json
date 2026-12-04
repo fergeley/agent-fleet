@@ -1,0 +1,234 @@
+{
+ "_rules": [
+  "Derived from ollama/ollama main envconfig/config.go: Var() = strings.Trim(strings.TrimSpace(v), \"\\\"'\"); Host() = TrimSpace again, bare 'ollama.com' -> ollama.com:443, scheme cut at first '://' (http default 80, https 443, other or none 11434), cut at first '/', net.SplitHostPort; on split error host=127.0.0.1, port=default, then ParseIP(strings.Trim(hostport,'[]')) -> ip.String(), else non-empty hostport is the host; port via strconv.ParseInt(port,10,32): optional sign, ASCII digits only, any leading zeros, int32 overflow or <0 or >65535 -> default.",
+  "TrimSpace is Go unicode.IsSpace: \\t \\n \\v \\f \\r space U+0085 U+00A0 and Unicode White_Space; it does NOT trim U+001C..U+001F (Python str.strip does, so Python must not use bare strip()).",
+  "Fleet probe host: if the host parses as an IP (zone '%...' stripped for this test), use its canonical form (IPv4-mapped IPv6 -> IPv4); an unspecified address (0.0.0.0, ::, any spelling, any zone) -> 127.0.0.1. An empty host (as in ':7') also means every interface -> 127.0.0.1. Otherwise the host text as is.",
+  "Display: '[host]:port' when host contains ':', else 'host:port'.",
+  "Port 0 after parsing: refuse; the message contains 'port 0'. Host for status is still the display 'host:0'."
+ ],
+ "cases": [
+  {
+   "in": null,
+   "host": "127.0.0.1",
+   "port": 11434
+  },
+  {
+   "in": "",
+   "host": "127.0.0.1",
+   "port": 11434
+  },
+  {
+   "in": "\"0.0.0.0:8080\"",
+   "host": "127.0.0.1",
+   "port": 8080
+  },
+  {
+   "in": "'127.0.0.1:9000'",
+   "host": "127.0.0.1",
+   "port": 9000
+  },
+  {
+   "in": " \"h:5\" ",
+   "host": "h",
+   "port": 5
+  },
+  {
+   "in": "\"'h:5'\"",
+   "host": "h",
+   "port": 5
+  },
+  {
+   "in": "\" h:5 \"",
+   "host": "h",
+   "port": 5
+  },
+  {
+   "in": "ollama.com",
+   "host": "ollama.com",
+   "port": 443
+  },
+  {
+   "in": "http://ollama.com",
+   "host": "ollama.com",
+   "port": 80
+  },
+  {
+   "in": "http://host:99/path",
+   "host": "host",
+   "port": 99
+  },
+  {
+   "in": "https://example.test",
+   "host": "example.test",
+   "port": 443
+  },
+  {
+   "in": "http://h:abc",
+   "host": "h",
+   "port": 80
+  },
+  {
+   "in": "https://h:",
+   "host": "h",
+   "port": 443
+  },
+  {
+   "in": "ftp://example.test",
+   "host": "example.test",
+   "port": 11434
+  },
+  {
+   "in": "h:00000000080",
+   "host": "h",
+   "port": 80
+  },
+  {
+   "in": "h:+80",
+   "host": "h",
+   "port": 80
+  },
+  {
+   "in": "h:-1",
+   "host": "h",
+   "port": 11434
+  },
+  {
+   "in": "h:65536",
+   "host": "h",
+   "port": 11434
+  },
+  {
+   "in": "h:2147483648",
+   "host": "h",
+   "port": 11434
+  },
+  {
+   "in_repeat": {
+    "prefix": "h:",
+    "char": "1",
+    "count": 5000,
+    "suffix": ""
+   },
+   "host": "h",
+   "port": 11434
+  },
+  {
+   "in_repeat": {
+    "prefix": "h:",
+    "char": "0",
+    "count": 5000,
+    "suffix": "80"
+   },
+   "host": "h",
+   "port": 80
+  },
+  {
+   "in": "h:80\n/a",
+   "host": "h",
+   "port": 11434
+  },
+  {
+   "in": "h:80\n",
+   "host": "h",
+   "port": 80
+  },
+  {
+   "in": "[a[b]:80",
+   "host": "[a[b]:80",
+   "port": 11434
+  },
+  {
+   "in": "x:8]0",
+   "host": "x:8]0",
+   "port": 11434
+  },
+  {
+   "in": "::ffff:127.0.0.1",
+   "host": "127.0.0.1",
+   "port": 11434
+  },
+  {
+   "in": "[::ffff:127.0.0.1]:5000",
+   "host": "127.0.0.1",
+   "port": 5000
+  },
+  {
+   "in": "[::%1]:8080",
+   "host": "127.0.0.1",
+   "port": 8080
+  },
+  {
+   "in": "[0:0::0]:11434",
+   "host": "127.0.0.1",
+   "port": 11434
+  },
+  {
+   "in": "[::ffff:0.0.0.0]:5",
+   "host": "127.0.0.1",
+   "port": 5
+  },
+  {
+   "in": "[::]:9",
+   "host": "127.0.0.1",
+   "port": 9
+  },
+  {
+   "in": "0.0.0.0",
+   "host": "127.0.0.1",
+   "port": 11434
+  },
+  {
+   "in": ":7",
+   "host": "127.0.0.1",
+   "port": 7
+  },
+  {
+   "in": "0:7",
+   "host": "0",
+   "port": 7
+  },
+  {
+   "in": "[::1]",
+   "host": "::1",
+   "port": 11434
+  },
+  {
+   "in": "[::1]:5",
+   "host": "::1",
+   "port": 5
+  },
+  {
+   "in": "::1",
+   "host": "::1",
+   "port": 11434
+  },
+  {
+   "in": "myhost",
+   "host": "myhost",
+   "port": 11434
+  },
+  {
+   "in": "myhost:",
+   "host": "myhost",
+   "port": 11434
+  },
+  {
+   "in": " localhost:8080 ",
+   "host": "localhost",
+   "port": 8080
+  },
+  {
+   "in": "\u001c127.0.0.1:8080",
+   "host": "\u001c127.0.0.1",
+   "port": 8080
+  },
+  {
+   "in": "h:0",
+   "error": "port 0"
+  },
+  {
+   "in": "\"h:0\"",
+   "error": "port 0"
+  }
+ ]
+}

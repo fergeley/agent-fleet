@@ -253,6 +253,16 @@ function Parse-FleetJobTab($Entry, [string]$Id) {
     return $tab
 }
 
+# The canonical Git directory of a worktree, or $null when the path is not a worktree that git can read.
+function Get-FleetWorktreeGitDirectory($Directory) {
+    if ($Directory -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($Directory)) { return $null }
+    $trimmed = [IO.Path]::TrimEndingDirectorySeparator($Directory)
+    if (-not (Test-Path -LiteralPath $trimmed -PathType Container)) { return $null }
+    $gitDirectory = & git -C $trimmed rev-parse --absolute-git-dir 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($gitDirectory)) { return $null }
+    Get-FleetFinalDirectoryPath ([string]$gitDirectory).Trim()
+}
+
 function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$SelectedIds = $null) {
     $ids = @(Get-FleetJobIds $Manifest)
     $entries = @($Manifest.Jobs)
@@ -304,6 +314,16 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
     $gitDirs = [Collections.Generic.List[string]]::new()
     foreach ($dir in $verified.Worktrees) {
         $gitDirs.Add((Get-FleetFinalDirectoryPath ((& git -C $dir rev-parse --absolute-git-dir).Trim())))
+    }
+    if ($null -ne $SelectedIds) {
+        # A job that the launch selection skips shares no worktree with a selected job either, or two agents could work in one worktree
+        # after the next selection. Only a skipped job whose directory is a worktree counts, so one with a missing directory blocks nothing.
+        $seenGitDirs = [Collections.Generic.HashSet[string]]::new($gitDirs, [StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $entries) {
+            if ($entry.Id -cin $SelectedIds) { continue }
+            $skippedGitDir = Get-FleetWorktreeGitDirectory $entry.Directory
+            if ($skippedGitDir -and -not $seenGitDirs.Add($skippedGitDir)) { throw 'Workers must identify distinct Git worktrees.' }
+        }
     }
     $resolved = [Collections.Generic.List[object]]::new()
     for ($index = 0; $index -lt $selected.Count; $index++) {
@@ -377,43 +397,81 @@ function Find-FleetOllamaExecutable($Manifest) {
     [pscustomobject]@{ Path = $null; Source = $null; Note = $note }
 }
 
-# The address that ollama serve listens on, read as Ollama's envconfig.Host() reads OLLAMA_HOST: http:// and https://
-# change the default port to 80 and 443, and a missing or invalid port is the default port. Fleet adds two rules: a
-# wildcard or empty host is probed on loopback, and port 0 (a random port, which Fleet cannot probe) throws.
-function Get-FleetOllamaEndpoint([string]$HostValue) {
-    $value = if ($null -eq $HostValue) { '' } else { $HostValue.Trim() }
+# What Go's strings.TrimSpace removes: the Unicode White_Space characters. .NET Trim() with no argument also removes
+# U+001C to U+001F, which Go keeps.
+$script:FleetGoSpace = [char[]]@(9, 10, 11, 12, 13, 32, 0x85, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)
+
+function Get-FleetOllamaPortZeroMessage([string]$HostValue) {
+    "OLLAMA_HOST asks for port 0, a random port. Fleet cannot check a server there, so it does not start one: $HostValue"
+}
+
+# The address that ollama serve listens on, read as Ollama's envconfig.Host() reads OLLAMA_HOST (tests/ollama-host-cases.json
+# lists the cases): quotes are trimmed, http:// and https:// change the default port to 80 and 443, bare ollama.com is
+# port 443, and a missing or invalid port is the default port. Fleet adds two rules: a wildcard or empty host is probed
+# on loopback, and port 0 (a random port, which Fleet cannot probe) throws unless -AllowPortZero is set.
+function Get-FleetOllamaEndpoint([string]$HostValue, [switch]$AllowPortZero) {
+    $text = if ($null -eq $HostValue) { '' } else { $HostValue.Trim($script:FleetGoSpace).Trim('"', "'").Trim($script:FleetGoSpace) }
     $defaultPort = 11434
-    $schemeEnd = $value.IndexOf('://')
+    $hostPort = $text
+    $schemeEnd = $text.IndexOf('://', [StringComparison]::Ordinal)
     if ($schemeEnd -ge 0) {
-        $scheme = $value.Substring(0, $schemeEnd)
+        $scheme = $text.Substring(0, $schemeEnd)
+        $hostPort = $text.Substring($schemeEnd + 3)
         if ($scheme -ceq 'http') { $defaultPort = 80 } elseif ($scheme -ceq 'https') { $defaultPort = 443 }
-        $value = $value.Substring($schemeEnd + 3)
+    } elseif ($text -ceq 'ollama.com') {
+        $hostPort = 'ollama.com:443'
     }
-    $slash = $value.IndexOf('/')
-    if ($slash -ge 0) { $value = $value.Substring(0, $slash) }
-    # As Go's net.SplitHostPort: [host]:port, or host:port with one colon. Anything else is a host without a port.
-    $hostName = $value
-    $address = $null
-    if ([Net.IPAddress]::TryParse($value.Trim('[', ']'), [ref]$address)) { $hostName = $value.Trim('[', ']') }
+    $slash = $hostPort.IndexOf([char]'/')
+    if ($slash -ge 0) { $hostPort = $hostPort.Substring(0, $slash) }
+
+    # As Go's net.SplitHostPort. A form that it refuses is a host without a port.
+    $hostName = $null
     $portText = $null
-    if ($value -match '^\[(?<host>[^\]]*)\]:(?<port>[^:]*)$' -or $value -match '^(?<host>[^:\[\]]*):(?<port>[^:]*)$') {
-        $hostName = $Matches.host
-        $portText = $Matches.port
+    $colon = $hostPort.LastIndexOf([char]':')
+    $splits = $colon -ge 0
+    $hostFrom = 0
+    $portFrom = 0
+    if ($splits -and $hostPort.StartsWith([char]'[')) {
+        $close = $hostPort.IndexOf([char]']')
+        if ($close -lt 0 -or $close + 1 -ne $colon) { $splits = $false }
+        else { $hostName = $hostPort.Substring(1, $close - 1); $hostFrom = 1; $portFrom = $close + 1 }
+    } elseif ($splits) {
+        $hostName = $hostPort.Substring(0, $colon)
+        if ($hostName.Contains(':')) { $splits = $false }
     }
+    if ($splits -and ($hostPort.IndexOf([char]'[', $hostFrom) -ge 0 -or $hostPort.IndexOf([char]']', $portFrom) -ge 0)) { $splits = $false }
+    if ($splits) {
+        $portText = $hostPort.Substring($colon + 1)
+    } else {
+        $hostName = '127.0.0.1'
+        $bare = $hostPort.Trim('[', ']')
+        $ip = $null
+        if ($bare.Contains(':') -and $bare -cmatch '^[0-9A-Fa-f:.]+$' -and [Net.IPAddress]::TryParse($bare, [ref]$ip)) { $hostName = $ip.ToString() }
+        elseif ($hostPort) { $hostName = $hostPort }
+    }
+
+    # As strconv.ParseInt(port, 10, 32): ASCII digits with any leading zeros and an optional sign, no trailing white space.
     $port = $defaultPort
-    $parsed = 0L
-    if ($null -ne $portText -and $portText -match '^[+-]?\d{1,10}$' -and [long]::TryParse($portText, [ref]$parsed) -and $parsed -ge 0 -and $parsed -le 65535) {
-        $port = [int]$parsed
+    if ($null -ne $portText -and $portText -cmatch '^(?<sign>[+-]?)(?<digits>[0-9]+)\z') {
+        $digits = $Matches.digits.TrimStart('0')
+        if ($digits.Length -le 5) {
+            $number = if ($digits) { [int]$digits } else { 0 }
+            if ($number -le 65535 -and ($Matches.sign -cne '-' -or $number -eq 0)) { $port = $number }
+        }
     }
-    if ($port -eq 0) { throw "OLLAMA_HOST asks for port 0, a random port. Fleet cannot check a server there, so it does not start one: $HostValue" }
-    # A wildcard host is probed on loopback. Only IPv6 text is parsed here: .NET reads "0" as 0.0.0.0, and Go does not.
-    $wildcard = $hostName -ceq '0.0.0.0'
-    $parsedHost = $null
-    if (-not $wildcard -and $hostName.Contains(':') -and -not $hostName.Contains('%') -and [Net.IPAddress]::TryParse($hostName, [ref]$parsedHost)) {
-        if ($parsedHost.IsIPv4MappedToIPv6) { $parsedHost = $parsedHost.MapToIPv4() }
-        $wildcard = $parsedHost.Equals([Net.IPAddress]::IPv6Any) -or $parsedHost.Equals([Net.IPAddress]::Any)
+    if ($port -eq 0 -and -not $AllowPortZero) { throw (Get-FleetOllamaPortZeroMessage $HostValue) }
+
+    # The host that Fleet probes. A zone ("%1") is cut only for the wildcard test: ollama serve listens everywhere then.
+    if ($hostName.Contains(':') -and $hostName -cmatch '^[0-9A-Fa-f:.]+(%[^%]*)?$') {
+        $zone = $hostName.IndexOf([char]'%')
+        $address = $null
+        if ([Net.IPAddress]::TryParse($(if ($zone -ge 0) { $hostName.Substring(0, $zone) } else { $hostName }), [ref]$address)) {
+            if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+            if ($address.Equals([Net.IPAddress]::IPv6Any) -or $address.Equals([Net.IPAddress]::Any)) { $hostName = '127.0.0.1' }
+            elseif ($zone -lt 0) { $hostName = $address.ToString() }
+        }
     }
-    if ([string]::IsNullOrWhiteSpace($hostName) -or $wildcard) { $hostName = '127.0.0.1' }
+    if ($hostName -ceq '' -or $hostName -ceq '0.0.0.0') { $hostName = '127.0.0.1' }
     $display = if ($hostName.Contains(':')) { "[$hostName]:$port" } else { "${hostName}:$port" }
     [pscustomobject]@{ Host = $hostName; Port = $port; Display = $display }
 }

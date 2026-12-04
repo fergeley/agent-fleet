@@ -784,7 +784,9 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     $area = [FleetWindow]::GetCurrentWorkArea()
     $bootId = Get-FleetBootId
     if ($layout -ceq 'SingleWindow' -and -not $JobId -and $toOpen.Count -gt 0) {
-        $canShareOpen = $existing.Count -eq 0
+        # An open shared window takes no second one, also when it holds only jobs that the selection skips: the new jobs
+        # then open in windows of their own, as they do when the selection grows.
+        $canShareOpen = $existing.Count -eq 0 -and $liveLayoutByHandle.Count -eq 0
         if ($canShareOpen) {
             $plan = New-FleetSingleWindowPlan $Manifest.PowerShell $openFleetPath $InstallRoot $LockHash $toOpen[0].WindowNonce $toOpen $tabColors $Profile
             foreach ($jobPlan in $toOpen) {
@@ -1041,13 +1043,17 @@ function New-FleetLaunchSelectorModel($Manifest, $Selection, [string]$Profile = 
 function Invoke-FleetLaunchSelection($Manifest, [string]$InstallRoot, [string]$Profile = '', [bool]$ForceSelect = $false,
     [bool]$Interactive = $true, [scriptblock]$Selector = $null) {
     $saved = Get-FleetSavedLaunchSelection $Manifest $InstallRoot $Profile
-    if (-not $ForceSelect -and $saved.DontAskAgain) {
+    # The selector enforces one job or service, so a remembered choice that selects none, for example after the manifest
+    # dropped the only selected job, is asked again instead of launching nothing for good.
+    $selectsNothing = @($saved.SelectedJobs).Count -eq 0 -and -not $saved.Ollama
+    if (-not $ForceSelect -and $saved.DontAskAgain -and -not $selectsNothing) {
         return [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'remembered' }
     }
     if (-not $Interactive) {
         if ($ForceSelect) { throw '-Select needs an interactive desktop session.' }
         return [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'non-interactive' }
     }
+    if ($selectsNothing) { $saved.DontAskAgain = $false }
     $model = New-FleetLaunchSelectorModel $Manifest $saved $Profile
     $choice = if ($Selector) { & $Selector $model } else { Show-FleetLaunchSelector $model }
     if ($null -eq $choice) { return [pscustomobject]@{ Result = 'cancel'; Prompted = $true; Reason = 'cancelled' } }
@@ -1151,13 +1157,15 @@ function Show-FleetLaunchSelector($Model) {
 }
 
 # Tries each address of the host, IPv4 first, with its own timeout. localhost resolves to ::1 first, and a refused
-# connect on Windows takes about half a second, so one connect by name misses a server that listens on 127.0.0.1.
+# connect on Windows takes about 2 seconds (the SYN is retried), so each address gets its own limit and one connect
+# by name misses a server that listens on 127.0.0.1 only.
 function Test-FleetTcpListening([string]$HostName, [int]$Port, [int]$TimeoutMilliseconds = 500) {
     # The lookup has the same time limit as a connect, so a slow name server cannot hold the launch lock.
     $addresses = @()
     try {
         $lookup = [Net.Dns]::GetHostAddressesAsync($HostName)
-        if ($lookup.Wait($TimeoutMilliseconds)) { $addresses = @($lookup.Result) }
+        # An IPv6 socket cannot reach the IPv4 server that an IPv4-mapped address names, so connect to the IPv4 form.
+        if ($lookup.Wait($TimeoutMilliseconds)) { $addresses = @($lookup.Result | ForEach-Object { if ($_.IsIPv4MappedToIPv6) { $_.MapToIPv4() } else { $_ } }) }
     } catch { }
     $ordered = @($addresses | Where-Object AddressFamily -eq 'InterNetwork') + @($addresses | Where-Object AddressFamily -ne 'InterNetwork')
     foreach ($address in $ordered) {
@@ -1170,40 +1178,47 @@ function Test-FleetTcpListening([string]$HostName, [int]$Port, [int]$TimeoutMill
     $false
 }
 
+# Everything that a launch needs for ollama serve, without throwing. Problem says why the service cannot work, as an
+# OllamaEnv that is not valid (Endpoint is then $null) or port 0. Executable is always set: its Path is $null when
+# there is no ollama.exe, and its Note says why.
 function Get-FleetOllamaPlan($Manifest) {
-    $environment = Get-FleetOllamaEnv $Manifest
-    $hostValue = if ($environment.Contains('OLLAMA_HOST')) { $environment['OLLAMA_HOST'] } else { [Environment]::GetEnvironmentVariable('OLLAMA_HOST') }
-    [pscustomobject]@{ Executable = Find-FleetOllamaExecutable $Manifest; Env = $environment; Endpoint = Get-FleetOllamaEndpoint $hostValue }
+    $plan = [ordered]@{ Executable = (Find-FleetOllamaExecutable $Manifest); Env = $null; Endpoint = $null; Problem = '' }
+    try {
+        $plan.Env = Get-FleetOllamaEnv $Manifest
+        $hostValue = if ($plan.Env.Contains('OLLAMA_HOST')) { $plan.Env['OLLAMA_HOST'] } else { [Environment]::GetEnvironmentVariable('OLLAMA_HOST') }
+        $plan.Endpoint = Get-FleetOllamaEndpoint $hostValue -AllowPortZero
+        if ($plan.Endpoint.Port -eq 0) { $plan.Problem = Get-FleetOllamaPortZeroMessage $hostValue }
+    } catch {
+        $plan.Problem = $_.Exception.Message
+    }
+    [pscustomobject]$plan
 }
 
 # What a launch would find for ollama serve, without starting it: disabled, already-running, not-running or unavailable.
-# A service that is not selected is not probed, so people who never use Ollama pay nothing; Listening is then $null.
+# A service that is not selected is not probed, so people who never use Ollama pay nothing; Listening is then $null,
+# as it is when the plan has a problem.
 function Get-FleetOllamaState($Manifest, [bool]$Selected) {
-    $result = [ordered]@{ Selected = $Selected; State = 'unavailable'; Host = $null; Listening = $false; Executable = $null; Pid = $null; Message = '' }
-    if (-not $Selected) {
-        $result.State = 'disabled'
-        $result.Listening = $null
-        $result.Message = 'ollama serve is not selected.'
-        try {
-            $plan = Get-FleetOllamaPlan $Manifest
-            $result.Host = $plan.Endpoint.Display
-            $result.Executable = $plan.Executable.Path
-        } catch { }
-        return [pscustomobject]$result
-    }
+    $result = [ordered]@{ Selected = $Selected; State = 'unavailable'; Host = $null; Listening = $null; Executable = $null; Pid = $null; Message = '' }
     try {
         $plan = Get-FleetOllamaPlan $Manifest
-        $result.Host = $plan.Endpoint.Display
+        if ($plan.Endpoint) { $result.Host = $plan.Endpoint.Display }
         $result.Executable = $plan.Executable.Path
-        $result.Listening = Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port
-        if ($result.Listening) {
-            $result.State = 'already-running'
-            $result.Message = "A server listens on $($plan.Endpoint.Display)."
-        } elseif (-not $plan.Executable.Path) {
-            $result.Message = $plan.Executable.Note
+        if (-not $Selected) {
+            $result.State = 'disabled'
+            $result.Message = 'ollama serve is not selected.'
+        } elseif ($plan.Problem) {
+            $result.Message = $plan.Problem
         } else {
-            $result.State = 'not-running'
-            $result.Message = "Nothing listens on $($plan.Endpoint.Display). A launch starts ollama serve."
+            $result.Listening = Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port
+            if ($result.Listening) {
+                $result.State = 'already-running'
+                $result.Message = "A server listens on $($plan.Endpoint.Display)."
+            } elseif (-not $plan.Executable.Path) {
+                $result.Message = $plan.Executable.Note
+            } else {
+                $result.State = 'not-running'
+                $result.Message = "Nothing listens on $($plan.Endpoint.Display). A launch starts ollama serve."
+            }
         }
     } catch {
         $result.State = 'unavailable'
@@ -1218,9 +1233,14 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
     $result = [ordered]@{ Selected = $true; State = 'unavailable'; Host = $null; Listening = $false; Executable = $null; Pid = $null; Message = '' }
     try {
         $plan = Get-FleetOllamaPlan $Manifest
-        $address = $plan.Endpoint.Display
-        $result.Host = $address
+        if ($plan.Endpoint) { $result.Host = $plan.Endpoint.Display }
         $result.Executable = $plan.Executable.Path
+        if ($plan.Problem) {
+            $result.Listening = $null
+            $result.Message = $plan.Problem
+            return [pscustomobject]$result
+        }
+        $address = $plan.Endpoint.Display
         if (Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port) {
             $result.State = 'already-running'
             $result.Listening = $true
@@ -1238,10 +1258,14 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
                 $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
                 [Environment]::SetEnvironmentVariable($name, $plan.Env[$name], 'Process')
             }
-            # Start-Process without redirection uses ShellExecute: the server gets its own hidden console, holds none of
-            # the handles of this shell, and keeps running when this window closes. Its folder is the working
-            # directory, so it never holds a worktree open.
-            $process = Start-Process -FilePath $plan.Executable.Path -ArgumentList 'serve' -WindowStyle Hidden -PassThru -WorkingDirectory ([IO.Path]::GetDirectoryName($plan.Executable.Path))
+            # ShellExecute without redirection: the server gets its own hidden console, holds none of the handles of this
+            # shell, and keeps running when this window closes. Its folder is the working directory, so it never holds a
+            # worktree open. ProcessStartInfo takes the folder literally, where Start-Process reads [x] in it as a wildcard.
+            $startInfo = [Diagnostics.ProcessStartInfo]::new($plan.Executable.Path, 'serve')
+            $startInfo.UseShellExecute = $true
+            $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+            $startInfo.WorkingDirectory = [IO.Path]::GetDirectoryName($plan.Executable.Path)
+            $process = [Diagnostics.Process]::Start($startInfo)
         } finally {
             # [NullString]::Value removes a variable that was not set; a plain $null would set it to an empty string.
             foreach ($entry in $saved.GetEnumerator()) {
@@ -1253,9 +1277,15 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
         $clock = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             if (Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port 250) {
-                $result.State = 'started'
                 $result.Listening = $true
-                $result.Message = "Started ollama serve on $address."
+                if ($process.HasExited) {
+                    # The second server stops at once when the address is in use, so this one answers for another program.
+                    $result.Pid = $null
+                    $result.Message = "Another program listens on $address, and the ollama serve that Fleet started stopped. Fleet started no server."
+                } else {
+                    $result.State = 'started'
+                    $result.Message = "Started ollama serve on $address."
+                }
                 break
             }
             if ($process.HasExited) {
