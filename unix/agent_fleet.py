@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -424,9 +425,17 @@ def write_launch_preferences(path: Path, selection: dict[str, Any]) -> None:
         raise
 
 
+def configured_jobs(manifest: dict[str, Any]) -> list[Any]:
+    """Return the Jobs list. A missing or non-list value gets the manifest validation error, not a TypeError."""
+    raw = manifest.get("Jobs")
+    if not isinstance(raw, list):
+        raise ValueError("Configure 1 to 16 Jobs entries.")
+    return raw
+
+
 def manifest_job_ids(manifest: dict[str, Any]) -> list[str]:
     ids: list[str] = []
-    for entry in manifest.get("Jobs", []) or []:
+    for entry in configured_jobs(manifest):
         if isinstance(entry, dict) and isinstance(entry.get("Id"), str):
             ids.append(entry["Id"])
     return ids
@@ -504,7 +513,7 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
                     ollama_checked = not ollama_checked
                 else:
                     write(f"Ollama cannot be started: {ollama.get('Note') or 'not found'}")
-            elif token.isdigit() and 1 <= int(token) <= len(jobs):
+            elif re.fullmatch(r"[0-9]{1,4}", token) and 1 <= int(token) <= len(jobs):  # ASCII only: isdigit accepts U+00B2, int() does not
                 jid = jobs[int(token) - 1]["Id"]
                 job_checked[jid] = not job_checked[jid]
             else:
@@ -520,9 +529,14 @@ def run_launch_selection(
     interactive: bool | None = None,
     selector: Any = None,
 ) -> dict[str, Any]:
+    configured_jobs(manifest)
     path = launch_preferences_path(install_root, profile)
     prefs = read_launch_preferences_or_none(path)
-    if prefs and prefs.get("DontAskAgain") and not force_select:
+    current = launch_selection(manifest, prefs)
+    remembered = bool(prefs and prefs.get("DontAskAgain")) and not force_select
+    # A remembered choice that now selects nothing (its jobs left the manifest) is not a choice to keep.
+    stale = remembered and not (current["SelectedJobs"] or current["Ollama"])
+    if remembered and not stale:
         return {"Result": "launch", "Prompted": False, "Reason": "remembered"}
     if interactive is None:
         interactive = is_interactive_session()
@@ -530,7 +544,6 @@ def run_launch_selection(
         if force_select:
             raise RuntimeError("--select needs an interactive terminal.")
         return {"Result": "launch", "Prompted": False, "Reason": "non-interactive"}
-    current = launch_selection(manifest, prefs)
     ollama = find_ollama(manifest)
     available = ollama["Path"] is not None
     model = {
@@ -541,23 +554,26 @@ def run_launch_selection(
                 "Tab": entry.get("Tab") or "fleet",
                 "Checked": entry["Id"] in current["SelectedJobs"],
             }
-            for entry in manifest.get("Jobs", [])
+            for entry in configured_jobs(manifest)
             if isinstance(entry, dict) and isinstance(entry.get("Id"), str)
         ],
         "Ollama": {"Available": available, "Checked": current["Ollama"] and available, "Note": ollama["Note"]},
-        "DontAskAgain": current["DontAskAgain"],
+        "DontAskAgain": current["DontAskAgain"] and not stale,
     }
     choice = (selector or prompt_launch_selection)(model)
     if choice is None:
         return {"Result": "cancel", "Prompted": True, "Reason": "cancelled"}
-    write_launch_preferences(
-        path,
-        {
-            "Jobs": {jid: bool(choice.get("Jobs", {}).get(jid, False)) for jid in manifest_job_ids(manifest)},
-            "Ollama": bool(choice.get("Ollama")) and available,
-            "DontAskAgain": bool(choice.get("DontAskAgain")),
-        },
-    )
+    try:
+        write_launch_preferences(
+            path,
+            {
+                "Jobs": {jid: bool(choice.get("Jobs", {}).get(jid, False)) for jid in manifest_job_ids(manifest)},
+                "Ollama": bool(choice.get("Ollama")) and available,
+                "DontAskAgain": bool(choice.get("DontAskAgain")),
+            },
+        )
+    except OSError as exc:
+        return {"Result": "error", "Prompted": True, "Reason": "not-saved", "Message": f"could not save your launch choice: {exc}"}
     return {"Result": "launch", "Prompted": True, "Reason": "selected"}
 
 
@@ -570,7 +586,7 @@ def parse_ollama_env(manifest: dict[str, Any]) -> tuple[dict[str, str], str]:
         return {}, "The OllamaEnv manifest field must be an object."
     parsed: dict[str, str] = {}
     for key, value in raw.items():
-        if not isinstance(key, str) or not key or "=" in key or not isinstance(value, str):
+        if not isinstance(key, str) or not key.strip() or "=" in key or not isinstance(value, str):
             return {}, "The OllamaEnv entries must map non-empty names without '=' to strings."
         parsed[key] = value
     return parsed, ""
@@ -633,46 +649,81 @@ def _parse_ip(text: str) -> str | None:
     return str(ip)
 
 
-def ollama_endpoint(host_value: str) -> dict[str, Any]:
-    """Parse OLLAMA_HOST like Ollama envconfig.Host, then map a wildcard host to loopback for probing.
+# Go unicode.IsSpace. Python str.strip() also removes U+001C..U+001F, which Go keeps.
+GO_SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
-    The port can be 0, which Ollama turns into a random port. Fleet cannot probe that, so the caller must handle it.
+
+def _go_port(port: str, default: int) -> int:
+    """Go strconv.ParseInt(port, 10, 32) and Ollama's 0..65535 check, else the default. Never converts a long string."""
+    match = re.fullmatch(r"([+-]?)([0-9]+)", port)
+    if match is None:
+        return default
+    digits = match.group(2).lstrip("0")
+    if len(digits) > 10:  # beyond int32 whatever the value, and int() has a limit on digits
+        return default
+    number = int(digits or "0")
+    if (match.group(1) == "-" and number > 0) or number > 65535:
+        return default
+    return number
+
+
+def ollama_endpoint(host_value: str | None) -> dict[str, Any]:
+    """Parse OLLAMA_HOST like Ollama envconfig.Var and Host, then map a wildcard host to loopback for probing.
+
+    tests/ollama-host-cases.json holds the rules and the cases. The port can be 0, which Ollama turns into
+    a random port. Fleet cannot probe that, so the caller must handle it.
     """
-    text = (host_value or "").strip()
-    default_port = DEFAULT_OLLAMA_PORT
+    text = (host_value or "").strip(GO_SPACE).strip("\"'").strip(GO_SPACE)
+    default_port = int(DEFAULT_OLLAMA_PORT)
     if "://" in text:
         scheme, hostport = text.split("://", 1)
         if scheme == "http":
-            default_port = "80"
+            default_port = 80
         elif scheme == "https":
-            default_port = "443"
+            default_port = 443
+    elif text == "ollama.com":
+        hostport = "ollama.com:443"
     else:
         hostport = text
     hostport = hostport.split("/", 1)[0]
     try:
         host, port = _split_host_port(hostport)
     except ValueError:
-        host, port = DEFAULT_OLLAMA_HOST, default_port
+        host, port = DEFAULT_OLLAMA_HOST, str(default_port)
         ip = _parse_ip(hostport.strip("[]"))
         if ip is not None:
             host = ip
         elif hostport:
             host = hostport
-    number = int(port) if re.fullmatch(r"[+-]?[0-9]+", port) else -1
-    if not 0 <= number <= 65535:
-        number = int(default_port)
-    if host == "" or (_parse_ip(host) or host) in ("0.0.0.0", "::"):
+    number = _go_port(port, default_port)
+    # A zone is not part of the address for the wildcard test: [::%1] listens on every interface.
+    if host == "" or _parse_ip(host.split("%", 1)[0]) in ("0.0.0.0", "::"):
         host = DEFAULT_OLLAMA_HOST
+    else:
+        host = _parse_ip(host) or host
     display = f"[{host}]:{number}" if ":" in host else f"{host}:{number}"
     return {"Host": host, "Port": number, "Display": display}
 
 
+def _resolve(host: str, port: int, timeout: float) -> list[Any]:
+    """getaddrinfo has no timeout, so it runs in a daemon thread that is left behind when it is too slow."""
+    found: list[Any] = []
+
+    def lookup() -> None:
+        try:
+            found.extend(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except (OSError, UnicodeError, OverflowError):
+            pass
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return [] if worker.is_alive() else list(found)
+
+
 def tcp_listening(host: str, port: int, timeout: float = 0.5) -> bool:
     """Try every address of host, IPv4 first, so that the order of name resolution cannot hide a server."""
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except (OSError, UnicodeError, OverflowError):
-        return False
+    infos = _resolve(host, port, timeout)
     addresses = [info for info in infos if info[0] in (socket.AF_INET, socket.AF_INET6)]
     addresses.sort(key=lambda info: info[0] != socket.AF_INET)
     for family, kind, proto, _, address in addresses:
@@ -686,40 +737,55 @@ def tcp_listening(host: str, port: int, timeout: float = 0.5) -> bool:
     return False
 
 
-def _ollama_endpoint_for(manifest: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
-    env, _ = parse_ollama_env(manifest)
+def _ollama_endpoint_for(manifest: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, str], str]:
+    """Return the endpoint, the OllamaEnv overrides and the OllamaEnv problem. A problem leaves no endpoint."""
+    env, note = parse_ollama_env(manifest)
+    if note:
+        return None, env, note
     host_value = env["OLLAMA_HOST"] if "OLLAMA_HOST" in env else os.environ.get("OLLAMA_HOST", "")
-    return ollama_endpoint(host_value), env
+    return ollama_endpoint(host_value), env, ""
 
 
-def _ollama_result(state: str, endpoint: dict[str, Any], executable: str | None, message: str, selected: bool = True, pid: int | None = None) -> dict[str, Any]:
-    return {"Selected": selected, "State": state, "Host": endpoint["Display"], "Executable": executable, "Pid": pid, "Message": message}
+def _ollama_result(state: str, host: str | None, executable: str | None, message: str, selected: bool = True, pid: int | None = None) -> dict[str, Any]:
+    return {"Selected": selected, "State": state, "Host": host, "Executable": executable, "Pid": pid, "Message": message}
+
+
+def _env_problem_result(manifest: dict[str, Any], note: str, selected: bool) -> dict[str, Any]:
+    """A broken OllamaEnv names no address, so nothing is probed and the shell's OLLAMA_HOST is not used instead."""
+    detected = find_ollama({key: value for key, value in manifest.items() if key != "OllamaEnv"})
+    return _ollama_result("unavailable" if selected else "disabled", None, detected["Path"], note, selected=selected)
 
 
 def _port_zero_result(endpoint: dict[str, Any]) -> dict[str, Any]:
-    return _ollama_result("unavailable", endpoint, None, f"Fleet cannot check a server on port 0 ({endpoint['Display']}), so it does not start one.")
+    return _ollama_result("unavailable", endpoint["Display"], None, f"Fleet cannot check a server on port 0 ({endpoint['Display']}), so it does not start one.")
 
 
-def ollama_state(manifest: dict[str, Any], selected: bool) -> dict[str, Any]:
+def ollama_state(manifest: dict[str, Any], selected: bool, probe: bool = True) -> dict[str, Any]:
     """Describe the ollama service for plan and status output. Never starts anything.
 
-    A service that is not selected is not probed: Listening is None, which means not checked.
+    A service that is not selected, or that is not probed yet (probe=False), has Listening None, which means not checked.
     """
-    endpoint, _ = _ollama_endpoint_for(manifest)
-    found = find_ollama(manifest)
+    endpoint, _, env_note = _ollama_endpoint_for(manifest)
     listening: bool | None = None
-    if not selected:
-        result = _ollama_result("disabled", endpoint, found["Path"], "ollama serve is not selected for launch.", selected=False)
-    elif endpoint["Port"] == 0:
-        result = _port_zero_result(endpoint)
+    if endpoint is None:
+        result = _env_problem_result(manifest, env_note, selected)
     else:
-        listening = tcp_listening(endpoint["Host"], endpoint["Port"])
-        if listening:
-            result = _ollama_result("already-running", endpoint, found["Path"], f"Something is already listening on {endpoint['Display']}.")
-        elif found["Path"] is None:
-            result = _ollama_result("unavailable", endpoint, None, found["Note"])
+        found = find_ollama(manifest)
+        host = endpoint["Display"]
+        if not selected:
+            result = _ollama_result("disabled", host, found["Path"], "ollama serve is not selected for launch.", selected=False)
+        elif endpoint["Port"] == 0:
+            result = _port_zero_result(endpoint)
+        elif not probe:
+            result = _ollama_result("not-checked", host, found["Path"], f"ollama serve is checked on {host} after the sessions start.")
         else:
-            result = _ollama_result("not-running", endpoint, found["Path"], f"ollama serve will be started on {endpoint['Display']}.")
+            listening = tcp_listening(endpoint["Host"], endpoint["Port"])
+            if listening:
+                result = _ollama_result("already-running", host, found["Path"], f"Something is already listening on {host}.")
+            elif found["Path"] is None:
+                result = _ollama_result("unavailable", host, None, found["Note"])
+            else:
+                result = _ollama_result("not-running", host, found["Path"], f"ollama serve will be started on {host}.")
     result["Listening"] = listening
     return result
 
@@ -731,16 +797,19 @@ def start_ollama_server(
     popen: Any = subprocess.Popen,
 ) -> dict[str, Any]:
     """Start a detached `ollama serve` unless the endpoint already answers. Never raises, never stops it."""
-    endpoint, env_overrides = _ollama_endpoint_for(manifest)
+    endpoint, env_overrides, env_note = _ollama_endpoint_for(manifest)
+    if endpoint is None:
+        return _env_problem_result(manifest, env_note, True)
+    host = endpoint["Display"]
     try:
         if endpoint["Port"] == 0:
             return _port_zero_result(endpoint)
         if tcp_listening(endpoint["Host"], endpoint["Port"]):
-            return _ollama_result("already-running", endpoint, None, f"Something is already listening on {endpoint['Display']}.")
+            return _ollama_result("already-running", host, None, f"Something is already listening on {host}.")
         found = find_ollama(manifest)
         exe = found["Path"]
         if exe is None:
-            return _ollama_result("unavailable", endpoint, None, found["Note"])
+            return _ollama_result("unavailable", host, None, found["Note"])
         env = dict(os.environ)
         env.update(env_overrides)
         spawn_args: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT, "env": env}
@@ -759,18 +828,19 @@ def start_ollama_server(
         deadline = time.monotonic() + ready_timeout
         while True:
             if tcp_listening(endpoint["Host"], endpoint["Port"]):
-                return _ollama_result("started", endpoint, exe, f"ollama serve is listening on {endpoint['Display']}.", pid=proc.pid)
+                return _ollama_result("started", host, exe, f"ollama serve is listening on {host}.", pid=proc.pid)
             code = proc.poll()
             if code is not None:
-                return _ollama_result("unavailable", endpoint, exe, f"ollama serve exited with code {code}. See {log_path}.", pid=proc.pid)
+                return _ollama_result("unavailable", host, exe, f"ollama serve exited with code {code}. See {log_path}.", pid=proc.pid)
             if time.monotonic() >= deadline:
-                return _ollama_result("started", endpoint, exe, f"ollama serve was started but is not listening on {endpoint['Display']} yet. See {log_path}.", pid=proc.pid)
+                return _ollama_result("started", host, exe, f"ollama serve was started but is not listening on {host} yet. See {log_path}.", pid=proc.pid)
             time.sleep(0.1)
     except Exception as exc:  # the launch must continue without ollama
-        return _ollama_result("unavailable", endpoint, None, f"ollama serve could not be started: {exc}")
+        return _ollama_result("unavailable", host, None, f"ollama serve could not be started: {exc}")
 
 
-def launch_summary(manifest: dict[str, Any], install_root: Path, profile: str = "") -> dict[str, Any]:
+def launch_summary(manifest: dict[str, Any], install_root: Path, profile: str = "", probe: bool = True) -> dict[str, Any]:
+    """probe=False leaves the ollama endpoint unchecked, for a launch that starts it after the sessions."""
     problem = ""
     try:
         prefs = read_launch_preferences(launch_preferences_path(install_root, profile))
@@ -783,7 +853,7 @@ def launch_summary(manifest: dict[str, Any], install_root: Path, profile: str = 
         "SelectedJobs": selection["SelectedJobs"],
         "SkippedJobs": selection["SkippedJobs"],
         "Problem": problem,
-        "Services": {"Ollama": ollama_state(manifest, selection["Ollama"])},
+        "Services": {"Ollama": ollama_state(manifest, selection["Ollama"], probe=probe)},
     }
 
 
@@ -837,20 +907,36 @@ def claude_sessions(claude_exe: str) -> dict[str, Any]:
         return empty
 
 
+def tmux_exact(session: str) -> str:
+    """tmux -t takes a name prefix, so agent-fleet-x-api would match a session agent-fleet-x-api2. = asks for the exact name."""
+    return "=" + session
+
+
 def tmux_has_session(session: str) -> bool:
-    proc = subprocess.run(["tmux", "has-session", "-t", session], capture_output=True, text=True)
+    proc = subprocess.run(["tmux", "has-session", "-t", tmux_exact(session)], capture_output=True, text=True)
     return proc.returncode == 0
 
 
 def status_snapshot(manifest: dict[str, Any], install_root: Path, job_id: str = "", profile: str = "") -> dict[str, Any]:
     layout = manifest.get("JobsLayout", "SingleWindow")
+    has_tmux = bool(shutil.which("tmux"))
+    held_by_session: dict[str, list[str] | None] = {}
     rows = []
-    for entry in manifest.get("Jobs", []):
+    for entry in configured_jobs(manifest):
         jid = entry.get("Id", "")
         if job_id and jid != job_id:
             continue
         session = tmux_session_name(install_root, "single" if layout == "SingleWindow" else jid, profile=profile)
-        tmux_state = "observed" if (shutil.which("tmux") and tmux_has_session(session)) else "absent"
+        tmux_state = "absent"
+        if has_tmux and tmux_has_session(session):
+            tmux_state = "observed"
+            if layout == "SingleWindow":
+                # The shared session holds only the jobs that were selected when it started.
+                if session not in held_by_session:
+                    held_by_session[session] = tmux_session_jobs(session)
+                held = held_by_session[session]
+                if held is not None and jid not in held:
+                    tmux_state = "absent"
         rows.append(
             {
                 "Id": jid,
@@ -1409,7 +1495,7 @@ FLEET_JOBS_OPTION = "@agent_fleet_jobs"
 def tmux_session_jobs(session: str) -> list[str] | None:
     """Return the job IDs that Fleet recorded when it created the session, or None when they cannot be read."""
     try:
-        proc = subprocess.run(["tmux", "show-options", "-v", "-t", session, FLEET_JOBS_OPTION], capture_output=True, text=True)
+        proc = subprocess.run(["tmux", "show-options", "-v", "-t", tmux_exact(session), FLEET_JOBS_OPTION], capture_output=True, text=True)
     except OSError:
         return None
     recorded = proc.stdout.strip()
@@ -1420,7 +1506,7 @@ def tmux_session_jobs(session: str) -> list[str] | None:
 
 def tmux_attach(action: str, session: str, notice: str = "") -> None:
     """Attach or switch to the session. A notice shows inside tmux for ten seconds, as tmux has no client before this."""
-    command = ["tmux", action, "-t", session]
+    command = ["tmux", action, "-t", tmux_exact(session)]
     if notice:
         # One tmux call, so that the message goes to the client that this call creates.
         proc = subprocess.run([*command, ";", "display-message", "-d", "10000", notice.replace("#", "##")])
@@ -1450,16 +1536,24 @@ def launch_tmux(
             for cmd in session_plan["TmuxCommands"]:
                 subprocess.run(["tmux", *cmd], check=True)
             if planned:
-                subprocess.run(["tmux", "set-option", "-t", session, FLEET_JOBS_OPTION, ",".join(planned)], check=True)
+                subprocess.run(["tmux", "set-option", "-t", tmux_exact(session), FLEET_JOBS_OPTION, ",".join(planned)], check=True)
             continue
         # A session that is still running keeps its panes, so a job that was selected since then did not open.
         held = tmux_session_jobs(session)
         missing = [name for name in planned if held is not None and name not in held]
+        line = ""
         if missing:
             line = (
                 f"tmux session {session} is already running without {', '.join(missing)}. "
                 f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open them."
             )
+        elif held is None and planned and plan.get("Layout") != "JobWindows":
+            # An older Fleet recorded nothing, and a JobWindows session holds the one job that its name says.
+            line = (
+                f"tmux session {session} was started by an older Fleet, so Fleet cannot tell which selected jobs it holds. "
+                f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open them."
+            )
+        if line:
             print(line)
             notices.append(line)
     # Attaching blocks until the person detaches, so work that must follow the sessions runs here.
@@ -1511,6 +1605,8 @@ def format_status_watch(snap: dict[str, Any]) -> str:
     cs = snap.get("ProviderSessions", {}).get("Claude", {})
     if cs.get("State") == "observed":
         lines.append(f"Claude sessions: {len(cs.get('Sessions', []))}")
+    if snap.get("Launch"):
+        lines.append(format_launch_line(snap["Launch"]))
     lines.extend(format_launch_problem(snap.get("Launch")))
     lines.append(format_ollama_line(snap.get("Launch")))
     return "\n".join(lines)
@@ -1567,14 +1663,22 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
             raise
         print(str(exc), file=sys.stderr)
         return 2
+    if outcome["Result"] == "error":
+        print(outcome["Message"], file=sys.stderr)
+        return 1
     if outcome["Result"] == "cancel":
         print("Launch cancelled. Nothing was started.")
         return 0
-    launch = launch_summary(manifest, install_root, profile=profile)
+    # No probe yet: the ollama endpoint is checked by start_services, after the sessions.
+    launch = launch_summary(manifest, install_root, profile=profile, probe=False)
+
+    services_ran = False
 
     def start_services() -> str | None:
         # After the tmux sessions, so that a missing or slow server never holds them back.
         # Returns a notice for tmux to show after the attach has hidden these lines.
+        nonlocal services_ran
+        services_ran = True
         if not launch["Services"]["Ollama"]["Selected"]:
             return None
         result = start_ollama_server(manifest, resolve_state_dir(install_root, profile))
@@ -1589,7 +1693,13 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
         print("No jobs are selected for this launch. Run agent-fleet --select to change the selection.")
         start_services()
         return 0
-    return launch_tmux(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"], before_attach=start_services)
+    try:
+        return launch_tmux(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"], before_attach=start_services)
+    except Exception:
+        # A job that fails to open must not keep the selected service from starting.
+        if not services_ran:
+            start_services()
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
