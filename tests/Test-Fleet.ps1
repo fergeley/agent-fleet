@@ -592,6 +592,26 @@ fi
             $env:CODEX_HOME = $oldEnvCodex
             $env:XDG_CONFIG_HOME = $oldEnvXdg
         }
+
+        # P11-1: the command file that the installer wrote starts a new pwsh, so a -NonInteractive of the calling shell is not on the
+        # command line that Fleet reads. The way for a script is to redirect the input of the command, which this test runs from a
+        # shell started with -NonInteractive. A -Select that finds no interactive session is the visible proof that no dialog opens.
+        $shimPath = Join-Path $cmdDir 'agent-fleet.cmd'
+        $shimLine = ([IO.File]::ReadAllText($shimPath) -split '\r?\n')[1]
+        if (-not $shimLine.EndsWith(' -NoLogo -NoProfile -File "%LOCALAPPDATA%\AgentFleet\Start-Fleet.ps1" %*')) { throw "P11-1: the installed command file is not the one that this test documents: $shimLine" }
+        foreach ($shimForm in @('$null | & ''{0}'' -Select', '[string]::Empty | & ''{0}'' -Select', 'cmd /c "`"{0}`" -Select < NUL"')) {
+            $shimText = (& $pwshExe -NoLogo -NoProfile -NonInteractive -Command (($shimForm -f $shimPath) + '; exit $LASTEXITCODE') 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 2 -or -not $shimText.Contains('-Select needs an interactive desktop session.')) {
+                throw "P11-1: the installed command with redirected input ($shimForm) did not find the session non-interactive: exit $LASTEXITCODE, $shimText"
+            }
+        }
+        # The limit: the inner shell never carries the -NonInteractive of the caller, so the command line alone does not say so.
+        $shimProbe = Join-Path $tmpRoot 'shim-probe.ps1'
+        [IO.File]::WriteAllText($shimProbe, ". '$(Join-Path $runtimeRoot 'FleetJobs.ps1')'`r`n" + 'Write-Output "NI=$(Test-FleetNonInteractiveArguments @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1))"')
+        $shimProbeCmd = Join-Path $tmpRoot 'shim-probe.cmd'
+        [IO.File]::WriteAllText($shimProbeCmd, ([IO.File]::ReadAllText($shimPath).Replace('%LOCALAPPDATA%\AgentFleet\Start-Fleet.ps1', $shimProbe)))
+        $shimLimit = (& $pwshExe -NoLogo -NoProfile -NonInteractive -Command "& '$shimProbeCmd'" 2>&1 | Out-String).Trim()
+        if ($shimLimit -cne 'NI=False') { throw "P11-1: through the command file the shell read as '$shimLimit', not NI=False, so the documented limit is out of date." }
     } finally {
         $env:USERPROFILE = $oldProfile; $env:LOCALAPPDATA = $oldLocal; $env:PATH = $oldPath
     }
@@ -2223,7 +2243,14 @@ try {
         foreach ($nulCase in @(@{ Ids = [string[]]@('job-2'); Id = 'job-2' }, @{ Ids = [string[]]@('job-1', 'job-3'); Id = 'job-3' }, @{ Ids = $null; Id = 'job-2' })) {
             $nulMessage = ''
             try { [void](Get-FleetJobs $dwNul $olRoot $swOpenFleet '' '' $nulCase.Ids) } catch { $nulMessage = $_.Exception.Message }
-            if ($nulMessage -cne "The Jobs directory for $($nulCase.Id) cannot contain a NUL character.") { throw "A selected job with a NUL in its directory gave '$nulMessage' for the selection '$($nulCase.Ids -join ',')'." }
+            if ($nulMessage -cne (Get-TestMessage 'N9' @{ id = $nulCase.Id })) { throw "A selected job with a NUL in its directory gave '$nulMessage' for the selection '$($nulCase.Ids -join ',')'." }
+        }
+        # The NUL line is the answer whatever else is wrong with the directory: a semicolon, or a path that is not absolute.
+        foreach ($nulMixed in @("$(Join-Path $tmpRoot 'semi;worktree')$([char]0)x", "relative$([char]0)worktree", "relative;$([char]0)worktree")) {
+            $nulMixedManifest = New-TestLaunchManifest @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $nulMixed }) '' 0
+            $nulMixedMessage = ''
+            try { [void](Get-FleetJobs $nulMixedManifest $olRoot $swOpenFleet '' '' $null) } catch { $nulMixedMessage = $_.Exception.Message }
+            if ($nulMixedMessage -cne (Get-TestMessage 'N9' @{ id = 'job-1' })) { throw "A directory with a NUL and another fault gave '$nulMixedMessage', not the NUL line." }
         }
         Write-Output 'PASS: A NUL in a job directory blocks nothing when the job is skipped and is refused in one line when it is selected.'
         [IO.File]::WriteAllText($mfPath, ($dwManifest | ConvertTo-Json -Depth 7))

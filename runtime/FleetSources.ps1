@@ -306,13 +306,14 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
             throw "The Jobs client is unsupported: $($entry.Client)"
         }
         if ($entry.Directory -isnot [string]) { throw "The Jobs directory is missing for $($entry.Id)." }
+        # A file system call refuses a NUL, with a different message on each platform, so the job is refused here, in one line.
+        # This check comes first, so that its one line is the answer whatever else is wrong with the directory.
+        if ($entry.Directory.Contains([char]0)) {
+            throw "The Jobs directory for $($entry.Id) cannot contain a NUL character."
+        }
         # Both layouts pass the directory to Windows Terminal, which reads a semicolon as a command separator.
         if ($entry.Directory.Contains(';')) {
             throw "The Jobs directory for $($entry.Id) cannot contain a semicolon: $($entry.Directory)"
-        }
-        # A file system call refuses a NUL, with a different message on each platform, so the job is refused here, in one line.
-        if ($entry.Directory.Contains([char]0)) {
-            throw "The Jobs directory for $($entry.Id) cannot contain a NUL character."
         }
         $tabName = Parse-FleetJobTab $entry $entry.Id
         $customArgs = Parse-FleetJobArgs $entry $entry.Id

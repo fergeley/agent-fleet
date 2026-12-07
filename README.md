@@ -45,6 +45,8 @@ cd agent-fleet
 
 Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 
+A macOS or Linux install from before 2.4.0 cannot update itself to 2.4.0: its updater refuses release protocol 3 and says "The Fleet release metadata is invalid." Run `git pull` in your clone, then run `./unix/install.sh` again.
+
 ## Manifest configuration (`manifest.json`)
 
 ```json
@@ -91,7 +93,7 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 - `agent-fleet -CleanWorktree <path> [-DryRun] [-Force]`: Safely unlock and remove an unused linked worktree after verifying it is not the main repo, not configured in Agent Fleet, not CWD, clean, and merged/pushed.
 - `agent-fleet -Dispatch -Client Claude|Codex -Directory <dir> -Prompt "<task>"`: Start a background session (`claude --bg` or `codex exec --json`). Codex reads the prompt from standard input on every platform, so a prompt such as `--help` or `review` stays a prompt. A Claude prompt cannot start with `-`. The manifest must name the client program file (`.exe`), not a `.cmd` shim, because `cmd.exe` would parse the prompt again.
 - `agent-fleet -Queue -Thread <id-or-name> -Message "<text>" [-Resume]`: Queue a follow-up instruction (`codex queue`).
-- `agent-fleet -Update` / `-Rollback` / `-AutoUpdate On|Off`: Manage SHA-256 verified runtime updates over public GitHub HTTPS (Protocol 3).
+- `agent-fleet -Update` / `-Rollback` / `-AutoUpdate On|Off`: Manage runtime updates over public GitHub HTTPS (Protocol 3). On Windows, Fleet verifies the SHA-256 of each runtime file against `release.json`. On macOS and Linux, `--update` downloads `agent_fleet.py` without a hash check.
 - `agent-fleet -Arrange`: Move the open job windows back to their tiles, or the shared window back to the monitor under the pointer.
 - `agent-fleet -Job <id> -ResetPending`: Clear the pending launch of one job. Run it only when no window or client of that launch is still running.
 - `agent-fleet -InstallNotifications`, `-TestNotifications`, `-StatusNotifications`, `-MuteNotifications`, `-UnmuteNotifications`, `-UninstallNotifications`: Manage the optional per-provider notification sounds.
@@ -110,6 +112,7 @@ Fleet asks only when it can:
 
 - Only a full launch asks. `-Status`, `-PrintPlan`, `-Arrange`, `-ResetPending`, `-Dispatch`, `-Queue`, `-Update`, `-UpdateStatus`, `-AutoUpdate`, `-Rollback`, `-NewWorktree`, `-CleanWorktree`, `-OpenTab`, the notification commands and `-Job <id>` never ask. `-Job <id>` opens that job and ignores the saved choice.
 - A session that is not interactive never asks. Examples are a service, a CI run (`CI` is set), a shell started with `-NonInteractive`, and an agent's shell with redirected input. On macOS and Linux, a shell whose output is redirected also counts, because the prompt needs the terminal. It uses the saved choice, or every job when there is none. `-Select` in such a session fails with a message.
+- Fleet sees `-NonInteractive` only when that shell runs `Fleet.ps1` or `Start-Fleet.ps1` itself. The `agent-fleet` and `fleet` commands of Windows start a new `pwsh`, so through them Fleet cannot see that the calling shell was started with `-NonInteractive`, and a session with a console asks. A script that runs `agent-fleet` should redirect its input, which Fleet does see: in `cmd`, `agent-fleet < NUL`, and in PowerShell, `$null | agent-fleet`. It can also use `-Job <id>`, which never asks. On macOS and Linux the launcher runs Fleet in the calling process, so only the terminal check applies and this limit does not exist.
 - The dialog runs before Fleet takes its launch lock. While the dialog is open, `-Status`, `-Dispatch` or `-Arrange` in another shell do not wait for it. The launch applies the choice that the dialog returned, and does not read `launch-preferences.json` again, so a save by another Fleet command in the meantime does not change which jobs open. Later launches use the file.
 - A launch from the Startup shortcut shows the dialog too, because it runs in your desktop session. Check "Do not ask again" to start without it.
 - The dialog needs the `Start-Fleet.ps1` of 2.4.0 or later. `-Update` and the daily update replace the runtime but not `Start-Fleet.ps1`, so install Agent Fleet again with the bootstrapper or `Install-AgentFleet.ps1` to get the dialog and `-Select`. Until then, every launch opens every job.

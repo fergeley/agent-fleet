@@ -1042,7 +1042,9 @@ function Test-FleetNonInteractiveArguments([string[]]$Arguments) {
 
 # False for a service, a CI run, a shell started with -NonInteractive or one whose input is redirected, such as an
 # agent's shell. The launch selector shows its window only in an interactive session. $Arguments is the command line of
-# this shell, and a test passes its own.
+# this shell, and a test passes its own. Limit: the agent-fleet and fleet command files start a new pwsh, so this shell's
+# command line is not the caller's, and a -NonInteractive of the caller is not seen. Redirected input is, so a script
+# redirects the input of the command, or uses -Job <id>.
 function Test-FleetInteractiveSession([string[]]$Arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)) {
     if (-not [Environment]::UserInteractive) { return $false }
     if (Test-FleetCiRun $env:CI) { return $false }

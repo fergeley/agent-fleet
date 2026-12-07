@@ -234,9 +234,11 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
         client = entry.get("Client")
         if client not in SUPPORTED_CLIENTS:
             raise ValueError(f"The Jobs client is unsupported: {client}")
-        directory = ensure_absolute_path(str(entry.get("Directory", "")), "Job Directory")
-        if "\x00" in directory:
+        raw_directory = str(entry.get("Directory", ""))
+        # The NUL check comes first, so that its one line is the answer whatever else is wrong with the directory.
+        if "\x00" in raw_directory:
             raise ValueError(f"The Jobs directory for {jid} cannot contain a NUL character.")
+        directory = ensure_absolute_path(raw_directory, "Job Directory")
         # As on Windows, where Windows Terminal reads a semicolon in the directory as a command separator.
         if ";" in directory:
             raise ValueError(f"The Jobs directory for {jid} cannot contain a semicolon: {directory}")
@@ -1729,7 +1731,7 @@ def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, A
         raise RuntimeError("The Fleet source commit is invalid.")
     rel = json.loads(rel_text)
     # Protocol 3 added Windows files to the list that the Windows updater downloads. This updater takes agent_fleet.py only,
-    # so it accepts both, as Get-FleetUpdateFiles does. type() is int refuses 2.0 and true, which == and in would take.
+    # so it accepts both, as Get-FleetUpdateFiles does. type() is int refuses a float such as 2.0, which in would take, and a bool.
     if type(rel.get("Protocol")) is not int or rel["Protocol"] not in UPDATE_PROTOCOLS or not VERSION_RE.match(str(rel.get("Version", ""))):
         raise RuntimeError("The Fleet release metadata is invalid.")
     cur_tuple = tuple(int(x) for x in str(receipt.get("ReleaseVersion", "0.0.0")).split("."))

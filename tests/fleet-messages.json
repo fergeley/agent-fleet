@@ -43,6 +43,7 @@
   "N7": "tmux session {session} was started by an older Fleet, so Fleet cannot tell which selected jobs it holds. Close it (tmux kill-session -t {session}) and run agent-fleet again to open them.",
   "N7b": "{select} only applies to a full launch and cannot be combined with {flags}.",
   "N8": "Jobs {a} and {b} use the same worktree: {dir}",
+  "N9": "The Jobs directory for {id} cannot contain a NUL character.",
   "status.launch": "Launch selection ({Selection}{remembered}): {selected}{skipped}",
   "status.problem": "Launch preferences: {Problem}",
   "status.ollama": "ollama serve: {State}{hostSuffix}",

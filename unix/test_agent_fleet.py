@@ -2033,7 +2033,14 @@ class LaunchSelectorTests(unittest.TestCase):
         for selected in (["job-2"], ["job-1", "job-3"]):
             with self.assertRaises(ValueError, msg=selected) as caught:
                 af.validate_manifest(manifest, job_ids=selected)
-            self.assertEqual(str(caught.exception), f"The Jobs directory for {selected[-1]} cannot contain a NUL character.")
+            self.assertEqual(str(caught.exception), fleet_message("N9", id=selected[-1]))
+        # The NUL line is the answer whatever else is wrong with the directory: a semicolon, or a path that is not absolute.
+        for mixed in (str(self.root / "semi;worktree") + "\x00x", "relative\x00worktree", "relative;\x00worktree"):
+            manifest = self.manifest()
+            manifest["Jobs"][0]["Directory"] = mixed
+            with self.assertRaises(ValueError, msg=mixed) as caught:
+                af.validate_manifest(manifest, job_ids=["job-1"])
+            self.assertEqual(str(caught.exception), fleet_message("N9", id="job-1"))
 
     # the Unix updater and the protocols of release.json
 
