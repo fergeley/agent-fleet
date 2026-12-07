@@ -365,8 +365,8 @@ function Read-FleetJobEvidence([string]$Path, [string]$LockHash, [string]$Instal
     }
     if ($layout -ceq 'SingleWindow') {
         if ($evidence.TitleMode -cne 'Native' -or
-            $evidence.LaunchNonce -isnot [string] -or $evidence.LaunchNonce -cnotmatch '^[a-f0-9]{32}$' -or
-            $evidence.WindowNonce -isnot [string] -or $evidence.WindowNonce -cnotmatch '^[a-f0-9]{32}$' -or
+            $evidence.LaunchNonce -isnot [string] -or $evidence.LaunchNonce -cnotmatch '^[a-f0-9]{32}\z' -or
+            $evidence.WindowNonce -isnot [string] -or $evidence.WindowNonce -cnotmatch '^[a-f0-9]{32}\z' -or
             $evidence.WindowName -cne "AgentFleetJobs-$LockHash-$($evidence.WindowNonce)" -or
             $evidence.Title -cne "Agent Fleet Jobs | $LockHash/$($evidence.WindowNonce)" -or
             $evidence.WindowProperty -cne (Get-FleetWindowProperty $LockHash $evidence.WindowNonce)) {
@@ -377,7 +377,7 @@ function Read-FleetJobEvidence([string]$Path, [string]$LockHash, [string]$Instal
         if ((Test-FleetProperty $evidence 'WindowNonce') -or (Test-FleetProperty $evidence 'WindowProperty') -or (Test-FleetProperty $evidence 'LaunchNonce')) {
             throw "The Jobs state binding is incomplete or invalid: $Path"
         }
-        if ($evidence.WindowName -cnotmatch "^AgentFleetJob-$LockHash-$($evidence.Id)-(?<nonce>[a-f0-9]{32})$") {
+        if ($evidence.WindowName -cnotmatch "^AgentFleetJob-$LockHash-$($evidence.Id)-(?<nonce>[a-f0-9]{32})\z") {
             throw "The Jobs state window name is invalid: $Path"
         }
         $nonce = $Matches.nonce
@@ -1308,7 +1308,10 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
             # Each value is saved before it is set, so the finally block restores every variable that changed.
             foreach ($name in @($plan.Env.Keys)) {
                 $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-                [Environment]::SetEnvironmentVariable($name, $plan.Env[$name], 'Process')
+                # An empty value removes the variable. .NET Framework (Windows PowerShell 5.1) does that for '', but .NET (pwsh 7)
+                # sets it to an empty string, so the removal is asked for by name, as the Unix launcher does.
+                $setValue = if ($plan.Env[$name] -ceq '') { [NullString]::Value } else { $plan.Env[$name] }
+                [Environment]::SetEnvironmentVariable($name, $setValue, 'Process')
             }
             # ShellExecute without redirection: the server gets its own hidden console, holds none of the handles of this
             # shell, and keeps running when this window closes. Its folder is the working directory, so it never holds a

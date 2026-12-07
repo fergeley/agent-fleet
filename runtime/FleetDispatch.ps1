@@ -385,7 +385,7 @@ function Invoke-FleetOpenTab($Manifest, [string]$InstallRoot, [string]$Profile =
         throw "The selected client executable is unavailable: $Client"
     }
     if ($executable.Contains(';')) { throw "Client executable path cannot contain a semicolon: $executable" }
-    if ($TabColor -and $TabColor -cnotmatch '^#[0-9A-Fa-f]{6}$') {
+    if ($TabColor -and $TabColor -cnotmatch '^#[0-9A-Fa-f]{6}\z') {
         throw "The -TabColor value must be a #RRGGBB hex color: $TabColor"
     }
     if ($TabTitle -and $TabTitle.Contains(';')) {

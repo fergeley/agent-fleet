@@ -91,6 +91,8 @@ class Program {
             var address = Environment.GetEnvironmentVariable("OLLAMA_HOST") ?? "";
             File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "serve-runs.txt"), Environment.ProcessId + "\n");
             File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "serve-cwd.txt"), Directory.GetCurrentDirectory());
+            var probe = Environment.GetEnvironmentVariable("STUB_PROBE");
+            File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "serve-env.txt"), probe == null ? "unset" : "set:" + probe);
             var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, int.Parse(address.Substring(address.LastIndexOf(':') + 1)));
             listener.Start();
             System.Threading.Thread.Sleep(120000);
@@ -292,7 +294,8 @@ static class StubWindow {
     catch { throw "P5-5: a launch context with a null Tab and a null NativeEnv was refused: $($_.Exception.Message)" }
     if ($null -ne $p55Context.Tab -or $null -ne $p55Context.NativeEnv) { throw 'P5-5: the null Tab or NativeEnv of the launch context changed.' }
     # A value that is not null is still checked.
-    foreach ($p55Bad in @(@{ Tab = 5 }, @{ NativeEnv = 'x' })) {
+    # P7-1: a Tab that ends with a newline is refused too, because $ also matches before a final newline.
+    foreach ($p55Bad in @(@{ Tab = 5 }, @{ NativeEnv = 'x' }, @{ Tab = "hub`n" })) {
         $p55Copy = [ordered]@{}
         foreach ($p55Key in $p55Fields.Keys) { $p55Copy[$p55Key] = $p55Fields[$p55Key] }
         foreach ($p55Key in $p55Bad.Keys) { $p55Copy[$p55Key] = $p55Bad[$p55Key] }
@@ -732,6 +735,13 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     $colorRejected = $false
     try { [void](Get-FleetJobDefinitions $badColor) } catch { if ($_.Exception.Message -match 'RRGGBB') { $colorRejected = $true } }
     if (-not $colorRejected) { throw 'Invalid TabColor hex was accepted.' }
+    # P7-1: a color or a tab name that ends with a newline was accepted, because $ also matches before a final newline.
+    foreach ($p71Colors in @(@{ hub = "#40a02b`n" }, @{ "hub`n" = '#40a02b' })) {
+        $p71Manifest = [ordered]@{} + $multiManifest; $p71Manifest.TabColors = $p71Colors
+        $p71Rejected = $false
+        try { [void](Get-FleetJobDefinitions $p71Manifest) } catch { $p71Rejected = $true }
+        if (-not $p71Rejected) { throw "P7-1: TabColors $($p71Colors.Keys -join ',') with a final newline was accepted." }
+    }
 
     $overTab = [ordered]@{} + $multiManifest
     $wt7 = Join-Path $tmpRoot 'wt-7'
@@ -1459,6 +1469,27 @@ public static class FleetTestWindows {
         Stop-TestServeRuns $stubExe
         Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'serve-runs.txt')
 
+        # P7-2: an OllamaEnv value of "" removes the variable for the server (SetEnvironmentVariable with '' deletes it), and a
+        # variable that OllamaEnv does not name still reaches the server from the shell. The Unix launcher does the same.
+        $oldStubProbe = [Environment]::GetEnvironmentVariable('STUB_PROBE', 'Process')
+        [Environment]::SetEnvironmentVariable('STUB_PROBE', 'from the shell', 'Process')
+        try {
+            foreach ($probeCase in @(@{ Env = $null; Expected = 'set:from the shell' }, @{ Env = ''; Expected = 'unset' })) {
+                $probeManifest = New-TestLaunchManifest $olJobs $stubExe (Get-TestFreePort)
+                if ($null -ne $probeCase.Env) { $probeManifest.OllamaEnv.STUB_PROBE = $probeCase.Env }
+                $probeResult = Start-FleetOllamaServer $probeManifest 15000
+                $probeSeen = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $stubExe) 'serve-env.txt'))
+                if ($probeResult.State -cne 'started' -or $probeSeen -cne $probeCase.Expected) {
+                    throw "P7-2: OllamaEnv STUB_PROBE '$($probeCase.Env)' gave '$probeSeen', not '$($probeCase.Expected)': $($probeResult | ConvertTo-Json -Compress)"
+                }
+                Stop-TestServeRuns $stubExe
+                Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'serve-runs.txt')
+            }
+        } finally {
+            [Environment]::SetEnvironmentVariable('STUB_PROBE', $oldStubProbe, 'Process')
+        }
+        Write-Output 'PASS: P7-2 an empty OllamaEnv value removes the variable for the server.'
+
         # A server that another program runs is not started again.
         $heldPort = Get-TestFreePort
         $heldListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $heldPort)
@@ -1544,7 +1575,8 @@ public static class FleetTestWindows {
         foreach ($niShell in $niShells) {
             foreach ($niCase in @(@('-NonInteractive', $true), @('-noni', $true), @('/NonInteractive', $true), @('-NoLogo', $false))) {
                 $niCommand = ". '$(Join-Path $runtimeRoot 'FleetJobs.ps1')'; Test-FleetNonInteractiveArguments @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)"
-                $niText = (& $niShell -NoProfile $niCase[0] -Command $niCommand 2>&1 | Out-String).Trim()
+                # Bypass: a Windows PowerShell 5.1 whose policy is Restricted would refuse to dot-source FleetJobs.ps1.
+                $niText = (& $niShell -NoProfile -ExecutionPolicy Bypass $niCase[0] -Command $niCommand 2>&1 | Out-String).Trim()
                 if ($niText -cne [string]$niCase[1]) { throw "P5-3: $(Split-Path -Leaf $niShell) $($niCase[0]) read as '$niText', not $($niCase[1])." }
             }
         }
@@ -2020,7 +2052,7 @@ try {
         $ajUnreadable = @(
             @{ Name = 'missing manifest'; Write = $null; Expected = 'The Fleet manifest is missing' },
             @{ Name = 'manifest that is not JSON'; Write = '{ not json'; Expected = $ajParserMessage })
-        $ajCases = @(@($ajBad[0], $ajBad[3], $ajBad[5]) | ForEach-Object { @{ Name = $_.Name; Write = (New-TestLaunchManifest $_.Jobs $stubExe $lrPort | ConvertTo-Json -Depth 7); Expected = $_.Expected } }) + $ajUnreadable
+        $ajCases = @(@($ajBad | Where-Object { $_.Name -in @('no jobs', 'ID with an underscore', 'duplicate ID') }) | ForEach-Object { @{ Name = $_.Name; Write = (New-TestLaunchManifest $_.Jobs $stubExe $lrPort | ConvertTo-Json -Depth 7); Expected = $_.Expected } }) + $ajUnreadable
         foreach ($ajCase in $ajCases) {
             if ($null -eq $ajCase.Write) { Remove-Item -LiteralPath $mfPath } else { [IO.File]::WriteAllText($mfPath, $ajCase.Write) }
             foreach ($ajSelect in @($false, $true)) {

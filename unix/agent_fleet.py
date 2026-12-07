@@ -39,13 +39,13 @@ GIT_OVERRIDE_ENV = {
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 }
 JOB_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")  # \Z: $ would also accept an ID that ends with a newline
-TAB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9 _-]{0,31}$")
-HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+TAB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9 _-]{0,31}\Z")
+HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
-REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-HEX64_RE = re.compile(r"^[A-F0-9]{64}$")
-COMMIT40_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
+HEX64_RE = re.compile(r"^[A-F0-9]{64}\Z")
+COMMIT40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 DEFAULT_UPDATE_REPO = "fergeley/agent-fleet"
 MAX_COPY_FILE_BYTES = 10 * 1024 * 1024
 MAX_COPY_FILES = 64
@@ -334,9 +334,9 @@ def _build_tab_split_commands(session: str, tab_name: str, jobs: list[dict[str, 
     steps: list[tuple[list[str], str | None]] = []
     first = jobs[0]
     ids = ["-P", "-F", PANE_IDS_FORMAT]
-    # Every target names the exact session: new-window by =NAME:, and a later step by =NAME:@WINDOW.%PANE once
-    # run_session_plan fills in the IDs. A bare name is a prefix, and a bare %ID could reach another tmux server's pane
-    # when the session is gone, so tmux must find the ID in this session or refuse.
+    # Every target names the exact session: new-window by =NAME:, and a later step by =NAME:@WINDOW.%PANE (a pane) or
+    # =NAME:@WINDOW (a window) once run_session_plan fills in the IDs. A bare name is a prefix, and a bare %ID could
+    # reach another tmux server's pane when the session is gone, so tmux must find the ID in this session or refuse.
     if create_session:
         steps.append((["new-session", "-d", *ids, "-s", session, "-n", tab_name, "-c", tmux_literal(first["Directory"]), *build_pane_command(first)], first["Id"]))
     else:
@@ -973,7 +973,12 @@ def start_ollama_server(
         if exe is None:
             return _ollama_result("unavailable", host, None, found["Note"], listening=False)
         env = dict(os.environ)
-        env.update(env_overrides)
+        for name, value in env_overrides.items():
+            # An empty value removes the variable, as FleetJobs.ps1 does on Windows.
+            if value:
+                env[name] = value
+            else:
+                env.pop(name, None)
         spawn_args: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT, "env": env, "cwd": os.path.dirname(exe)}
         if os.name == "nt":
             spawn_args["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -1105,7 +1110,8 @@ def tmux_window_target(session: str) -> str:
     """The -t of a command that takes a window or a pane: new-window, set-option and show-options.
 
     '=NAME' alone is no target for them (set-option says "no such session"). '=NAME:' is the exact session, and a window
-    of another session with a similar name is not read as it. A window or pane that Fleet opened is named by its ID instead.
+    of another session with a similar name is not read as it. A pane that Fleet opened is named by its IDs instead, as
+    '=NAME:@WINDOW.%PANE' ({pane:JOB}), and its window as '=NAME:@WINDOW' ({window:JOB}).
     """
     return f"={session}:"
 

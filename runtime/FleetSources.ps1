@@ -173,10 +173,10 @@ function Get-FleetTabColors($Manifest) {
     foreach ($pair in $pairs) {
         $tab = [string]$pair.Key
         $val = $pair.Value
-        if ($tab -cnotmatch '^[a-z0-9][a-z0-9 _-]{0,31}$') {
+        if ($tab -cnotmatch '^[a-z0-9][a-z0-9 _-]{0,31}\z') {
             throw "The TabColors tab name is invalid: $tab"
         }
-        if ($val -isnot [string] -or $val -cnotmatch '^#[0-9A-Fa-f]{6}$') {
+        if ($val -isnot [string] -or $val -cnotmatch '^#[0-9A-Fa-f]{6}\z') {
             throw "The TabColors value must be a #RRGGBB hex color for tab $tab."
         }
         $colors[$tab] = $val
@@ -527,7 +527,7 @@ function Get-FleetWindowProperty([string]$LockHash, [string]$WindowNonce) {
 }
 
 function Get-FleetEvidenceNonce($Evidence) {
-    if ((Test-FleetProperty $Evidence 'LaunchNonce') -and $Evidence.LaunchNonce -is [string] -and $Evidence.LaunchNonce -cmatch '^[a-f0-9]{32}$') {
+    if ((Test-FleetProperty $Evidence 'LaunchNonce') -and $Evidence.LaunchNonce -is [string] -and $Evidence.LaunchNonce -cmatch '^[a-f0-9]{32}\z') {
         return $Evidence.LaunchNonce
     }
     if ((Test-FleetProperty $Evidence 'WindowName') -and $Evidence.WindowName -is [string] -and $Evidence.WindowName -cmatch '^AgentFleetJob-[a-f0-9]+-[a-z][a-z0-9-]{0,31}-(?<nonce>[a-f0-9]{32})$') {
@@ -774,14 +774,14 @@ function Read-FleetLaunchContext([string]$Path, [bool]$AllowCustomArgsAndEnv = $
             throw "The launch context field is invalid: $field"
         }
     }
-    if ($context.Nonce -cnotmatch '^[a-f0-9]{32}$') { throw 'The launch context nonce is invalid.' }
+    if ($context.Nonce -cnotmatch '^[a-f0-9]{32}\z') { throw 'The launch context nonce is invalid.' }
     if ($context.Id -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') { throw 'The launch context job ID is invalid.' }
     if ($context.Client -cnotin @('Codex','Claude','Antigravity','OpenCode')) { throw 'The launch context client is unsupported.' }
     Assert-FleetAbsolutePath $context.Directory
     Assert-FleetAbsolutePath $context.GitDirectory
     Assert-FleetAbsolutePath $context.NativeExecutable
     if ((Test-FleetProperty $context 'Tab') -and $null -ne $context.Tab) {
-        if ($context.Tab -isnot [string] -or $context.Tab -cnotmatch '^[a-z0-9][a-z0-9 _-]{0,31}$') {
+        if ($context.Tab -isnot [string] -or $context.Tab -cnotmatch '^[a-z0-9][a-z0-9 _-]{0,31}\z') {
             throw 'The launch context Tab field is invalid.'
         }
     }
@@ -811,7 +811,7 @@ function Read-FleetLaunchContext([string]$Path, [bool]$AllowCustomArgsAndEnv = $
         if ($context.Layout -isnot [string] -or $context.Layout -cnotin @('JobWindows', 'SingleWindow')) {
             throw 'The launch context layout is invalid.'
         }
-        if ($context.Layout -ceq 'SingleWindow' -and (-not (Test-FleetProperty $context 'WindowNonce') -or $context.WindowNonce -isnot [string] -or $context.WindowNonce -cnotmatch '^[a-f0-9]{32}$')) {
+        if ($context.Layout -ceq 'SingleWindow' -and (-not (Test-FleetProperty $context 'WindowNonce') -or $context.WindowNonce -isnot [string] -or $context.WindowNonce -cnotmatch '^[a-f0-9]{32}\z')) {
             throw 'The launch context window nonce is invalid.'
         }
     }
@@ -859,7 +859,7 @@ function New-FleetInvocationRecord($Context, [string]$ContextPath, [string]$Runt
     $releasePath = Join-Path $RuntimeDirectory 'release.json'
     if ([IO.File]::Exists($releasePath)) {
         $release = [IO.File]::ReadAllText($releasePath) | ConvertFrom-Json -ErrorAction Stop
-        if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+        if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') {
             throw 'The Fleet runtime version metadata is invalid.'
         }
         $runtimeVersion = $release.Version

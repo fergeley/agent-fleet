@@ -249,9 +249,15 @@ class RealTmuxTests(unittest.TestCase):
         manifest = self.manifest("SingleWindow", "Claude", "Claude")
         plan = af.build_launch_plan(manifest, self.install)["Sessions"][0]
         commands = plan["TmuxCommands"]
-        commands[1][1:1] = ["-l", "bogus"]  # a size that tmux cannot read
-        with self.assertRaises(subprocess.CalledProcessError):
+        # After the -t pair, so that tmux_target_index still finds the target and tmux_target_exists decides.
+        at = commands[1].index("-c")
+        commands[1][at:at] = ["-l", "bogus"]  # a size that tmux cannot read
+        self.assertIsNotNone(af.tmux_target_index(commands[1]))
+        with self.assertRaises(af.TmuxStepError) as raised:
             af.run_session_plan(plan["SessionName"], commands, plan["StepJobs"])
+        # tmux's own size error, not "can't find pane", which a failed lookup would give
+        self.assertIn("invalid", str(raised.exception))
+        self.assertNotIn("can't find", str(raised.exception))
 
     def test_a_job_whose_args_hold_t_opens_normally(self) -> None:
         # P6-1: the Args are the client's. The step that opens the session has no target, so none of them is one.

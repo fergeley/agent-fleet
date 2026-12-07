@@ -15,7 +15,7 @@ function Get-FleetUpdateFiles([int]$Protocol = 3) {
 
 function Get-FleetEntryLockHash([string]$InstallRoot, [string]$Profile = '') {
     if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') {
-        throw 'The Fleet profile name must match ^[a-z][a-z0-9-]{0,31}$.'
+        throw "The Fleet profile name is invalid (use 1-32 lowercase letters, digits, or hyphens): $Profile"
     }
     if (-not ('FleetStartFolder' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -85,7 +85,7 @@ function Read-FleetRelease([string]$Path) {
         throw 'The Fleet release manifest has invalid fields.'
     }
     if ($release.Protocol -isnot [long] -or $release.Protocol -notin @(2, 3)) { throw 'The Fleet update protocol is incompatible.' }
-    if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+    if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') {
         throw 'The Fleet release version is invalid.'
     }
     if ($release.Files -isnot [System.Collections.IDictionary]) { throw 'The Fleet release file list is invalid.' }
@@ -93,7 +93,7 @@ function Read-FleetRelease([string]$Path) {
     if (@($release.Files.Keys).Count -ne $expected.Count) { throw 'The Fleet release file list is incomplete.' }
     foreach ($name in $expected) {
         if (-not $release.Files.Contains($name) -or $release.Files[$name] -isnot [string] -or
-            $release.Files[$name] -cnotmatch '^[A-F0-9]{64}$') {
+            $release.Files[$name] -cnotmatch '^[A-F0-9]{64}\z') {
             throw "The Fleet release digest is invalid: $name"
         }
     }
@@ -198,10 +198,10 @@ function Publish-FleetNotifyFiles([string]$InstallRoot, [string]$SourceRoot, [Sy
 
 function Resolve-FleetRuntime([string]$InstallRoot, $Receipt) {
     $relative = [string]$Receipt.RuntimeDirectory
-    if ($relative -cnotmatch '^versions/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{32}$') {
+    if ($relative -cnotmatch '^versions/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{32}\z') {
         throw 'The Fleet runtime pointer is invalid.'
     }
-    if ($Receipt.UpdateProtocol -notin @(2, 3) -or $Receipt.ReleaseVersion -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+    if ($Receipt.UpdateProtocol -notin @(2, 3) -or $Receipt.ReleaseVersion -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') {
         throw 'The Fleet installation receipt is incompatible.'
     }
     $runtime = Join-Path $InstallRoot $relative

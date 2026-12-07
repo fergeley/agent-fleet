@@ -114,6 +114,15 @@ class AgentFleetUnixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "4 panes per tab"):
             af.validate_manifest(over_tab)
 
+    def test_tab_colors_that_end_with_a_newline_are_refused(self) -> None:
+        # P7-1: $ also matches before a final newline, so these once passed.
+        for colors in ({"hub": "#40a02b\n"}, {"hub\n": "#40a02b"}):
+            with self.subTest(colors=colors):
+                manifest = self.base_manifest()
+                manifest["TabColors"] = colors
+                with self.assertRaises(ValueError):
+                    af.validate_manifest(manifest)
+
     def test_rejects_git_dir_in_job_env(self) -> None:
         bad = self.base_manifest()
         bad["Jobs"][0]["Env"] = {"GIT_DIR": "/tmp/other"}
@@ -921,6 +930,24 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(second["State"], "already-running")
         self.assertEqual(len(self.procs), 1)
         self.assertEqual(len(record.read_text(encoding="utf-8").split()), 1)
+
+    def test_an_empty_ollama_env_value_removes_the_variable_for_the_server(self) -> None:
+        # P7-2: Windows removes a variable that OllamaEnv gives as "", so Unix does the same.
+        manifest, _, _ = self.ollama_stub(free_port())
+        manifest["OllamaEnv"]["EMPTY_ME"] = ""
+        seen: dict = {}
+
+        def exiting(cmd, **kwargs):
+            seen.update(kwargs["env"])
+            proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"], **kwargs)
+            self.procs.append(proc)
+            return proc
+
+        with mock.patch.dict(os.environ, {"EMPTY_ME": "from the shell", "KEPT_BY_SHELL": "x"}):
+            af.start_ollama_server(manifest, self.work / "state", ready_timeout=20.0, popen=exiting)
+        self.assertFalse("EMPTY_ME" in seen, "EMPTY_ME reached the server")  # not assertNotIn: a failure would print the whole environment
+        self.assertEqual(seen["KEPT_BY_SHELL"], "x")
+        self.assertEqual(seen["OLLAMA_HOST"], manifest["OllamaEnv"]["OLLAMA_HOST"])
 
     def test_start_ollama_reports_exit_and_slow_start_and_spawn_errors(self) -> None:
         port = free_port()
