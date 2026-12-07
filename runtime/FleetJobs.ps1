@@ -1016,16 +1016,32 @@ function Test-FleetCiRun([string]$Value) {
     $ci -ne '' -and $ci -notin @('0', 'false')
 }
 
+# True when -NonInteractive is among the parameters of pwsh itself. Both pwsh 7 and Windows PowerShell 5.1 read a parameter
+# with one dash or a slash, in any case, and by an unambiguous prefix of its name: -noni is the shortest for this one, and
+# -non is refused. pwsh 7 also takes two dashes. -Command, -CommandWithArgs, -EncodedCommand and -File in every spelling,
+# prefixes included, end the parameters of pwsh: what follows belongs to the command or the script.
+# Limit: a script path with no -File, which pwsh 7 also reads as the end of its parameters, is not looked for, so
+# `pwsh script.ps1 -NonInteractive` counts as non-interactive. The session then uses the saved choice and shows no window.
+function Test-FleetNonInteractiveArguments([string[]]$Arguments) {
+    foreach ($argument in @($Arguments)) {
+        if ($argument -cnotmatch '^(?:--?|/)([A-Za-z]+)$') { continue }
+        $name = $Matches[1].ToLowerInvariant()
+        if ($name.Length -ge 4 -and 'noninteractive'.StartsWith($name, [StringComparison]::Ordinal)) { return $true }
+        if ($name -ceq 'ec' -or $name -ceq 'cwa') { return $false }
+        foreach ($ender in @('command', 'commandwithargs', 'encodedcommand', 'file')) {
+            if ($ender.StartsWith($name, [StringComparison]::Ordinal)) { return $false }
+        }
+    }
+    $false
+}
+
 # False for a service, a CI run, a shell started with -NonInteractive or one whose input is redirected, such as an
-# agent's shell. The launch selector shows its window only in an interactive session.
-function Test-FleetInteractiveSession {
+# agent's shell. The launch selector shows its window only in an interactive session. $Arguments is the command line of
+# this shell, and a test passes its own.
+function Test-FleetInteractiveSession([string[]]$Arguments = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)) {
     if (-not [Environment]::UserInteractive) { return $false }
     if (Test-FleetCiRun $env:CI) { return $false }
-    foreach ($argument in @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)) {
-        if ($argument -match '^[-/]noni') { return $false }
-        # The arguments after the script or command belong to it, not to pwsh.
-        if ($argument -match '^[-/](f|file|c|command|ec|e|encodedcommand)$') { break }
-    }
+    if (Test-FleetNonInteractiveArguments $Arguments) { return $false }
     try { if ([Console]::IsInputRedirected) { return $false } } catch { }
     $true
 }
@@ -1080,18 +1096,34 @@ function Invoke-FleetLaunchSelection($Manifest, [string]$InstallRoot, [string]$P
     foreach ($job in $model.Jobs) {
         $jobs[$job.Id] = (Test-FleetProperty $choice.Jobs $job.Id) -and [bool]$choice.Jobs.($job.Id)
     }
-    # The locked launch reads the choice from the file. If the file cannot be written, the launch would apply an older
-    # choice, so the result is error and Start-Fleet starts nothing.
+    # The file is the memory of later launches. This launch applies the choice itself (Start-Fleet passes it on), so a
+    # save by another Fleet command after this one cannot change what opens. A choice that cannot be saved starts
+    # nothing, so that the person is not given a launch that the next one would not repeat.
+    $selection = [pscustomobject]@{
+        DontAskAgain = [bool]$choice.DontAskAgain
+        Jobs = $jobs
+        Ollama = ([bool]$choice.Ollama -and $model.Ollama.Available)
+    }
     try {
-        Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) ([pscustomobject]@{
-            DontAskAgain = [bool]$choice.DontAskAgain
-            Jobs = $jobs
-            Ollama = ([bool]$choice.Ollama -and $model.Ollama.Available)
-        })
+        Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) $selection
     } catch {
         return [pscustomobject]@{ Result = 'error'; Prompted = $true; Reason = 'not-saved'; Message = "Agent Fleet could not save your launch choice, so it started nothing: $($_.Exception.Message)" }
     }
-    [pscustomobject]@{ Result = 'launch'; Prompted = $true; Reason = 'selected' }
+    [pscustomobject]@{ Result = 'launch'; Prompted = $true; Reason = 'selected'; Selection = $selection }
+}
+
+# The selection that the launch selector returned, from the JSON that Start-Fleet passes to the launch. It has the form
+# of Get-FleetSavedLaunchSelection, and no saved file is read.
+function Get-FleetChosenLaunchSelection($Manifest, [string]$ChoiceJson) {
+    $choice = try { ConvertFrom-FleetManifestJson $ChoiceJson } catch { throw "The launch choice cannot be read: $($_.Exception.Message)" }
+    $valid = $choice -is [pscustomobject] -and $choice.Jobs -is [pscustomobject] -and $choice.Ollama -is [bool] -and $choice.DontAskAgain -is [bool]
+    if ($valid) { foreach ($property in $choice.Jobs.PSObject.Properties) { if ($property.Value -isnot [bool]) { $valid = $false } } }
+    if (-not $valid) { throw 'The launch choice cannot be read: it must hold Jobs (job IDs to true or false), Ollama and DontAskAgain.' }
+    $jobs = [ordered]@{}
+    foreach ($property in $choice.Jobs.PSObject.Properties) { $jobs[$property.Name] = $property.Value }
+    $selection = Get-FleetLaunchSelection $Manifest ([pscustomobject]@{ DontAskAgain = $choice.DontAskAgain; Jobs = $jobs; Ollama = $choice.Ollama })
+    $selection | Add-Member -NotePropertyName Problem -NotePropertyValue ''
+    $selection
 }
 
 # The launch selector window. Returns $null when the person cancels.
@@ -1300,9 +1332,16 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
                 $result.Listening = $true
                 # The second server stops at once when the address is in use, so another one answers: give the process a moment to stop.
                 if ($process.WaitForExit($SettleMilliseconds)) {
-                    $result.State = 'already-running'
-                    $result.Pid = $null
-                    $result.Message = "A server already listens on $address. The ollama serve that Fleet started stopped."
+                    # The answer may have been Fleet's own server, which then stopped. Another server still listens only if a second probe finds one.
+                    if (Test-FleetTcpListening $plan.Endpoint.Host $plan.Endpoint.Port 250) {
+                        $result.State = 'already-running'
+                        $result.Pid = $null
+                        $result.Message = "A server already listens on $address. The ollama serve that Fleet started stopped."
+                    } else {
+                        $code = try { $process.ExitCode } catch { 'unknown' }
+                        $result.Listening = $false
+                        $result.Message = "ollama serve exited with code $code before it listened on $address."
+                    }
                 } else {
                     $result.State = 'started'
                     $result.Message = "Started ollama serve on $address."

@@ -780,7 +780,7 @@ function Read-FleetLaunchContext([string]$Path, [bool]$AllowCustomArgsAndEnv = $
     Assert-FleetAbsolutePath $context.Directory
     Assert-FleetAbsolutePath $context.GitDirectory
     Assert-FleetAbsolutePath $context.NativeExecutable
-    if (Test-FleetProperty $context 'Tab' -and $null -ne $context.Tab) {
+    if ((Test-FleetProperty $context 'Tab') -and $null -ne $context.Tab) {
         if ($context.Tab -isnot [string] -or $context.Tab -cnotmatch '^[a-z0-9][a-z0-9 _-]{0,31}$') {
             throw 'The launch context Tab field is invalid.'
         }
@@ -793,7 +793,7 @@ function Read-FleetLaunchContext([string]$Path, [bool]$AllowCustomArgsAndEnv = $
             if ($arg -isnot [string]) { throw 'The launch context NativeArguments entries must be strings.' }
         }
     }
-    if (Test-FleetProperty $context 'NativeEnv' -and $null -ne $context.NativeEnv) {
+    if ((Test-FleetProperty $context 'NativeEnv') -and $null -ne $context.NativeEnv) {
         if ($context.NativeEnv -is [string] -or $context.NativeEnv -is [Array]) {
             throw 'The launch context NativeEnv field is invalid.'
         }

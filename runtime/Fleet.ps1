@@ -46,6 +46,7 @@ param(
     [switch]$SelectLaunch,
     [switch]$Select,
     [scriptblock]$LaunchSelector = $null,
+    [string]$LaunchChoice = '',
     [string]$InstallRoot = $PSScriptRoot
 )
 
@@ -134,7 +135,7 @@ if ($SelectLaunch) {
         if ($Select) { throw }
         $decision = [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = $(if ($selectStage -ceq 'manifest') { 'manifest' } else { 'unavailable' }); Message = $_.Exception.Message }
     }
-    $decision | ConvertTo-Json -Compress
+    $decision | ConvertTo-Json -Compress -Depth 4
     exit 0
 }
 
@@ -260,7 +261,11 @@ if ($PrintPlan) {
 
 # A full launch opens the jobs of the saved launch selection and starts the services that it selects. -Job,
 # -ResetPending and -Arrange act on jobs only.
-$launchSelection = if (-not $Job -and -not $ResetPending -and -not $Arrange) { Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile } else { $null }
+# Start-Fleet passes the choice that the selector returned in -LaunchChoice. Without it no selector ran, and the saved file decides.
+$launchSelection = $null
+if (-not $Job -and -not $ResetPending -and -not $Arrange) {
+    $launchSelection = if ($LaunchChoice) { Get-FleetChosenLaunchSelection $manifest $LaunchChoice } else { Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile }
+}
 # Assigned directly: an if expression would turn an empty selection into $null, which means every job.
 $launchIds = $null
 if ($launchSelection) { $launchIds = [string[]]@($launchSelection.SelectedJobs) }

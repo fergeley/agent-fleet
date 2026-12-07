@@ -111,11 +111,13 @@ $fullLaunch = -not $selectConflicts
 $notice = $null
 $noticeExitCode = 1
 $rollbackHint = $true
+$launchChoice = $null
 try {
     . (Join-Path $installRoot 'FleetUpdate.ps1')
     if ($fullLaunch) {
         # The selector runs before the launch lock: the person can take as long as they like, and -Status, -Dispatch
-        # or -Arrange in another shell do not wait for them. The launch then applies the choice that it saved.
+        # or -Arrange in another shell do not wait for them. The launch then applies the choice that the selector
+        # returned, not the file that it saved to, so a save by another Fleet command in between changes nothing.
         $selectorScript = $null
         try {
             $preReceipt = Get-Content -LiteralPath (Join-Path $installRoot 'installation.json') -Raw | ConvertFrom-Json
@@ -149,6 +151,7 @@ try {
                 $rollbackHint = $false
                 throw $decision.Message
             }
+            if ($decision.Prompted -and $null -ne $decision.Selection) { $launchChoice = $decision.Selection | ConvertTo-Json -Compress -Depth 4 }
             # The selector threw before anyone chose, for example because WinForms could not load: the launch uses the saved
             # choice. A session without a desktop does not get here: it answers 'non-interactive'. A manifest that cannot be read
             # or launched has Reason 'manifest' and no warning here, because the locked launch below reports that error.
@@ -286,6 +289,8 @@ try {
         if ($ResetPending) { $launch.ResetPending = $true }
         if ($Arrange) { $launch.Arrange = $true }
         if ($Quiet) { $launch.Quiet = $true }
+        # A runtime that an update brought in since the selector ran may not take it, and then reads the saved file.
+        if ($launchChoice -and (Get-Command -Name (Join-Path $runtime 'Fleet.ps1') -CommandType ExternalScript).Parameters.ContainsKey('LaunchChoice')) { $launch.LaunchChoice = $launchChoice }
         $global:LASTEXITCODE = 0
         & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch
         $fleetExitCode = $LASTEXITCODE

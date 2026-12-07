@@ -278,6 +278,31 @@ static class StubWindow {
         Write-Output 'PASS: P4-3 a date-like Env value and Args entry reach the pane as strings.'
     }
 
+    # P5-5: a hand-written context whose Tab and NativeEnv are null. `Test-FleetProperty $context 'Tab' -and $null -ne $context.Tab`
+    # passed -and as an argument, so a property that exists was read whatever its value, and null failed the type check.
+    $p55Plan = @(Get-FleetJobs $manifest $installRoot (Join-Path $installRoot 'Open-Fleet.ps1'))[0]
+    $p55Fields = [ordered]@{
+        Nonce = $p55Plan.Nonce; InstallationTag = $lockHash; Id = $p55Plan.Id; Client = $p55Plan.Client
+        Directory = $p55Plan.Directory; GitDirectory = $p55Plan.GitDirectory; ObservedHead = $p55Plan.ObservedHead
+        NativeExecutable = $p55Plan.NativeExecutable; WindowName = $p55Plan.WindowName; Title = $p55Plan.Title; TitleMode = 'Console'
+        Tab = $null; NativeArguments = @(); NativeEnv = $null
+    }
+    [IO.File]::WriteAllText($p55Plan.ContextPath, ($p55Fields | ConvertTo-Json -Depth 6))
+    try { $p55Context = Read-FleetLaunchContext $p55Plan.ContextPath $true $installRoot }
+    catch { throw "P5-5: a launch context with a null Tab and a null NativeEnv was refused: $($_.Exception.Message)" }
+    if ($null -ne $p55Context.Tab -or $null -ne $p55Context.NativeEnv) { throw 'P5-5: the null Tab or NativeEnv of the launch context changed.' }
+    # A value that is not null is still checked.
+    foreach ($p55Bad in @(@{ Tab = 5 }, @{ NativeEnv = 'x' })) {
+        $p55Copy = [ordered]@{}
+        foreach ($p55Key in $p55Fields.Keys) { $p55Copy[$p55Key] = $p55Fields[$p55Key] }
+        foreach ($p55Key in $p55Bad.Keys) { $p55Copy[$p55Key] = $p55Bad[$p55Key] }
+        [IO.File]::WriteAllText($p55Plan.ContextPath, ($p55Copy | ConvertTo-Json -Depth 6))
+        $p55Refused = $false
+        try { [void](Read-FleetLaunchContext $p55Plan.ContextPath $true $installRoot) } catch { $p55Refused = $_.Exception.Message -match 'Tab field is invalid|NativeEnv field is invalid' }
+        if (-not $p55Refused) { throw "P5-5: a launch context with $($p55Bad.Keys -join '') set to a bad value was accepted." }
+    }
+    Write-Output 'PASS: P5-5 a launch context with a null Tab and a null NativeEnv is read.'
+
     # 3. Get-FleetLifecycleStatus with Git dirty state + Claude JSON stub, plus New-FleetWorktree / Dispatch / Queue.
     [IO.File]::WriteAllText((Join-Path $workers[0] 'dirty.txt'), 'x')
     $status = Get-FleetLifecycleStatus $installRoot $lockHash ''
@@ -1462,6 +1487,38 @@ public static class FleetTestWindows {
         if ($exitedResult.State -cne 'unavailable' -or $exitedResult.Message -cne (Get-TestMessage 'O7' @{ code = $exitedCode; addr = $exitedResult.Host })) { throw "A server that exited was not reported with O7: $($exitedResult | ConvertTo-Json -Compress)" }
         Write-Output 'PASS: Start-FleetOllamaServer starts once, never twice, and reports a missing or failed ollama as unavailable.'
 
+        # P5-3: -NonInteractive in every spelling that pwsh 7 and Windows PowerShell 5.1 accept (checked in both: one dash or a slash,
+        # any case, any prefix down to -noni, and two dashes in pwsh 7), and the parameters that end those of pwsh.
+        foreach ($niForm in @('-NonInteractive', '-noninteractive', '-NONINTERACTIVE', '--NonInteractive', '/NonInteractive', '/noninteractive',
+            '-NonInteractiv', '-NonInteract', '-NonInter', '-NonI', '-Noni', '--noni', '/noni', '-NONI')) {
+            foreach ($niBefore in @(@(), @('-NoProfile'), @('-NoLogo', '-ExecutionPolicy', 'Bypass', '-NoProfile'))) {
+                if (-not (Test-FleetNonInteractiveArguments (@($niBefore) + $niForm + @('-File', 'x.ps1')))) { throw "P5-3: $niForm after '$($niBefore -join ' ')' was not read as -NonInteractive." }
+            }
+        }
+        foreach ($niForm in @('-NoProfile', '-NoLogo', '-NoExit', '-nop', '-nol', '-noe', '-Non', '-No', '-N', '-n', '-NonInteractiveX', '-Nonx', '-File', 'noni', 'x.ps1', '')) {
+            if (Test-FleetNonInteractiveArguments @('-NoProfile', $niForm, '-Command', 'x')) { throw "P5-3: '$niForm' was read as -NonInteractive." }
+        }
+        # What follows -Command, -CommandWithArgs, -EncodedCommand or -File, in any spelling, belongs to the command or the script.
+        $niEnders = @('-Command', '-command', '-c', '-co', '-com', '-comm', '-comma', '-comman', '-CommandWithArgs', '-commandwithargs', '-cwa', '-CWA',
+            '-EncodedCommand', '-encodedcommand', '-e', '-en', '-enc', '-enco', '-encod', '-encode', '-encoded', '-encodedc', '-encodedco', '-encodedcom', '-encodedcomm',
+            '-encodedcomma', '-encodedcomman', '-ec', '-EC', '-File', '-file', '-f', '-fi', '-fil', '--command', '--file', '--c', '--f', '/command', '/c', '/file', '/f')
+        foreach ($niEnder in $niEnders) {
+            if (Test-FleetNonInteractiveArguments @('-NoProfile', $niEnder, 'x', '-NonInteractive')) { throw "P5-3: -NonInteractive after $niEnder was read as a parameter of pwsh." }
+            if (-not (Test-FleetNonInteractiveArguments @('-NonInteractive', $niEnder, 'x'))) { throw "P5-3: -NonInteractive before $niEnder was not read." }
+        }
+        # The injected list decides Test-FleetInteractiveSession, in a session that is otherwise interactive for this test.
+        $niSession = Test-FleetInteractiveSession -Arguments @('-NoProfile', '-NonInteractive', '-File', 'x.ps1')
+        if ($niSession) { throw 'P5-3: Test-FleetInteractiveSession ignored -NonInteractive in its argument list.' }
+        # A real shell: the command line that it gives is read as -NonInteractive in every spelling, and by that spelling only.
+        foreach ($niShell in @($pwshExe)) {
+            foreach ($niReal in @(@('-NonInteractive', $true), @('-noni', $true), @('/NonInteractive', $true), @('-NoLogo', $false))) {
+                $niCommand = ". '$(Join-Path $runtimeRoot 'FleetJobs.ps1')'; Test-FleetNonInteractiveArguments @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)"
+                $niText = (& $niShell -NoProfile $niReal[0] -Command $niCommand 2>&1 | Out-String).Trim()
+                if ($niText -cne [string]$niReal[1]) { throw "P5-3: $(Split-Path -Leaf $niShell) $($niReal[0]) read as '$niText', not $($niReal[1])." }
+            }
+        }
+        Write-Output 'PASS: P5-3 -NonInteractive is read in every spelling that pwsh accepts, and -Command, -File and -EncodedCommand end its parameters.'
+
         # 10c2. A plan with a problem, a folder with brackets, and an address that another program takes.
         # An OllamaEnv that is not valid and port 0 give the same status as the Unix launcher: no probe, the detected ollama.exe kept.
         foreach ($check in @(
@@ -1520,6 +1577,21 @@ public static class FleetTestWindows {
         }
         if ($aliveResult.State -cne 'started' -or -not $aliveResult.Listening -or -not $aliveResult.Pid -or $aliveResult.Message -cne (Get-TestMessage 'O6' @{ addr = "127.0.0.1:$takenPort" })) {
             throw "A20: a server that stayed up was not started with O6: $($aliveResult | ConvertTo-Json -Compress)"
+        }
+        # P5-2: Fleet's own server listened and then stopped within the settle time, and no other server listens. The answer was then
+        # its own, so the state is unavailable with the exit code. The probe answers true once, for the first loop probe only.
+        $probeLog.Calls = 0
+        Set-Item -Path Function:Test-FleetTcpListening -Value ({
+            param([string]$HostName, [int]$Port, [int]$TimeoutMilliseconds = 500)
+            $probeLog.Calls++
+            $probeLog.Calls -eq 2
+        }.GetNewClosure())
+        try { $stoppedResult = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $pwshExe $takenPort) 15000 10000 }
+        finally { Set-Item -Path Function:Test-FleetTcpListening -Value $probeReal }
+        $stoppedCode = [regex]::Match($stoppedResult.Message, 'exited with code (\w+) before').Groups[1].Value
+        if ($stoppedResult.State -cne 'unavailable' -or $stoppedResult.Listening -or $stoppedResult.Executable -cne $pwshExe -or
+            $stoppedResult.Message -cne (Get-TestMessage 'O7' @{ code = $stoppedCode; addr = "127.0.0.1:$takenPort" })) {
+            throw "P5-2: a server that listened and stopped, with no other server, was not unavailable with O7: $($stoppedResult | ConvertTo-Json -Compress)"
         }
         # O8: the server stays up but nothing answers before the deadline.
         Set-Item -Path Function:Test-FleetTcpListening -Value ({ param([string]$HostName, [int]$Port, [int]$TimeoutMilliseconds = 500) $false })
@@ -1682,6 +1754,53 @@ public static class FleetTestWindows {
         $lrRun = Invoke-TestStartFleet $lrStart @{ Select = $true; LaunchSelector = $testSelector; NoUpdate = $true }
         if ($global:FleetTestSelector.Calls -ne 1 -or $lrRun.ExitCode -ne 0 -or -not $global:FleetTestSelector.Model.DontAskAgain -or (ConvertFrom-TestJsonOutput $lrRun.Text).Result -cne 'skipped') {
             throw "-Select did not open the selector over a remembered choice: calls $($global:FleetTestSelector.Calls), exit $($lrRun.ExitCode), $($lrRun.Text) $($lrRun.Other)"
+        }
+        # P5-4: the launch applies the choice that the selector returned, not the file. A child process holds the launch lock while
+        # the selector is open, waits until Start-Fleet has saved the answer, saves another choice (no ollama, not remembered) and
+        # lets go, so that the second save happens before the launch reads anything.
+        Stop-TestServeRuns $stubExe
+        Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'serve-runs.txt') -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $lrPrefs
+        $p54Ready = Join-Path $tmpRoot 'p54-ready.txt'
+        if (Test-Path -LiteralPath $p54Ready) { Remove-Item -LiteralPath $p54Ready }
+        $p54Script = Join-Path $tmpRoot 'p54-second-write.ps1'
+        [IO.File]::WriteAllText($p54Script, @'
+param([string]$MutexName, [string]$Prefs, [string]$Ready)
+$mutex = [Threading.Mutex]::new($false, $MutexName)
+[void]$mutex.WaitOne()
+try {
+    [IO.File]::WriteAllText($Ready, 'held')
+    $limit = [DateTime]::UtcNow.AddSeconds(60)
+    while ([DateTime]::UtcNow -lt $limit) {
+        $text = try { [IO.File]::ReadAllText($Prefs) } catch { '' }
+        if ($text -match 'SavedAtUtc') { break }
+        Start-Sleep -Milliseconds 50
+    }
+    [IO.File]::WriteAllText($Prefs, '{ "SchemaVersion": 1, "DontAskAgain": false, "Jobs": { "job-1": false, "job-2": false, "job-3": false }, "Services": { "Ollama": false } }')
+} finally {
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+}
+'@)
+        $global:FleetTestP54 = @{ Command = ('-NoLogo -NoProfile -NonInteractive -File "{0}" "{1}" "{2}" "{3}"' -f $p54Script, $lrMutexName, $lrPrefs, $p54Ready); Ready = $p54Ready; Process = $null }
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $false; 'job-2' = $false; 'job-3' = $false } $true $true)
+        $global:FleetTestSelector.Before = {
+            $p54 = $global:FleetTestP54
+            $p54.Process = Start-Process -FilePath $global:FleetTestPwsh -ArgumentList $p54.Command -PassThru -WindowStyle Hidden
+            $limit = [DateTime]::UtcNow.AddSeconds(60)
+            while (-not (Test-Path -LiteralPath $p54.Ready) -and [DateTime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 50 }
+        }
+        $lrRun = Invoke-TestStartFleet $lrStart @{ LaunchSelector = $testSelector; NoUpdate = $true }
+        $global:FleetTestSelector.Before = $null
+        if (-not $global:FleetTestP54.Process.WaitForExit(30000)) { throw 'P5-4: the helper that saves the second choice did not finish.' }
+        $p54Saved = Read-TestPreferences $lrPrefs
+        if ($p54Saved.Services.Ollama -ne $false -or $p54Saved.DontAskAgain -ne $false -or -not (Test-Path -LiteralPath $p54Ready)) {
+            throw "P5-4: the second save did not reach the preferences, so the check proves nothing: $([IO.File]::ReadAllText($lrPrefs))"
+        }
+        $p54Outcome = ConvertFrom-TestJsonOutput $lrRun.Text
+        if ($lrRun.ExitCode -ne 0 -or $p54Outcome.Launch.Services.Ollama.State -cne 'started' -or -not $p54Outcome.Launch.DontAskAgain -or @($p54Outcome.Launch.SelectedJobs).Count -ne 0 -or
+            @(Get-TestServeRuns $stubExe).Count -ne 1) {
+            throw "P5-4: the launch applied the file that another command saved, not the choice that the selector returned: exit $($lrRun.ExitCode), $($lrRun.Text) $($lrRun.Other)"
         }
         Write-Output 'PASS: Start-Fleet asks before the launch lock, cancels cleanly, remembers the choice, starts ollama once, and -Select asks again.'
 
@@ -1863,9 +1982,12 @@ public static class FleetTestWindows {
         $ajServes = @(Get-TestServeRuns $stubExe).Count
         # P4-4: the error comes once, from the launch, and Start-Fleet does not also say that the selector could not run. A manifest that is
         # missing or not JSON is the same case. A8 adds the first three cases, P4-4 the last two.
+        # The parser's own message is the reason that the error gives, so each PowerShell is checked against the text that it gives.
+        $ajParserMessage = try { [void](ConvertFrom-FleetManifestJson '{ not json'); '' } catch { $_.Exception.Message }
+        if (-not $ajParserMessage) { throw 'A8: ConvertFrom-Json accepted { not json, so the check of the reason proves nothing.' }
         $ajUnreadable = @(
             @{ Name = 'missing manifest'; Write = $null; Expected = 'The Fleet manifest is missing' },
-            @{ Name = 'manifest that is not JSON'; Write = '{ not json'; Expected = '' })
+            @{ Name = 'manifest that is not JSON'; Write = '{ not json'; Expected = $ajParserMessage })
         $ajCases = @(@($ajBad[0], $ajBad[3], $ajBad[5]) | ForEach-Object { @{ Name = $_.Name; Write = (New-TestLaunchManifest $_.Jobs $stubExe $lrPort | ConvertTo-Json -Depth 7); Expected = $_.Expected } }) + $ajUnreadable
         foreach ($ajCase in $ajCases) {
             if ($null -eq $ajCase.Write) { Remove-Item -LiteralPath $mfPath } else { [IO.File]::WriteAllText($mfPath, $ajCase.Write) }
