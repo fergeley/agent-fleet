@@ -289,7 +289,7 @@ try {
         if ($ResetPending) { $launch.ResetPending = $true }
         if ($Arrange) { $launch.Arrange = $true }
         if ($Quiet) { $launch.Quiet = $true }
-        # A runtime that an update brought in since the selector ran may not take it, and then reads the saved file.
+        # Only an older runtime that -Rollback chose can lack -LaunchChoice. It has no launch selection either, so it opens every job.
         if ($launchChoice -and (Get-Command -Name (Join-Path $runtime 'Fleet.ps1') -CommandType ExternalScript).Parameters.ContainsKey('LaunchChoice')) { $launch.LaunchChoice = $launchChoice }
         $global:LASTEXITCODE = 0
         & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch

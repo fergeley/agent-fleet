@@ -85,7 +85,7 @@ function Read-FleetRelease([string]$Path) {
         throw 'The Fleet release manifest has invalid fields.'
     }
     if ($release.Protocol -isnot [long] -or $release.Protocol -notin @(2, 3)) { throw 'The Fleet update protocol is incompatible.' }
-    if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') {
+    if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
         throw 'The Fleet release version is invalid.'
     }
     if ($release.Files -isnot [System.Collections.IDictionary]) { throw 'The Fleet release file list is invalid.' }
@@ -201,7 +201,7 @@ function Resolve-FleetRuntime([string]$InstallRoot, $Receipt) {
     if ($relative -cnotmatch '^versions/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{32}\z') {
         throw 'The Fleet runtime pointer is invalid.'
     }
-    if ($Receipt.UpdateProtocol -notin @(2, 3) -or $Receipt.ReleaseVersion -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') {
+    if ($Receipt.UpdateProtocol -notin @(2, 3) -or $Receipt.ReleaseVersion -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
         throw 'The Fleet installation receipt is incompatible.'
     }
     $runtime = Join-Path $InstallRoot $relative
@@ -321,7 +321,7 @@ function Get-FleetUpdateSource([string]$InstallRoot) {
             $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
             if ($manifest.PSObject.Properties.Match('UpdateRepo').Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$manifest.UpdateRepo)) {
                 $candidateRepo = ([string]$manifest.UpdateRepo).Trim()
-                if ($candidateRepo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'The UpdateRepo manifest field is invalid.' }
+                if ($candidateRepo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') { throw 'The UpdateRepo manifest field is invalid.' }
                 $repo = $candidateRepo
             }
             if ($manifest.PSObject.Properties.Match('UpdateTransport').Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$manifest.UpdateTransport)) {
@@ -383,7 +383,7 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
             $commitInfo = Invoke-FleetPublicGitHubApi "repos/$($updateSource.Repo)/commits/main" 'application/vnd.github+json' $clock | ConvertFrom-Json -ErrorAction Stop
             $head = ([string]$commitInfo.sha).Trim()
         }
-        if ($head -cnotmatch '^[0-9a-f]{40}$') { throw 'The Fleet source commit is invalid.' }
+        if ($head -cnotmatch '^[0-9a-f]{40}\z') { throw 'The Fleet source commit is invalid.' }
         $status.SourceCommit = $head
         $prefix = "repos/$($updateSource.Repo)/contents/$($updateSource.PathPrefix)"
         try {

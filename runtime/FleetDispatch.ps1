@@ -54,7 +54,7 @@ function Get-FleetGitStatus([string]$Directory) {
         } elseif ($line.StartsWith('# branch.head ', [StringComparison]::Ordinal)) {
             $branch = $line.Substring(14).Trim()
         } elseif ($line.StartsWith('# branch.ab ', [StringComparison]::Ordinal)) {
-            if ($line -match '^\# branch\.ab \+(\d+) -(\d+)$') {
+            if ($line -match '^\# branch\.ab \+([0-9]+) -([0-9]+)\z') {
                 $ahead = [int]$Matches[1]
                 $behind = [int]$Matches[2]
             }
@@ -580,7 +580,7 @@ function Remove-FleetWorktree([string]$Path, [string]$BaseRef = '', [string]$Ins
     $unpushedCount = 0
     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($upstream)) {
         $cntRaw = (& git -C $canonTarget rev-list --count '@{u}..HEAD' 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $cntRaw -match '^\d+$') { $unpushedCount = [int]$cntRaw }
+        if ($LASTEXITCODE -eq 0 -and $cntRaw -match '^[0-9]+\z') { $unpushedCount = [int]$cntRaw }
         if ($unpushedCount -gt 0 -and -not $Force) {
             throw "Worktree has $unpushedCount unpushed commit(s) ahead of $($upstream.Trim()). Push or pass -Force."
         }

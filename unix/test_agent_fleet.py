@@ -500,20 +500,33 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(prefs["Services"], {"Ollama": False})
         self.assertEqual(prefs["Jobs"], {"job-1": False, "job-2": False, "job-3": False})
 
-    def test_a_saved_ollama_choice_is_kept_when_ollama_is_unavailable_and_follows_the_box_when_available(self) -> None:
-        # P8-2: the disabled box says nothing about the service, so a saved true is not overwritten with false.
-        self.save_prefs({"job-1": True, "job-2": True, "job-3": True}, ollama=True)
+    def test_while_ollama_is_unavailable_the_box_can_only_turn_a_saved_on_off(self) -> None:
+        # Owner decision: a saved "on" shows as checked and the person can turn it off, so unchecking saves off. Nothing turns it on.
+        jobs = {"job-1": True, "job-2": True, "job-3": True}
         missing = self.manifest()
         missing["Ollama"] = str(self.work / "missing-ollama")
-        answer = {"Jobs": {"job-1": True, "job-2": True, "job-3": True}, "Ollama": False, "DontAskAgain": True}
-        outcome = af.run_launch_selection(missing, self.install, force_select=True, interactive=True, selector=lambda model: dict(answer))
-        prefs = af.read_launch_preferences(self.prefs_path())
-        self.assertEqual((prefs["Services"], prefs["DontAskAgain"], outcome["Selection"]["Ollama"]), ({"Ollama": True}, True, True))
-        # a box that can be used still follows the answer
+
+        def run(manifest: dict, answer: bool) -> tuple:
+            seen: list = []
+            outcome = af.run_launch_selection(manifest, self.install, force_select=True, interactive=True,
+                                              selector=lambda model: seen.append(model) or {"Jobs": dict(jobs), "Ollama": answer, "DontAskAgain": True})
+            return seen[0]["Ollama"], af.read_launch_preferences(self.prefs_path())["Services"]["Ollama"], outcome["Selection"]["Ollama"]
+
+        # saved on, the person leaves the box as it was: checked, and still saved on
+        self.save_prefs(jobs, ollama=True)
+        shown, saved, applied = run(missing, True)
+        self.assertEqual((shown["Available"], shown["Checked"], saved, applied), (False, True, True, True))
+        # saved on, the person unchecks it: saved off
+        shown, saved, applied = run(missing, False)
+        self.assertEqual((shown["Checked"], saved, applied), (True, False, False))
+        # saved off: the box is unchecked, and an answer of on cannot turn it on
+        shown, saved, applied = run(missing, True)
+        self.assertEqual((shown["Available"], shown["Checked"], saved, applied), (False, False, False, False))
+        # a box that can be used follows the answer, in both directions
         found = self.manifest()
         found["Ollama"] = str(self.cli)
-        af.run_launch_selection(found, self.install, force_select=True, interactive=True, selector=lambda model: dict(answer))
-        self.assertEqual(af.read_launch_preferences(self.prefs_path())["Services"], {"Ollama": False})
+        self.assertEqual(run(found, True)[1:], (True, True))
+        self.assertEqual(run(found, False)[1:], (False, False))
 
     def test_dont_ask_again_skips_the_selector(self) -> None:
         self.save_prefs({"job-1": True, "job-2": False, "job-3": True}, dont_ask=True)
@@ -562,13 +575,13 @@ class LaunchSelectorTests(unittest.TestCase):
 
     # prompt_launch_selection
 
-    def model(self, ollama_available: bool = True) -> dict:
+    def model(self, ollama_available: bool = True, ollama_checked: bool = False) -> dict:
         return {
             "Jobs": [
                 {"Id": "job-1", "Client": "Codex", "Tab": "fleet", "Checked": True},
                 {"Id": "job-2", "Client": "Claude", "Tab": "fleet", "Checked": True},
             ],
-            "Ollama": {"Available": ollama_available, "Checked": False, "Note": "ollama was not found on PATH."},
+            "Ollama": {"Available": ollama_available, "Checked": ollama_checked, "Note": "ollama was not found on PATH."},
             "DontAskAgain": False,
         }
 
@@ -611,8 +624,25 @@ class LaunchSelectorTests(unittest.TestCase):
     def test_prompt_unavailable_ollama_cannot_be_toggled(self) -> None:
         result, shown = self.prompt(["3", ""], self.model(ollama_available=False))
         self.assertFalse(result["Ollama"])
-        self.assertIn("unavailable: ollama was not found on PATH.", shown)
+        self.assertIn("3. [-] Start headless ollama serve (unavailable: ollama was not found on PATH.)", shown)
         self.assertIn("Ollama cannot be started", shown)
+
+    def test_prompt_shows_a_saved_on_ollama_as_checked_while_unavailable_and_lets_the_person_turn_it_off(self) -> None:
+        model = self.model(ollama_available=False, ollama_checked=True)
+        # left alone: still on
+        result, shown = self.prompt([""], model)
+        self.assertTrue(result["Ollama"])
+        self.assertIn("3. [x] Start headless ollama serve (unavailable: ollama was not found on PATH.", shown)
+        # turned off, and then not back on
+        result, shown = self.prompt(["3", "3", ""], model)
+        self.assertFalse(result["Ollama"])
+        self.assertIn("3. [x] Start headless ollama serve", shown)  # the first screen
+        self.assertIn("3. [-] Start headless ollama serve (unavailable: ollama was not found on PATH.)", shown)  # after the first 3
+        self.assertIn("Ollama cannot be started", shown)  # the second 3
+        # a saved on that cannot start is not something to launch, so with no job checked Enter still asks for one
+        result, shown = self.prompt(["1 2", "", "q"], model)
+        self.assertIsNone(result)
+        self.assertIn("Nothing is selected", shown)
 
     # plan, status, main
 
@@ -1110,7 +1140,7 @@ class LaunchSelectorTests(unittest.TestCase):
         calls, _ = self.run_launch_tmux(True, "job-1,job-3", before_attach=lambda: "ollama serve unavailable: no #1", tty=True)
         attach = calls[-1]
         self.assertEqual(attach[:4], ["tmux", "attach-session", "-t", "=fleet-a"])
-        self.assertEqual(attach[4:], [";", "display-message", "-d", "10000", "ollama serve unavailable: no ##1"])
+        self.assertEqual(attach[4:], [";", "display-message", "-d", "10000", "--", "ollama serve unavailable: no ##1"])
         calls, _ = self.run_launch_tmux(True, "job-1,job-3", before_attach=lambda: None, tty=True)
         self.assertEqual(calls[-1], ["tmux", "attach-session", "-t", "=fleet-a"])
         # a tmux that rejects the notice still attaches
@@ -1135,17 +1165,17 @@ class LaunchSelectorTests(unittest.TestCase):
         with mock.patch.object(af.subprocess, "run", side_effect=fake_run):
             af.tmux_attach("switch-client", "fleet-a", "note #1")
         self.assertEqual(calls[0], ["tmux", "display-message", "-p", "#{client_name}"])
-        self.assertEqual(calls[1], ["tmux", "switch-client", "-c", "/dev/pts/8", "-t", "=fleet-a", ";", "display-message", "-c", "/dev/pts/8", "-d", "10000", "note ##1"])
+        self.assertEqual(calls[1], ["tmux", "switch-client", "-c", "/dev/pts/8", "-t", "=fleet-a", ";", "display-message", "-c", "/dev/pts/8", "-d", "10000", "--", "note ##1"])
         self.assertEqual(len(calls), 2)
         # a tmux that names no client gets the plain switch, and an attach never asks
         calls.clear()
         with mock.patch.object(af.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "")) as run, \
                 mock.patch.object(af, "tmux_has_session", return_value=False):
             af.tmux_attach("switch-client", "fleet-a", "note")
-        self.assertEqual(run.call_args_list[1].args[0], ["tmux", "switch-client", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "note"])
+        self.assertEqual(run.call_args_list[1].args[0], ["tmux", "switch-client", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "--", "note"])
         with mock.patch.object(af.subprocess, "run", side_effect=fake_run):
             af.tmux_attach("attach-session", "fleet-a", "note")
-        self.assertEqual(calls, [["tmux", "attach-session", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "note"]])
+        self.assertEqual(calls, [["tmux", "attach-session", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "--", "note"]])
 
     def test_an_attach_that_tmux_cannot_make_says_how_to_attach_by_hand(self) -> None:
         out = io.StringIO()
@@ -1424,10 +1454,12 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(af.tmux_text("#1;"), "##1\\;")
         self.assertEqual(af.tmux_text("a;b"), "a;b")
         self.assertEqual(af.tmux_text("none"), "none")
+        # % starts a strftime conversion in display-message, so it is doubled like #
+        self.assertEqual(af.tmux_text("100% at %H"), "100%% at %%H")
         calls: list = []
         with mock.patch.object(af.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0)):
             af.tmux_attach("attach-session", "fleet-a", "path: /opt/x;")
-        self.assertEqual(calls, [["tmux", "attach-session", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "path: /opt/x\\;"]])
+        self.assertEqual(calls, [["tmux", "attach-session", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "--", "path: /opt/x\\;"]])
 
     def test_a_job_value_that_tmux_would_read_as_a_separator_is_refused_by_validation(self) -> None:
         semicolon_dir = self.root / "semi;"
@@ -1436,6 +1468,16 @@ class LaunchSelectorTests(unittest.TestCase):
             (lambda m: m["Jobs"][0].update(Args=["--a", "x;"]), "A Jobs Args entry for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
             (lambda m: m["Jobs"][0].update(Args=[";"]), "A Jobs Args entry for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
             (lambda m: m["Jobs"][0].update(Env={"K": "a;"}), "The Jobs Env value of K for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
+            # pass 9: the key is an argument of its own for an empty value (env -u KEY;), and part of NAME=value otherwise
+            (lambda m: m["Jobs"][0].update(Env={"K;": ""}), "The Jobs Env key K; for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
+            (lambda m: m["Jobs"][0].update(Env={"K;": "v"}), "The Jobs Env key K; for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
+            (lambda m: m["Jobs"][0].update(Env={";": "v"}), "The Jobs Env key ; for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
+            (lambda m: m["Jobs"][0].update(Env={"-x": "v"}), "The Jobs Env key -x for job-1 cannot start with '-', because env would read it as an option."),
+            (lambda m: m["Jobs"][0].update(Env={"-u": ""}), "The Jobs Env key -u for job-1 cannot start with '-', because env would read it as an option."),
+            (lambda m: m["Jobs"][0].update(Env={"--": "v"}), "The Jobs Env key -- for job-1 cannot start with '-', because env would read it as an option."),
+            (lambda m: m["Jobs"][0].update(Env={"K\x00": "v"}), "The Jobs Env for job-1 cannot contain a NUL character in a key or value."),
+            (lambda m: m["Jobs"][0].update(Env={"K": "a\x00b"}), "The Jobs Env for job-1 cannot contain a NUL character in a key or value."),
+            (lambda m: m["Jobs"][0].update(Args=["a\x00b"]), "A Jobs Args entry for job-1 cannot contain a NUL character."),
             (lambda m: m["Jobs"][0].update(Directory=str(semicolon_dir)), f"The Jobs directory for job-1 cannot contain a semicolon: {semicolon_dir}"),
         ]
         for change, message in cases:
@@ -1451,6 +1493,17 @@ class LaunchSelectorTests(unittest.TestCase):
         manifest["Jobs"][1]["Args"] = ["x;"]
         plan = af.build_launch_plan(manifest, self.install, job_ids=["job-1", "job-3"])
         self.assertEqual([j["Id"] for j in plan["Sessions"][0]["Jobs"]], ["job-1", "job-3"])
+
+    def test_an_env_key_with_other_special_characters_is_kept_as_written(self) -> None:
+        # Only a leading - and a trailing ; are refused. A space, a newline, #, %, or a semicolon in the middle reaches the client as written.
+        for key in ("A B", "A\nB", "A#B", "A%HB", "A;B", ";A", "a-b", "A\\", "A\\;B"):
+            with self.subTest(key=key):
+                manifest = self.manifest()
+                manifest["Jobs"][0]["Env"] = {key: "v"}
+                job = af.build_launch_plan(manifest, self.install)["Sessions"][0]["Jobs"][0]
+                self.assertEqual(job["NativeEnv"], {key: "v"})
+                manifest["Jobs"][0]["Env"] = {key: ""}
+                self.assertEqual(af.build_launch_plan(manifest, self.install)["Sessions"][0]["Jobs"][0]["NativeEnv"], {key: ""})
 
     def test_a_launch_attaches_only_when_stdin_and_stdout_are_terminals(self) -> None:
         class Terminal(io.StringIO):
@@ -1474,7 +1527,7 @@ class LaunchSelectorTests(unittest.TestCase):
         calls, out = self.run_launch_tmux(True, "job-1", before_attach=lambda: "ollama serve unavailable: x", tty=True, code=1)
         line = fleet_message("N6", session="fleet-a", ids="job-3")
         self.assertIn(line, out)
-        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", f"{line} ollama serve unavailable: x"])
+        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", "--", f"{line} ollama serve unavailable: x"])
 
     def test_ollama_host_falls_back_to_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"OLLAMA_HOST": "envhost:1234"}):
@@ -1717,7 +1770,7 @@ class LaunchSelectorTests(unittest.TestCase):
         calls, out = self.run_launch_tmux(True, None, before_attach=lambda: "note", tty=True, code=1)
         self.assertEqual(out, line + "\n")
         self.assertNotIn("already running without", out)
-        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", f"{line} note"])
+        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", "--", f"{line} note"])
         # a JobWindows session holds the one job that its name says
         _, out = self.run_launch_tmux(True, None, layout="JobWindows")
         self.assertNotIn("older Fleet", out)
@@ -2032,7 +2085,7 @@ class LaunchSelectorTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"OLLAMA_HOST": "[::1]:0"}):
             self.assertEqual(af.ollama_state({"Ollama": str(self.cli)}, True)["Message"], fleet_message("O10", raw="[::1]:0"))
         # OllamaEnv problems
-        for env, key in (("bad", "O11"), (["A"], "O11"), ({"A=B": "x"}, "O12"), ({"": "x"}, "O12"), ({" ": "x"}, "O12"), ({"A": 1}, "O12")):
+        for env, key in (("bad", "O11"), (["A"], "O11"), ({"A=B": "x"}, "O12"), ({"": "x"}, "O12"), ({" ": "x"}, "O12"), ({"A": 1}, "O12"), ({"A\x00": "x"}, "O18"), ({"A": "x\x00y"}, "O18")):
             broken = {"Ollama": str(self.cli), "OllamaEnv": env}
             self.assertEqual(af.parse_ollama_env(broken)[1], fleet_message(key), repr(env))
             for result in (af.ollama_state(broken, True), af.start_ollama_server(broken, self.work / "state", popen=mock.Mock())):
@@ -2219,6 +2272,12 @@ class LaunchSelectorTests(unittest.TestCase):
         command = result["TmuxCommand"]
         self.assertEqual((command[command.index("-n") + 1], command[command.index("-c") + 1]), ("feat##1", str(folder).replace("#", "##")))
         self.assertEqual(command[command.index("-c") + 2:], ["env", str(self.cli)])
+
+    def test_a_release_version_is_ascii_digits_only(self) -> None:
+        # \d matches a digit of any script, so "1\u0662.0.0" passed as a version until the expression named 0-9
+        self.assertTrue(af.VERSION_RE.match("12.0.3"))
+        for text in ("1\u0662.0.0", "1.0.0\n", "01.0.0", "1.0", "1.0.0.0"):
+            self.assertIsNone(af.VERSION_RE.match(text), repr(text))
 
     def test_a_job_env_value_of_empty_is_removed_by_env_and_not_set(self) -> None:
         # D-1: "" removes the variable on every platform. env reads -u only before NAME=value, so the unsets come first.

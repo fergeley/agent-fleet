@@ -41,7 +41,7 @@ function Get-FleetStatusFileSet([string]$InstallRoot, [string]$Profile = '') {
     $paths.Add("@count|bindings|$($bindings.Count)")
     foreach ($file in @($bindings | Select-Object -First 128)) {
         $paths.Add($file.FullName)
-        if ($file.Name -cnotmatch '^job-[a-z][a-z0-9-]{0,31}\.(?:pending|instance)\.json$') { continue }
+        if ($file.Name -cnotmatch '^job-[a-z][a-z0-9-]{0,31}\.(?:pending|instance)\.json\z') { continue }
         try {
             $binding = Read-FleetSharedText $file.FullName | ConvertFrom-Json -ErrorAction Stop
             $nonce = Get-FleetEvidenceNonce $binding
@@ -101,7 +101,7 @@ function Get-FleetStatusInvocations($Evidence, [string]$Nonce, [string]$StateDir
     $calls = [Collections.Generic.List[object]]::new()
     foreach ($file in $files) {
         try {
-            if ($file.Name -cnotmatch "^invocation-$Nonce-(?<id>[a-f0-9]{32})\.json$") { throw 'Invocation filename is invalid.' }
+            if ($file.Name -cnotmatch "^invocation-$Nonce-(?<id>[a-f0-9]{32})\.json\z") { throw 'Invocation filename is invalid.' }
             $id = $Matches.id
             if ($file.Length -gt 8192) { throw 'Invocation record exceeds 8 KiB.' }
             $stream = [IO.File]::Open($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
@@ -232,7 +232,7 @@ function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [str
     $instanceById = @{}
     $extras = [Collections.Generic.List[object]]::new()
     foreach ($file in $files) {
-        if ($file.Name -cnotmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.(?<kind>pending|instance)\.json$') {
+        if ($file.Name -cnotmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.(?<kind>pending|instance)\.json\z') {
             Add-FleetStatusDiagnostic $Diagnostics 'binding-unexpected-filename' 'Unexpected job state file name in Fleet state directory.' $file.FullName
             continue
         }
@@ -434,7 +434,7 @@ function Move-FleetEarlierBootPendingMarkers([string]$StateDirectory) {
     $moved = [Collections.Generic.List[string]]::new()
     if ($currentBoot -ceq 'unknown') { return @() }
     foreach ($file in @(Get-ChildItem -LiteralPath $StateDirectory -Filter 'job-*.pending.json' -File)) {
-        if ($file.Name -cnotmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.pending\.json$') { continue }
+        if ($file.Name -cnotmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.pending\.json\z') { continue }
         $id = $Matches.id
         try { $marker = Read-FleetSharedText $file.FullName | ConvertFrom-Json -ErrorAction Stop } catch { continue }
         if (-not (Test-FleetProperty $marker 'BootId') -or $marker.BootId -isnot [string] -or
@@ -572,7 +572,7 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     $liveLayoutByHandle = @{}
     $uncertainState = $false
     foreach ($file in @(Get-ChildItem -LiteralPath $StateDirectory -Filter 'job-*.json')) {
-        if ($file.Name -cnotmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.(?<kind>pending|instance)\.json$') {
+        if ($file.Name -cnotmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.(?<kind>pending|instance)\.json\z') {
             $uncertainState = $true
             continue
         }
@@ -1016,15 +1016,17 @@ function Test-FleetCiRun([string]$Value) {
     $ci -ne '' -and $ci -notin @('0', 'false')
 }
 
-# True when -NonInteractive is among the parameters of pwsh itself. Both pwsh 7 and Windows PowerShell 5.1 read a parameter
-# with one dash or a slash, in any case, and by an unambiguous prefix of its name: -noni is the shortest for this one, and
-# -non is refused. pwsh 7 also takes two dashes. -Command, -CommandWithArgs, -EncodedCommand and -File in every spelling,
-# prefixes included, end the parameters of pwsh: what follows belongs to the command or the script.
+# True when -NonInteractive is among the parameters of pwsh itself. Both pwsh 7 and Windows PowerShell 5.1 trim each
+# argument of white space (a line break, a tab, a no-break space) before they read it, so "-NonInteractive`n" is
+# -NonInteractive and "-File`n" is -File. They read a parameter with one dash or a slash, in any case, and by an unambiguous
+# prefix of its name: -noni is the shortest for this one, and -non is refused. pwsh 7 also takes two dashes. -Command,
+# -CommandWithArgs, -EncodedCommand and -File in every spelling, prefixes included, end the parameters of pwsh: what follows
+# belongs to the command or the script.
 # Limit: a script path with no -File, which pwsh 7 also reads as the end of its parameters, is not looked for, so
 # `pwsh script.ps1 -NonInteractive` counts as non-interactive. The session then uses the saved choice and shows no window.
 function Test-FleetNonInteractiveArguments([string[]]$Arguments) {
     foreach ($argument in @($Arguments)) {
-        if ($argument -cnotmatch '^(?:--?|/)([A-Za-z]+)\z') { continue }
+        if (([string]$argument).Trim() -cnotmatch '^(?:--?|/)([A-Za-z]+)\z') { continue }
         $name = $Matches[1].ToLowerInvariant()
         if ($name.Length -ge 4 -and 'noninteractive'.StartsWith($name, [StringComparison]::Ordinal)) { return $true }
         if ($name -ceq 'ec' -or $name -ceq 'cwa') { return $false }
@@ -1063,7 +1065,8 @@ function New-FleetLaunchSelectorModel($Manifest, $Selection, [string]$Profile = 
         Jobs = @($jobs)
         Ollama = [pscustomobject]@{
             Available = ($null -ne $ollama.Path)
-            Checked = ([bool]$Selection.Ollama -and $null -ne $ollama.Path)
+            # A saved "on" shows as checked while ollama cannot be found: the person can turn it off, but cannot turn it on.
+            Checked = [bool]$Selection.Ollama
             Path = $ollama.Path
             Note = $ollama.Note
         }
@@ -1102,8 +1105,8 @@ function Invoke-FleetLaunchSelection($Manifest, [string]$InstallRoot, [string]$P
     $selection = [pscustomobject]@{
         DontAskAgain = [bool]$choice.DontAskAgain
         Jobs = $jobs
-        # The box is disabled when ollama cannot be found in this session, so the saved value stays and is not overwritten with false.
-        Ollama = if ($model.Ollama.Available) { [bool]$choice.Ollama } else { [bool]$saved.Ollama }
+        # While ollama cannot be found, the box can only turn a saved "on" off: the saved value and the choice must both be on.
+        Ollama = if ($model.Ollama.Available) { [bool]$choice.Ollama } else { [bool]$choice.Ollama -and [bool]$saved.Ollama }
     }
     try {
         Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) $selection
@@ -1166,7 +1169,9 @@ function Show-FleetLaunchSelector($Model) {
 
         $servicesGroup = [Windows.Forms.GroupBox]@{ Text = 'Background services'; AutoSize = $true; AutoSizeMode = $grow; Padding = [Windows.Forms.Padding]::new(8) }
         $servicesPanel = [Windows.Forms.FlowLayoutPanel]@{ FlowDirection = 'TopDown'; WrapContents = $false; AutoSize = $true; AutoSizeMode = $grow; Dock = 'Fill' }
-        $ollamaBox = [Windows.Forms.CheckBox]@{ Text = 'Start headless ollama serve'; AutoSize = $true; Checked = [bool]$Model.Ollama.Checked; Enabled = [bool]$Model.Ollama.Available }
+        # While ollama cannot be found, a saved "on" shows as checked and can be turned off, and then the box stays off.
+        $ollamaAvailable = [bool]$Model.Ollama.Available
+        $ollamaBox = [Windows.Forms.CheckBox]@{ Text = 'Start headless ollama serve'; AutoSize = $true; Checked = [bool]$Model.Ollama.Checked; Enabled = ($ollamaAvailable -or [bool]$Model.Ollama.Checked) }
         $servicesPanel.Controls.Add($ollamaBox)
         if (-not $Model.Ollama.Available) {
             $servicesPanel.Controls.Add([Windows.Forms.Label]@{
@@ -1192,17 +1197,19 @@ function Show-FleetLaunchSelector($Model) {
         $form.AcceptButton = $launch
         $form.CancelButton = $cancel
 
-        # Launch needs at least one job or service.
-        $refresh = { $launch.Enabled = (@($jobBoxes | Where-Object Checked).Count -gt 0) -or ($ollamaBox.Enabled -and $ollamaBox.Checked) }.GetNewClosure()
+        # Launch needs at least one job or service. Ollama that cannot be found starts nothing, so it does not count.
+        $refresh = { $launch.Enabled = (@($jobBoxes | Where-Object Checked).Count -gt 0) -or ($ollamaAvailable -and $ollamaBox.Checked) }.GetNewClosure()
         foreach ($box in $jobBoxes) { $box.Add_CheckedChanged($refresh) }
         $ollamaBox.Add_CheckedChanged($refresh)
+        $ollamaBox.Add_CheckedChanged({ if (-not $ollamaAvailable -and -not $ollamaBox.Checked) { $ollamaBox.Enabled = $false } }.GetNewClosure())
         & $refresh
         $form.Add_Shown({ $this.Activate() })
 
         if ($form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return $null }
         $jobs = [ordered]@{}
         foreach ($box in $jobBoxes) { $jobs[[string]$box.Tag] = $box.Checked }
-        [pscustomobject]@{ Jobs = $jobs; Ollama = ($ollamaBox.Enabled -and $ollamaBox.Checked); DontAskAgain = $dontAsk.Checked }
+        # The box as it stands. While ollama cannot be found, Invoke-FleetLaunchSelection keeps it on only when it was saved on.
+        [pscustomobject]@{ Jobs = $jobs; Ollama = $ollamaBox.Checked; DontAskAgain = $dontAsk.Checked }
     } finally {
         $form.Dispose()
     }

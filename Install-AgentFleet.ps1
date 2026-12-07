@@ -104,7 +104,7 @@ function Get-FleetInitWorktrees([string[]]$Explicit) {
     $porcelain = & git -C $PSScriptRoot worktree list --porcelain 2>$null
     if ($LASTEXITCODE -eq 0 -and $porcelain) {
         foreach ($line in @($porcelain)) {
-            if ($line -match '^worktree\s+(.+)$') {
+            if ($line -match '^worktree\s+(.+)\z') {
                 $path = [IO.Path]::GetFullPath($Matches[1].Trim())
                 if (Test-Path -LiteralPath $path -PathType Container) { $discovered.Add($path) }
             }
@@ -245,7 +245,7 @@ foreach ($field in $selectedClients) {
     if (-not (Test-Path -LiteralPath $manifest.$field -PathType Leaf)) { throw "The configured executable is unavailable: $field" }
 }
 $commandText = @('@echo off', ('"' + $manifest.PowerShell + '" -NoLogo -NoProfile -File "%LOCALAPPDATA%\AgentFleet\Start-Fleet.ps1" %*'), 'exit /b %ERRORLEVEL%') -join "`r`n"
-$ownCommand = '^@echo off\r\n"[^"]+" -NoLogo -NoProfile -File "%LOCALAPPDATA%\\AgentFleet\\Start-Fleet\.ps1" %\*\r\nexit /b %ERRORLEVEL%$'
+$ownCommand = '^@echo off\r\n"[^"]+" -NoLogo -NoProfile -File "%LOCALAPPDATA%\\AgentFleet\\Start-Fleet\.ps1" %\*\r\nexit /b %ERRORLEVEL%\z'
 foreach ($target in @($commandPath,$aliasPath)) {
     if (-not $ForceTakeover -and (Test-Path -LiteralPath $target) -and [IO.File]::ReadAllText($target).TrimEnd() -notmatch $ownCommand) {
         throw "An unrelated command already exists: $target (pass -ForceTakeover to replace existing launchers)."

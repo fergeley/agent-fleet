@@ -220,6 +220,8 @@ function Parse-FleetJobArgs($Entry, [string]$Id) {
     $parsed = [Collections.Generic.List[string]]::new()
     foreach ($item in $Entry.Args) {
         if ($item -isnot [string]) { throw "The Jobs Args entries must be strings for $Id." }
+        # A NUL ends the argument for the program that gets it, and the Unix launcher refuses it too.
+        if ($item.Contains([char]0)) { throw "A Jobs Args entry for $Id cannot contain a NUL character." }
         $parsed.Add($item)
     }
     return ,$parsed.ToArray()
@@ -244,6 +246,12 @@ function Parse-FleetJobEnv($Entry, [string]$Id) {
         if ([string]::IsNullOrWhiteSpace($k) -or $v -isnot [string]) {
             throw "The Jobs Env entries must map non-empty keys to strings for $Id."
         }
+        if ($k.Contains([char]0) -or $v.Contains([char]0)) {
+            # SetEnvironmentVariable cuts a name or a value at the first NUL, so the client would get another environment.
+            throw "The Jobs Env for $Id cannot contain a NUL character in a key or value."
+        }
+        # The Unix launcher also refuses a key that starts with '-' or ends with ';', which env and tmux would read. Nothing
+        # reads a name that way here, because SetEnvironmentVariable takes it as it is.
         if ($k.Contains('=')) {
             # SetEnvironmentVariable refuses a name with '=', so the pane would fail later.
             throw "The Jobs Env key $k for $Id cannot contain '='."
@@ -262,7 +270,7 @@ function Parse-FleetJobTab($Entry, [string]$Id) {
         throw "The Jobs Tab field must be a non-empty string for $Id."
     }
     $tab = $Entry.Tab.Trim()
-    if ($tab -cnotmatch '^[a-z0-9][a-z0-9 _-]{0,31}$') {
+    if ($tab -cnotmatch '^[a-z0-9][a-z0-9 _-]{0,31}\z') {
         throw "The Jobs Tab name is invalid for $Id (use 1-32 letters, digits, spaces, _ or -): $tab"
     }
     return $tab
@@ -380,6 +388,8 @@ function Get-FleetOllamaEnv($Manifest) {
         if ([string]::IsNullOrWhiteSpace($name) -or $name.Contains('=') -or $pair.Value -isnot [string]) {
             throw 'The OllamaEnv manifest field must map non-empty names without ''='' to strings.'
         }
+        # SetEnvironmentVariable cuts a name or a value at the first NUL. The Unix launcher refuses it as well.
+        if ($name.Contains([char]0) -or $pair.Value.Contains([char]0)) { throw 'The OllamaEnv manifest field cannot contain a NUL character.' }
         $parsed[$name] = $pair.Value
     }
     $parsed
@@ -485,7 +495,7 @@ function Get-FleetOllamaEndpoint([string]$HostValue, [switch]$AllowPortZero) {
         $bare = $hostPort.Trim('[', ']')
         $ip = $null
         # IPv4 text is an address only as a strict dotted quad, as Go's ParseIP reads it: no leading zeros, no short forms.
-        $isAddress = ($bare.Contains(':') -and $bare -cmatch '^[0-9A-Fa-f:.]+$') -or $bare -cmatch '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$'
+        $isAddress = ($bare.Contains(':') -and $bare -cmatch '^[0-9A-Fa-f:.]+\z') -or $bare -cmatch '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}\z'
         if ($isAddress -and [Net.IPAddress]::TryParse($bare, [ref]$ip)) { $hostName = $ip.ToString() }
         elseif ($hostPort) { $hostName = $hostPort }
     }
@@ -502,7 +512,8 @@ function Get-FleetOllamaEndpoint([string]$HostValue, [switch]$AllowPortZero) {
     if ($port -eq 0 -and -not $AllowPortZero) { throw (Get-FleetOllamaPortZeroMessage $HostValue) }
 
     # The host that Fleet probes. A zone ("%1") is cut only for the wildcard test: ollama serve listens everywhere then.
-    if ($hostName.Contains(':') -and $hostName -cmatch '^[0-9A-Fa-f:.]+(%.*)?$') {
+    # A zone is any text after the first %, line breaks included: Python cuts it at the first % and reads nothing after it.
+    if ($hostName.Contains(':') -and $hostName -cmatch '^[0-9A-Fa-f:.]+(%[\s\S]*)?\z') {
         $zone = $hostName.IndexOf([char]'%')
         $address = $null
         if ([Net.IPAddress]::TryParse($(if ($zone -ge 0) { $hostName.Substring(0, $zone) } else { $hostName }), [ref]$address)) {
@@ -863,7 +874,7 @@ function New-FleetInvocationRecord($Context, [string]$ContextPath, [string]$Runt
     $releasePath = Join-Path $RuntimeDirectory 'release.json'
     if ([IO.File]::Exists($releasePath)) {
         $release = [IO.File]::ReadAllText($releasePath) | ConvertFrom-Json -ErrorAction Stop
-        if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') {
+        if ($release.Version -isnot [string] -or $release.Version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
             throw 'The Fleet runtime version metadata is invalid.'
         }
         $runtimeVersion = $release.Version

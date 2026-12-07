@@ -181,7 +181,7 @@ public static class FleetNotifyWindow
         [void][FleetNotifyWindow]::GetWindowThreadProcessId([FleetNotifyWindow]::GetForegroundWindow(), [ref]$processId)
         if ($processId -eq 0) { return $false }
         $name = (Get-Process -Id $processId -ErrorAction SilentlyContinue).ProcessName
-        return $name -match '^(WindowsTerminal|wt|OpenConsole|conhost|wezterm-gui|alacritty|Tabby|Hyper)$'
+        return $name -match '^(WindowsTerminal|wt|OpenConsole|conhost|wezterm-gui|alacritty|Tabby|Hyper)\z'
     } catch {
         return $false
     }

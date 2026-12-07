@@ -489,6 +489,15 @@ class RealTmuxTests(unittest.TestCase):
             "Args entry": (lambda m: m["Jobs"][0].update(Args=["--a", "x;"]), "A Jobs Args entry for job-1 cannot end with a semicolon"),
             "lone semicolon": (lambda m: m["Jobs"][0].update(Args=["--a", ";", "kill-server"]), "A Jobs Args entry for job-1 cannot end with a semicolon"),
             "Env value": (lambda m: m["Jobs"][0].update(Env={"K": "x;"}), "The Jobs Env value of K for job-1 cannot end with a semicolon"),
+            # an empty value makes the key an argument of its own (env -u K;), which ended the tmux command and crashed with a traceback
+            "Env key, unset": (lambda m: m["Jobs"][0].update(Env={"K;": ""}), "The Jobs Env key K; for job-1 cannot end with a semicolon"),
+            "Env key, set": (lambda m: m["Jobs"][0].update(Env={"K;": "v"}), "The Jobs Env key K; for job-1 cannot end with a semicolon"),
+            "lone semicolon Env key": (lambda m: m["Jobs"][0].update(Env={";": ""}), "The Jobs Env key ; for job-1 cannot end with a semicolon"),
+            # env read this as an option, so the client never started and the launch still said that the session was ready
+            "Env key with a dash": (lambda m: m["Jobs"][0].update(Env={"-x": "v"}), "The Jobs Env key -x for job-1 cannot start with '-'"),
+            "Env key with a dash, unset": (lambda m: m["Jobs"][0].update(Env={"-x": ""}), "The Jobs Env key -x for job-1 cannot start with '-'"),
+            "Env NUL": (lambda m: m["Jobs"][0].update(Env={"K": "a\x00b"}), "The Jobs Env for job-1 cannot contain a NUL character"),
+            "Args NUL": (lambda m: m["Jobs"][0].update(Args=["a\x00b"]), "A Jobs Args entry for job-1 cannot contain a NUL character"),
             "Directory": (lambda m: m["Jobs"][0].update(Directory=str(semicolon_dir)), f"The Jobs directory for job-1 cannot contain a semicolon: {semicolon_dir}"),
             "client path": (lambda m: m.update(Claude=str(semicolon_client)), "The Claude path cannot end with a semicolon"),
         }
@@ -546,11 +555,44 @@ class RealTmuxTests(unittest.TestCase):
 
     def test_a_notice_that_ends_with_a_semicolon_reaches_tmux_unchanged(self) -> None:
         self.sentinel()
-        for text in ("note;", "note\\;", "#1;", ";", "a;b"):
+        # %H would show the hour, and -x would be read as an option, without the doubled % and the -- of tmux_attach
+        for text in ("note;", "note\\;", "#1;", ";", "a;b", "100% at %H", "%%", "-x", "-d 5", "--"):
             with self.subTest(text):
-                shown = self.tmux("display-message", "-p", af.tmux_text(text))
+                shown = self.tmux("display-message", "-p", "--", af.tmux_text(text))
                 self.assertEqual(shown.stdout, text + "\n")
                 self.assertEqual(shown.stderr, "")
+
+    def test_env_keys_and_values_with_other_special_characters_reach_the_client_as_written(self) -> None:
+        # The kinds that are not refused must work: a name with a space, a newline, #, % or a semicolon inside, and the same for a value.
+        marker = self.root / "env-keys"
+        keys = ["A B", "A\nB", "A#(touch HIT)B", "A%HB", "A;B", ";A", "UNSET ME", "A\\"]
+        (self.root / "keys.json").write_text(json.dumps(keys), encoding="utf-8")
+        # The client is a Python file and not a shell script, because a shell does not pass on a name that is not an identifier.
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"keys = json.load(open({str(self.root / 'keys.json')!r}))\n"
+            f"with open({str(marker) + '.tmp'!r}, 'w') as handle:\n"
+            "    json.dump({'vars': {k: os.environ.get(k) for k in keys}, 'argv': sys.argv[1:]}, handle)\n"
+            f"os.replace({str(marker) + '.tmp'!r}, {str(marker)!r})\n"  # the test reads the file only when it is whole
+            "os.execvp('sleep', ['sleep', '300'])\n"
+        )
+        client = self.root / "envkeys"
+        client.write_text(script, encoding="utf-8")
+        client.chmod(client.stat().st_mode | stat.S_IXUSR)
+        wanted = {key: f"v:{key}" for key in keys[:-2]}
+        env = {**wanted, "UNSET ME": "", "A\\": "x"}
+        args = ["%H", "#(touch HIT)", "-x", "a\nb", ""]
+        manifest = {
+            "DefaultMode": "Jobs", "JobsLayout": "SingleWindow", "Antigravity": str(client),
+            "Jobs": [{"Id": "job-1", "Client": "Antigravity", "Directory": str(self.worktrees[0]), "Env": env, "Args": args}],
+        }
+        with mock.patch.dict(os.environ, {"UNSET ME": "from the shell"}):
+            self.assertEqual(self.launch(manifest)[0], 0)
+        self.wait_for(marker)
+        seen = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(seen, {"vars": {**wanted, "UNSET ME": None, "A\\": "x"}, "argv": args})
+        self.assertFalse((self.root / "HIT").exists())
 
     # JobWindows
 

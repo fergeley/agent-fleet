@@ -43,7 +43,7 @@ TAB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9 _-]{0,31}\Z")
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
-VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")  # [0-9]: \d also accepts digits of other scripts
 COMMIT40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 DEFAULT_UPDATE_REPO = "fergeley/agent-fleet"
 MAX_COPY_FILE_BYTES = 10 * 1024 * 1024
@@ -120,6 +120,8 @@ def parse_job_args(job: dict[str, Any], job_id: str) -> list[str] | None:
     # tmux reads an argument that ends with a semicolon as the end of its command, so the value would change or run another command.
     if any(item.endswith(";") for item in raw):
         raise ValueError(f"A Jobs Args entry for {job_id} cannot end with a semicolon, because tmux reads it as a command separator.")
+    if any("\x00" in item for item in raw):  # an argument is a C string, so subprocess refuses NUL, but only when its step runs
+        raise ValueError(f"A Jobs Args entry for {job_id} cannot contain a NUL character.")
     return list(raw)
 
 
@@ -133,8 +135,14 @@ def parse_job_env(job: dict[str, Any], job_id: str) -> dict[str, str] | None:
     for k, v in raw.items():
         if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
             raise ValueError(f"The Jobs Env entries must map non-empty keys to strings for {job_id}.")
+        if "\x00" in k or "\x00" in v:
+            raise ValueError(f"The Jobs Env for {job_id} cannot contain a NUL character in a key or value.")
         if "=" in k:  # env reads NAME=value at the first '=', and a name cannot hold one
             raise ValueError(f"The Jobs Env key {k} for {job_id} cannot contain '='.")
+        if k.startswith("-"):  # env reads -NAME=value as an option, and uutils env reads the name after -u as one too
+            raise ValueError(f"The Jobs Env key {k} for {job_id} cannot start with '-', because env would read it as an option.")
+        if k.endswith(";"):  # the argument that reaches tmux is NAME=value, or the NAME after -u when the value is empty
+            raise ValueError(f"The Jobs Env key {k} for {job_id} cannot end with a semicolon, because tmux reads it as a command separator.")
         if k.upper() in GIT_OVERRIDE_ENV:
             raise ValueError(f"The Jobs Env cannot override Git source variables: {k}")
         if v.endswith(";"):  # the argument that reaches tmux is NAME=value
@@ -294,6 +302,7 @@ def pane_command(exe: str, args: list[str], env: dict[str, str] | None = None) -
     tmux reads a command of one argument as a shell command (default-shell -c), so a space or shell character in the
     client path would reach the shell. env gives a second argument, and runs the client by its path.
     An empty value removes the variable (env -u, which GNU and BSD env both read), as on Windows. env reads -u only before NAME=value.
+    parse_job_env refuses a name that starts with - or ends with ;, so that no NAME or NAME=value is read as an option or ends the command.
     """
     cmd = [exe, *args]
     unsets = [arg for k, v in (env or {}).items() if v == "" for arg in ("-u", k)]
@@ -577,7 +586,9 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
     """Text checklist for a terminal. Returns the choices, or None when the user cancels."""
     jobs = [dict(j) for j in model["Jobs"]]
     ollama = dict(model["Ollama"])
-    ollama_checked = bool(ollama.get("Checked")) and bool(ollama.get("Available"))
+    ollama_available = bool(ollama.get("Available"))
+    # A saved choice to start ollama shows as checked while ollama cannot be found. The person can turn it off, but not on.
+    ollama_checked = bool(ollama.get("Checked"))
     dont_ask = bool(model.get("DontAskAgain"))
     job_checked = {j["Id"]: bool(j.get("Checked")) for j in jobs}
     ollama_number = len(jobs) + 1
@@ -598,10 +609,13 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
             tab = str(job.get("Tab") or "fleet").strip()
             suffix = "" if tab == "fleet" else f", tab {tab}"
             write(f"  {idx}. {mark(job_checked[job['Id']])} {job['Id']} ({job['Client']}){suffix}")
-        if ollama.get("Available"):
+        note = ollama.get("Note") or "not found"
+        if ollama_available:
             write(f"  {ollama_number}. {mark(ollama_checked)} Start headless ollama serve")
+        elif ollama_checked:
+            write(f"  {ollama_number}. [x] Start headless ollama serve (unavailable: {note} It stays saved as on until you turn it off.)")
         else:
-            write(f"  {ollama_number}. [-] Start headless ollama serve (unavailable: {ollama.get('Note') or 'not found'})")
+            write(f"  {ollama_number}. [-] Start headless ollama serve (unavailable: {note})")
         write(f"  {dont_ask_number}. {mark(dont_ask)} Do not ask again (remember my choices)")
         write("     Run agent-fleet --select to show this prompt again.")
         write("Type numbers to toggle (space or comma separated), Enter to launch, q to cancel.")
@@ -616,7 +630,7 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
         if text in ("q", "quit"):
             return None
         if text == "":
-            if any(job_checked.values()) or ollama_checked:
+            if any(job_checked.values()) or (ollama_checked and ollama_available):  # ollama that cannot start is not something to launch
                 return {"Jobs": dict(job_checked), "Ollama": ollama_checked, "DontAskAgain": dont_ask}
             write("Nothing is selected. Toggle at least one entry, or type q to cancel.")
             continue
@@ -626,8 +640,10 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
             if token == "d" or token == str(dont_ask_number):
                 dont_ask = not dont_ask
             elif token == str(ollama_number):
-                if ollama.get("Available"):
+                if ollama_available:
                     ollama_checked = not ollama_checked
+                elif ollama_checked:
+                    ollama_checked = False  # unavailable: the saved "on" can be turned off, and nothing turns it on
                 else:
                     write(f"Ollama cannot be started: {ollama.get('Note') or 'not found'}")
             elif re.fullmatch(r"[0-9]{1,4}", token) and 1 <= int(token) <= len(jobs):  # ASCII only: isdigit accepts U+00B2, int() does not
@@ -675,7 +691,8 @@ def run_launch_selection(
             }
             for entry in configured_jobs(manifest)
         ],
-        "Ollama": {"Available": available, "Checked": current["Ollama"] and available, "Note": ollama["Note"]},
+        # A saved "on" shows as checked while ollama cannot be found: the person can turn it off, but cannot turn it on.
+        "Ollama": {"Available": available, "Checked": current["Ollama"], "Note": ollama["Note"]},
         "DontAskAgain": current["DontAskAgain"] and not stale,
     }
     choice = (selector or prompt_launch_selection)(model)
@@ -683,8 +700,8 @@ def run_launch_selection(
         return {"Result": "cancel", "Prompted": True, "Reason": "cancelled"}
     selection = {
         "Jobs": {jid: bool(choice.get("Jobs", {}).get(jid, False)) for jid in manifest_job_ids(manifest)},
-        # The box is disabled when ollama cannot be found in this session, so the saved value stays and is not overwritten with False.
-        "Ollama": bool(choice.get("Ollama")) if available else current["Ollama"],
+        # While ollama cannot be found, the box can only turn a saved "on" off: the saved value and the choice must both be on.
+        "Ollama": bool(choice.get("Ollama")) if available else bool(choice.get("Ollama")) and current["Ollama"],
         "DontAskAgain": bool(choice.get("DontAskAgain")),
     }
     try:
@@ -696,7 +713,7 @@ def run_launch_selection(
 
 
 def parse_ollama_env(manifest: dict[str, Any]) -> tuple[dict[str, str], str]:
-    """Return the OllamaEnv overrides and an error note (empty when valid). The notes are O11 and O12 of tests/fleet-messages.json."""
+    """Return the OllamaEnv overrides and an error note (empty when valid). The notes are O11, O12 and O18 of tests/fleet-messages.json."""
     raw = manifest.get("OllamaEnv")
     if raw is None:
         return {}, ""
@@ -707,6 +724,8 @@ def parse_ollama_env(manifest: dict[str, Any]) -> tuple[dict[str, str], str]:
         # Blank means Unicode white space as Go and .NET see it, not what Python str.strip() removes.
         if not isinstance(key, str) or not key.strip(GO_SPACE) or "=" in key or not isinstance(value, str):
             return {}, "The OllamaEnv manifest field must map non-empty names without '=' to strings."
+        if "\x00" in key or "\x00" in value:  # Windows would cut the value there, and Python refuses to start the server
+            return {}, "The OllamaEnv manifest field cannot contain a NUL character."
         parsed[key] = value
     return parsed, ""
 
@@ -1077,7 +1096,7 @@ def git_status(directory: str) -> dict[str, Any]:
         elif line.startswith("# branch.head "):
             branch = line[14:].strip()
         elif line.startswith("# branch.ab "):
-            m = re.match(r"^# branch\.ab \+(\d+) -(\d+)$", line)
+            m = re.match(r"^# branch\.ab \+([0-9]+) -([0-9]+)\Z", line)
             if m:
                 ahead = int(m.group(1))
                 behind = int(m.group(2))
@@ -1833,8 +1852,12 @@ def print_session_ready(session: str) -> None:
 
 
 def tmux_text(text: str) -> str:
-    """The text as one tmux argument. # starts a format, and a trailing ; would end the command, so a backslash goes before it."""
-    text = text.replace("#", "##")
+    """The text as one tmux argument of display-message, after --.
+
+    # starts a format and % starts a strftime conversion (%H is the hour), so each is doubled. A trailing ; would end the
+    command, so a backslash goes before it.
+    """
+    text = text.replace("#", "##").replace("%", "%%")
     return text[:-1] + "\\;" if text.endswith(";") else text
 
 
@@ -1844,7 +1867,7 @@ def tmux_attach(action: str, session: str, notice: str = "") -> None:
     When tmux cannot attach (it has no terminal), the line that says how to attach by hand takes its place.
     """
     command = ["tmux", action, "-t", tmux_session_target(session)]
-    message = ["display-message", "-d", "10000", tmux_text(notice)]
+    message = ["display-message", "-d", "10000", "--", tmux_text(notice)]  # -- so that a notice that starts with - is no option
     if notice and action == "switch-client":
         # switch-client creates no client, and display-message with no -c takes the client that was active last on the
         # server, which may be another person's. So both commands name the client that is switched.

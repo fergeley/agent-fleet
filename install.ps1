@@ -46,18 +46,18 @@ function Invoke-FleetRemoteBootstrap {
         [bool]$RunInstaller = $true,
         [hashtable]$InstallerArgs = @{}
     )
-    if ($Repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw "Invalid repository slug: $Repo" }
-    if ($Branch -cnotmatch '^[A-Za-z0-9._/-]+$') { throw "Invalid branch name: $Branch" }
+    if ($Repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') { throw "Invalid repository slug: $Repo" }
+    if ($Branch -cnotmatch '^[A-Za-z0-9._/-]+\z') { throw "Invalid branch name: $Branch" }
 
     $commitRaw = Invoke-FleetBootstrapFetch "https://api.github.com/repos/$Repo/commits/$Branch" 'application/vnd.github+json'
     $commitObj = $commitRaw | ConvertFrom-Json
     $sha = ([string]$commitObj.sha).Trim()
-    if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw "Resolved commit SHA is invalid: $sha" }
+    if ($sha -cnotmatch '^[0-9a-f]{40}\z') { throw "Resolved commit SHA is invalid: $sha" }
 
     $relText = Invoke-FleetBootstrapFetch "https://api.github.com/repos/$Repo/contents/release.json?ref=$sha" 'application/vnd.github.raw+json'
     $rel = $relText | ConvertFrom-Json
     if ([int]$rel.Protocol -notin @(2, 3)) { throw "Unsupported release protocol: $($rel.Protocol)" }
-    if ([string]$rel.Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+    if ([string]$rel.Version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
         throw "Invalid release version: $($rel.Version)"
     }
 
@@ -77,9 +77,9 @@ function Invoke-FleetRemoteBootstrap {
     $expectedFiles = @($rel.Files.PSObject.Properties.Name)
     if ($expectedFiles.Count -eq 0) { throw 'release.json has no file digests.' }
     foreach ($fileName in $expectedFiles) {
-        if ($fileName -cnotmatch '^[A-Za-z0-9._-]+$') { throw "Invalid release file name: $fileName" }
+        if ($fileName -cnotmatch '^[A-Za-z0-9._-]+\z') { throw "Invalid release file name: $fileName" }
         $expectedHash = [string]$rel.Files.$fileName
-        if ($expectedHash -cnotmatch '^[A-F0-9]{64}$') { throw "Invalid digest format for $fileName" }
+        if ($expectedHash -cnotmatch '^[A-F0-9]{64}\z') { throw "Invalid digest format for $fileName" }
         $content = Invoke-FleetBootstrapFetch "https://api.github.com/repos/$Repo/contents/runtime/$fileName`?ref=$sha" 'application/vnd.github.raw+json'
         $actualHash = Get-FleetBootstrapTextHash $content
         if ($actualHash -cne $expectedHash) {

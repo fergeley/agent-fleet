@@ -26,6 +26,25 @@ function Wait-TestStubRun([string]$StubExe) {
     throw "The stub wrote no record: $record"
 }
 
+# Returns when the process has ended, or at once when it is gone already. The process of a dispatch ends by itself.
+function Wait-TestProcessEnd([int]$ProcessId, [int]$TimeoutMilliseconds = 30000) {
+    $process = try { [Diagnostics.Process]::GetProcessById($ProcessId) } catch { $null }
+    if (-not $process) { return }
+    try {
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) { throw "The process $ProcessId did not end within $TimeoutMilliseconds ms." }
+    } finally { $process.Dispose() }
+}
+
+# The text of a file that a started process may still hold open, as its redirected input or output. The file is opened with
+# sharing, so that the read does not fail with "being used by another process".
+function Read-TestSharedText([string]$Path) {
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try {
+        $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false))
+        $reader.ReadToEnd()
+    } finally { $stream.Dispose() }
+}
+
 # A free loopback port: the listener is stopped at once, so that a stub server can bind the port.
 function Get-TestFreePort {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -210,6 +229,27 @@ static class StubWindow {
         $rejected = $false
         try { [void](Get-FleetJobDefinitions $badEnvManifest) } catch { if ($_.Exception.Message -match "cannot contain '='") { $rejected = $true } }
         if (-not $rejected) { throw "Jobs Env failed to reject a key with '=' (value '$eqValue')." }
+    }
+    # The Unix launcher refuses an Env key that starts with '-' or ends with ';', because env and tmux read them. Nothing reads a
+    # name that way on Windows, where SetEnvironmentVariable takes it as it is, so these keys stay valid here.
+    foreach ($keptKey in @('-x', '-', 'K;', ';', 'A B')) {
+        foreach ($keptValue in @('', 'v')) {
+            $badEnvManifest.Jobs = @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0]; Env = @{ $keptKey = $keptValue } })
+            $keptJob = @(Get-FleetJobDefinitions $badEnvManifest)[0]
+            if (@($keptJob.NativeEnv.Keys) -cnotcontains $keptKey -or $keptJob.NativeEnv[$keptKey] -cne $keptValue) { throw "Jobs Env did not keep the key '$keptKey' (value '$keptValue')." }
+        }
+    }
+    # SetEnvironmentVariable cuts a name or a value at the first NUL, so the client would get another environment. A NUL in an
+    # Args entry ends that argument. The Unix launcher refuses both with the same text.
+    $nul = [string][char]0
+    foreach ($nulCase in @(
+        @{ Entry = @{ Env = @{ "K$nul" = 'v' } }; Message = 'The Jobs Env for job-1 cannot contain a NUL character in a key or value.' },
+        @{ Entry = @{ Env = @{ K = "a${nul}b" } }; Message = 'The Jobs Env for job-1 cannot contain a NUL character in a key or value.' },
+        @{ Entry = @{ Args = @('--a', "a${nul}b") }; Message = 'A Jobs Args entry for job-1 cannot contain a NUL character.' })) {
+        $badEnvManifest.Jobs = @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] } + $nulCase.Entry)
+        $nulMessage = ''
+        try { [void](Get-FleetJobDefinitions $badEnvManifest) } catch { $nulMessage = $_.Exception.Message }
+        if ($nulMessage -cne $nulCase.Message) { throw "A NUL in a job was not refused with '$($nulCase.Message)': '$nulMessage'" }
     }
     # A JobWindows job is otherwise valid here, so only the semicolon check can refuse it before launch.
     $semiDir = Join-Path $tmpRoot 'wt;semi'
@@ -403,7 +443,10 @@ fi
     if ((@($codexRun.Args) -join '|') -cne ($expectedCodexArgs -join '|') -or @($codexRun.Args).Count -ne $expectedCodexArgs.Count) {
         throw "Invoke-FleetDispatch Codex changed its arguments: $(@($codexRun.Args) -join '|')"
     }
-    if ([IO.File]::ReadAllText("$($xDisp.LogPath).prompt.txt") -cne $codexPrompt) { throw 'Invoke-FleetDispatch Codex did not pass the prompt unchanged.' }
+    # The prompt file is the standard input of the stub, which holds it until the stub ends. Reading it too early failed once in CI
+    # ("being used by another process"), so wait for the stub to end, and then open the file with sharing anyway.
+    Wait-TestProcessEnd $xDisp.Pid
+    if ((Read-TestSharedText "$($xDisp.LogPath).prompt.txt") -cne $codexPrompt) { throw 'Invoke-FleetDispatch Codex did not pass the prompt unchanged.' }
 
     # Dispatch and Queue start only a program file: cmd.exe would parse a prompt again for a .cmd shim.
     $shim = Join-Path $tmpRoot 'codex.cmd'
@@ -1129,6 +1172,56 @@ public static class FleetTestWindows {
     if (-not $tamperRejected) { throw 'install.ps1 accepted a tampered file.' }
     Write-Output 'PASS: -Profile watch mode and install.ps1 SHA-256 verification / tamper rejection.'
 
+    # P9: install.ps1 reads each value as a whole. A final line break passes an expression that ends with $ and not with \z, and
+    # would reach the URL (the repository and the branch) or the file that Fleet writes (the version, the file name and the digest).
+    foreach ($bootCase in @(
+        @{ Repo = "fergeley/agent-fleet`n"; Branch = 'main'; Message = 'Invalid repository slug' },
+        @{ Repo = 'fergeley/agent-fleet'; Branch = "main`n"; Message = 'Invalid branch name' })) {
+        $bootRefused = ''
+        try { [void](Invoke-FleetRemoteBootstrap -Repo $bootCase.Repo -Branch $bootCase.Branch -StageRoot $bootStageBad -RunInstaller:$false) } catch { $bootRefused = $_.Exception.Message }
+        if ($bootRefused -notmatch $bootCase.Message) { throw "P9: install.ps1 did not refuse '$($bootCase.Message)' for a final line break: '$bootRefused'" }
+    }
+    $bootRelText = ''
+    function Invoke-FleetBootstrapFetch([string]$Uri, [string]$Accept) {
+        if ($Uri -like '*/commits/main') { return (@{ sha = ('d' * 40) } | ConvertTo-Json) }
+        if ($Uri -like '*/contents/release.json?*') { return $bootRelText }
+        return '# placeholder'
+    }
+    foreach ($bootCase in @(
+        @{ Mutate = { param($release) $release.Version = "$($release.Version)`n" }; Message = 'Invalid release version' },
+        @{ Mutate = { param($release) $name = @($release.Files.Keys)[0]; $release.Files[$name] = "$($release.Files[$name])`n" }; Message = 'Invalid digest format' },
+        @{ Mutate = $null; Message = 'Invalid release file name' })) {
+        $bootRelease = Get-Content -LiteralPath $relJsonPath -Raw | ConvertFrom-Json -AsHashtable
+        if ($bootCase.Mutate) { & $bootCase.Mutate $bootRelease }
+        $bootRelText = $bootRelease | ConvertTo-Json -Depth 5
+        # The first file name is checked before any other, and release.json lists Fleet.ps1 first, so the text of the file is edited.
+        if (-not $bootCase.Mutate) { $bootRelText = (Get-Content -LiteralPath $relJsonPath -Raw).Replace('"Fleet.ps1":', '"Fleet.ps1\n":') }
+        $bootRefused = ''
+        try { [void](Invoke-FleetRemoteBootstrap -Repo 'fergeley/agent-fleet' -Branch 'main' -StageRoot $bootStageBad -RunInstaller:$false) } catch { $bootRefused = $_.Exception.Message }
+        if ($bootRefused -notmatch $bootCase.Message) { throw "P9: install.ps1 did not refuse '$($bootCase.Message)' for a final line break: '$bootRefused'" }
+    }
+    # Update-ReleaseManifest.ps1 reads the version as a whole as well. It runs in a copy, so that a version that gets through
+    # cannot rewrite the release.json of this checkout.
+    $relCopy = Join-Path $tmpRoot 'release-copy'
+    [void][IO.Directory]::CreateDirectory($relCopy)
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'Update-ReleaseManifest.ps1') -Destination $relCopy
+    Copy-Item -LiteralPath $runtimeRoot -Destination (Join-Path $relCopy 'runtime') -Recurse
+    foreach ($badVersion in @("2.4.0`n", "1$([char]0x0662).0.0", '2.4', '01.0.0')) {
+        $relOut = (& $pwshExe -NoLogo -NoProfile -File (Join-Path $relCopy 'Update-ReleaseManifest.ps1') -Version $badVersion 2>&1) | Out-String
+        if ($LASTEXITCODE -eq 0 -or $relOut -notmatch 'release version is invalid' -or (Test-Path -LiteralPath (Join-Path $relCopy 'release.json'))) {
+            throw "P9: Update-ReleaseManifest.ps1 accepted the version '$($badVersion -replace "`n", '<LF>')' (exit $LASTEXITCODE): $relOut"
+        }
+    }
+    $null = & $pwshExe -NoLogo -NoProfile -File (Join-Path $relCopy 'Update-ReleaseManifest.ps1') -Version '12.0.3' 2>&1
+    if ($LASTEXITCODE -ne 0 -or (Get-Content -LiteralPath (Join-Path $relCopy 'release.json') -Raw | ConvertFrom-Json).Version -cne '12.0.3') { throw 'P9: Update-ReleaseManifest.ps1 refused a version that is valid.' }
+    # \d reads a digit of any script, so a version such as 2.4<ARABIC-INDIC DIGIT FOUR>.0 passed the check of the runtime that reads release.json.
+    $asciiRelease = Join-Path $tmpRoot 'release-ascii.json'
+    [IO.File]::WriteAllText($asciiRelease, (Get-Content -LiteralPath (Join-Path $relCopy 'release.json') -Raw).Replace('"Version": "12.0.3"', "`"Version`": `"12.0$([char]0x0664).3`""))
+    $asciiRefused = ''
+    try { [void](Read-FleetRelease $asciiRelease) } catch { $asciiRefused = $_.Exception.Message }
+    if ($asciiRefused -cne 'The Fleet release version is invalid.') { throw "P9: Read-FleetRelease accepted a version with a digit that is not ASCII: '$asciiRefused'" }
+    Write-Output 'PASS: P9 install.ps1 and Update-ReleaseManifest.ps1 read a repository, branch, version, file name and digest as a whole.'
+
     # 10. The launch selector, the saved launch preferences, and the optional headless ollama serve.
     # The stub in serve mode stands in for ollama serve. Every serve run is stopped in the finally block below, and no test
     # uses the real port 11434.
@@ -1378,7 +1471,8 @@ public static class FleetTestWindows {
             throw "A6: a directory in place of the preferences file was not reported as unreadable: $($nsSelection | ConvertTo-Json -Compress)"
         }
 
-        # Ollama is saved as false when ollama is not available, and the selector shows it unchecked.
+        # While ollama is not available, the selector shows a saved "on" as checked (the person can turn it off), and a saved "off"
+        # as unchecked, which no answer turns on.
         $olMissing = Join-Path $tmpRoot 'missing\ollama.exe'
         $olNoOllama = New-TestLaunchManifest $olJobs $olMissing (Get-TestFreePort)
         Set-TestSelector (New-TestAnswer @{ 'job-1' = $true } $true $false)
@@ -1387,27 +1481,47 @@ public static class FleetTestWindows {
         Set-TestSelector $null
         [void](Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $true $true $testSelector)
         $olModel = $global:FleetTestSelector.Model
-        if ($olModel.Ollama.Available -or $olModel.Ollama.Checked -or $null -ne $olModel.Ollama.Path -or $olModel.Ollama.Note -notmatch 'was not found') {
-            throw "The model offers ollama as available or checked without ollama.exe: $($olModel.Ollama | ConvertTo-Json -Compress)"
+        # The choice saved just above is on, so the box is checked although ollama.exe is not available.
+        if ($olModel.Ollama.Available -or -not $olModel.Ollama.Checked -or $null -ne $olModel.Ollama.Path -or $olModel.Ollama.Note -notmatch 'was not found') {
+            throw "The model does not show a saved ollama on as checked and unavailable without ollama.exe: $($olModel.Ollama | ConvertTo-Json -Compress)"
         }
         Remove-Item -LiteralPath $olPrefs
         [void](Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $false $true $testSelector)
         if (Test-Path -LiteralPath $olPrefs) { throw 'Cancel created a preferences file.' }
+        if ($global:FleetTestSelector.Model.Ollama.Available -or $global:FleetTestSelector.Model.Ollama.Checked) {
+            throw "The model shows ollama as available or checked with no saved choice and no ollama.exe: $($global:FleetTestSelector.Model.Ollama | ConvertTo-Json -Compress)"
+        }
         Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true } $true $false)
         [void](Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $false $true $testSelector)
         if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false) { throw 'The ollama choice was saved as true although ollama.exe is not available.' }
-        # P8-2: a saved true is kept when ollama is not found in this session, because the disabled box says nothing about the service.
-        # When ollama is found, the saved value follows the box as before.
-        Write-FleetLaunchPreferences $olPrefs ([pscustomobject]@{ DontAskAgain = $false; Jobs = [ordered]@{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true }; Ollama = $true })
-        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true } $false $true)
+        # P9 (owner decision): while ollama is not found, a saved on is shown as checked and the person can turn it off. Unchecking
+        # saves off, leaving it as it was keeps it on, and nothing turns a saved off on. When ollama is found, the box decides.
+        $olAll = @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true }
+        $olSavedOn = [pscustomobject]@{ DontAskAgain = $false; Jobs = [ordered]@{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true }; Ollama = $true }
+        Write-FleetLaunchPreferences $olPrefs $olSavedOn
+        Set-TestSelector (New-TestAnswer $olAll $true $true)
         $keepResult = Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $true $true $testSelector
         $keepSaved = Read-TestPreferences $olPrefs
-        if ($keepSaved.Services.Ollama -ne $true -or $keepSaved.DontAskAgain -ne $true -or $keepResult.Selection.Ollama -ne $true) {
-            throw "P8-2: a saved Ollama true was not kept while ollama.exe is not available: $($keepSaved | ConvertTo-Json -Compress -Depth 4)"
+        if ($keepSaved.Services.Ollama -ne $true -or $keepSaved.DontAskAgain -ne $true -or $keepResult.Selection.Ollama -ne $true -or -not $global:FleetTestSelector.Model.Ollama.Checked) {
+            throw "P9: a saved ollama on that was left alone was not kept while ollama.exe is not available: $($keepSaved | ConvertTo-Json -Compress -Depth 4)"
         }
-        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true } $false $true)
+        Set-TestSelector (New-TestAnswer $olAll $false $true)
+        $offResult = Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $true $true $testSelector
+        if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false -or $offResult.Selection.Ollama -ne $false -or -not $global:FleetTestSelector.Model.Ollama.Checked) {
+            throw "P9: unchecking a saved ollama on while ollama.exe is not available did not save off: $((Read-TestPreferences $olPrefs) | ConvertTo-Json -Compress -Depth 4)"
+        }
+        Set-TestSelector (New-TestAnswer $olAll $true $true)
+        $stayOff = Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $true $true $testSelector
+        if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false -or $stayOff.Selection.Ollama -ne $false -or $global:FleetTestSelector.Model.Ollama.Checked) {
+            throw 'P9: a saved ollama off was turned on while ollama.exe is not available.'
+        }
+        Write-FleetLaunchPreferences $olPrefs $olSavedOn
+        Set-TestSelector (New-TestAnswer $olAll $false $true)
         [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $true $true $testSelector)
-        if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false) { throw 'P8-2: the saved ollama value did not follow the box while ollama.exe is available.' }
+        if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false) { throw 'P9: the saved ollama value did not follow the box while ollama.exe is available.' }
+        Set-TestSelector (New-TestAnswer $olAll $true $true)
+        [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $true $true $testSelector)
+        if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $true) { throw 'P9: the box did not turn ollama on while ollama.exe is available.' }
         Write-Output 'PASS: Launch selection: first-run prompt, Do not ask again, -Select, Cancel, no prompt without a desktop, new jobs, invalid preferences, and no ollama.'
 
         # 10b. OLLAMA_HOST endpoint, ollama path, and OllamaEnv validation.
@@ -1463,9 +1577,10 @@ public static class FleetTestWindows {
         if ((@($envParsed.Keys) -join ',') -cne 'OLLAMA_HOST,OLLAMA_MODELS' -or $envParsed['OLLAMA_HOST'] -cne '127.0.0.1:9' -or (Get-FleetOllamaEnv @{ Jobs = @() }).Count -ne 0) {
             throw 'Get-FleetOllamaEnv did not read an object or a missing field.'
         }
-        # O11 for a value that is not an object, O12 for an entry that is not a non-empty name without '=' and a string.
+        # O11 for a value that is not an object, O12 for an entry that is not a non-empty name without '=' and a string, O18 for a NUL.
         foreach ($badEnv in @(@{ Value = 'text'; Key = 'O11' }, @{ Value = @('a'); Key = 'O11' }, @{ Value = 5; Key = 'O11' },
-            @{ Value = @{ A = 1 }; Key = 'O12' }, @{ Value = @{ 'A=B' = 'c' }; Key = 'O12' }, @{ Value = @{ ' ' = 'c' }; Key = 'O12' })) {
+            @{ Value = @{ A = 1 }; Key = 'O12' }, @{ Value = @{ 'A=B' = 'c' }; Key = 'O12' }, @{ Value = @{ ' ' = 'c' }; Key = 'O12' },
+            @{ Value = @{ "A$([char]0)" = 'c' }; Key = 'O18' }, @{ Value = @{ A = "c$([char]0)d" }; Key = 'O18' })) {
             $envProblem = ''
             try { [void](Get-FleetOllamaEnv @{ OllamaEnv = $badEnv.Value }) } catch { $envProblem = $_.Exception.Message }
             if ($envProblem -cne (Get-TestMessage $badEnv.Key)) { throw "OllamaEnv $($badEnv.Value | ConvertTo-Json -Compress) gave '$envProblem', not $($badEnv.Key)." }
@@ -1596,9 +1711,18 @@ public static class FleetTestWindows {
             if (Test-FleetNonInteractiveArguments @('-NoProfile', $niEnder, 'x', '-NonInteractive')) { throw "P5-3: -NonInteractive after $niEnder was read as a parameter of pwsh." }
             if (-not (Test-FleetNonInteractiveArguments @('-NonInteractive', $niEnder, 'x'))) { throw "P5-3: -NonInteractive before $niEnder was not read." }
         }
-        # P8-3: a parameter that ends with a newline is not -NonInteractive, because $ also matches before a final newline.
-        if (Test-FleetNonInteractiveArguments @("-NonInteractive`n", '-File', 'x.ps1')) { throw 'P8-3: -NonInteractive with a final newline was read as -NonInteractive.' }
-        if (-not (Test-FleetNonInteractiveArguments @('-NonInteractive', '-File', 'x.ps1'))) { throw 'P8-3: the control -NonInteractive was not read.' }
+        # P9: pwsh trims each argument before it reads it (CommandLineParameterParser GetSwitchKey), so a parameter with white space
+        # around it is the parameter. This was checked with pwsh 7.7.0 and Windows PowerShell 5.1: "-NonInteractive`n" makes Read-Host
+        # fail as -NonInteractive does, and "-File`n" ends the parameters of pwsh, so that a later -NonInteractive goes to the script.
+        foreach ($padding in @("`n", "`r`n", ' ', "`t", [string][char]0xA0)) {
+            if (-not (Test-FleetNonInteractiveArguments @("-NonInteractive$padding", '-File', 'x.ps1'))) { throw "P9: -NonInteractive followed by U+$(([int][char]$padding[-1]).ToString('X4')) was not read as -NonInteractive." }
+            if (-not (Test-FleetNonInteractiveArguments @("${padding}-NonInteractive", '-File', 'x.ps1'))) { throw "P9: -NonInteractive after U+$(([int][char]$padding[0]).ToString('X4')) was not read as -NonInteractive." }
+            if (Test-FleetNonInteractiveArguments @("-File$padding", 'x.ps1', '-NonInteractive')) { throw "P9: -File followed by U+$(([int][char]$padding[-1]).ToString('X4')) did not end the parameters of pwsh." }
+            if (Test-FleetNonInteractiveArguments @("-Command$padding", 'x', '-NonInteractive')) { throw "P9: -Command followed by U+$(([int][char]$padding[-1]).ToString('X4')) did not end the parameters of pwsh." }
+        }
+        if (-not (Test-FleetNonInteractiveArguments @('-NonInteractive', '-File', 'x.ps1'))) { throw 'P9: the control -NonInteractive was not read.' }
+        if (Test-FleetNonInteractiveArguments @('-File', 'x.ps1', '-NonInteractive')) { throw 'P9: the control -File did not end the parameters of pwsh.' }
+        if (Test-FleetNonInteractiveArguments @($null, '-NoProfile')) { throw 'P9: a null argument was read as -NonInteractive.' }
         # P8-3: the nonce of an evidence record is read only from a whole WindowName or ContextPath, as Read-FleetJobEvidence reads them.
         $p83Nonce = 'a' * 32
         foreach ($p83Case in @(
@@ -2341,7 +2465,8 @@ function Start-FleetOllamaServer(`$Manifest) {
             $boxSelection = [pscustomobject]@{ SelectedJobs = @('job-1'); Ollama = $true; DontAskAgain = $false }
             foreach ($boxCase in @(@('x', 'O11'), @(@{ ' ' = 'x' }, 'O12'))) {
                 $boxModel = New-FleetLaunchSelectorModel @{ OllamaEnv = $boxCase[0]; Ollama = $stubExe; Jobs = @(@{ Id = 'job-1'; Client = 'Codex' }) } $boxSelection
-                if ($boxModel.Ollama.Available -or $boxModel.Ollama.Checked -or $null -ne $boxModel.Ollama.Path -or $boxModel.Ollama.Note -cne (Get-TestMessage $boxCase[1])) {
+                # The saved choice is on, so the unavailable box is checked, and the person can turn it off.
+                if ($boxModel.Ollama.Available -or -not $boxModel.Ollama.Checked -or $null -ne $boxModel.Ollama.Path -or $boxModel.Ollama.Note -cne (Get-TestMessage $boxCase[1])) {
                     throw "The ollama box for $($boxCase[1]) is wrong: $($boxModel.Ollama | ConvertTo-Json -Compress)"
                 }
             }
