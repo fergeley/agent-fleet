@@ -33,7 +33,8 @@ class RealTmuxTests(unittest.TestCase):
 
     def setUp(self) -> None:
         # /tmp keeps the socket path short enough on macOS.
-        self.root = Path(tempfile.mkdtemp(prefix="af-it-", dir="/tmp" if os.path.isdir("/tmp") else None))
+        # tmux reports a pane folder by its real path, and /tmp is a link to /private/tmp on macOS.
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="af-it-", dir="/tmp" if os.path.isdir("/tmp") else None)))
         self.addCleanup(shutil.rmtree, str(self.root), ignore_errors=True)
         # The server reads this config. The classes below change it, so that every test runs with each index setting.
         (self.root / "home").mkdir()
