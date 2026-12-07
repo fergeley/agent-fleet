@@ -14,7 +14,7 @@ function Get-FleetUpdateFiles([int]$Protocol = 3) {
 }
 
 function Get-FleetEntryLockHash([string]$InstallRoot, [string]$Profile = '') {
-    if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}$') {
+    if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') {
         throw 'The Fleet profile name must match ^[a-z][a-z0-9-]{0,31}$.'
     }
     if (-not ('FleetStartFolder' -as [type])) {

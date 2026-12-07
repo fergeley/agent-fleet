@@ -356,7 +356,7 @@ function Read-FleetJobEvidence([string]$Path, [string]$LockHash, [string]$Instal
         }
         $layout = $evidence.Layout
     }
-    if ($evidence.Id -isnot [string] -or $evidence.Id -cnotmatch '^[a-z][a-z0-9-]{0,31}$' -or
+    if ($evidence.Id -isnot [string] -or $evidence.Id -cnotmatch '^[a-z][a-z0-9-]{0,31}\z' -or
         $evidence.Client -isnot [string] -or $evidence.Client -cnotin @('Codex','Claude','Antigravity','OpenCode') -or
         $evidence.GitDirectory -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($evidence.GitDirectory) -or
         $evidence.InstallationTag -cne $LockHash -or
@@ -544,7 +544,7 @@ function Resolve-FleetPendingWindow($Evidence, [string]$StateDirectory, [string]
 # list of jobs that this call acts on.
 function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [bool]$Arrange,
     [string]$StateDirectory, [string]$LockHash, [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '', [string[]]$LaunchIds = $null) {
-    $retainedPending = $ResetPending -and $JobId -cmatch '^[a-z][a-z0-9-]{0,31}$' -and (Test-Path -LiteralPath (Get-FleetJobStatePath $StateDirectory $JobId 'pending') -PathType Leaf)
+    $retainedPending = $ResetPending -and $JobId -cmatch '^[a-z][a-z0-9-]{0,31}\z' -and (Test-Path -LiteralPath (Get-FleetJobStatePath $StateDirectory $JobId 'pending') -PathType Leaf)
     $ids = @(try { Get-FleetJobIds $Manifest } catch { if (-not $retainedPending) { throw } })
     if ($JobId -and $JobId -cnotin $ids -and -not $retainedPending) { throw "The Jobs ID is not configured: $JobId" }
     if ($ResetPending -and -not $JobId) { throw '-ResetPending requires -Job in Jobs mode.' }
@@ -953,7 +953,7 @@ function Read-FleetLaunchPreferences([string]$Path) {
     if ($raw.Contains('Jobs')) {
         if ($raw['Jobs'] -isnot [Collections.IDictionary]) { throw (& $invalid 'The launch preferences Jobs value must be an object') }
         foreach ($key in @($raw['Jobs'].Keys)) {
-            if ($key -cnotmatch '^[a-z][a-z0-9-]{0,31}$' -or $raw['Jobs'][$key] -isnot [bool]) {
+            if ($key -cnotmatch '^[a-z][a-z0-9-]{0,31}\z' -or $raw['Jobs'][$key] -isnot [bool]) {
                 throw (& $invalid 'The launch preferences Jobs value must map job IDs to true or false')
             }
             $jobs[$key] = $raw['Jobs'][$key]
@@ -1246,8 +1246,8 @@ function Get-FleetOllamaPlan($Manifest) {
 }
 
 # What a launch would find for ollama serve, without starting it: disabled, already-running, not-running or unavailable.
-# A service that is not selected is not probed, so people who never use Ollama pay nothing; Listening is then $null,
-# as it is when the plan has a problem.
+# A service that is not selected gets no TCP probe, so a launch without Ollama waits for no connection; Listening is
+# then $null, as it is when the plan has a problem. The search for ollama.exe still runs, because the plan always has it.
 function Get-FleetOllamaState($Manifest, [bool]$Selected) {
     $result = [ordered]@{ Selected = $Selected; State = 'unavailable'; Host = $null; Listening = $null; Executable = $null; Pid = $null; Message = '' }
     try {
@@ -1340,7 +1340,7 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
                     } else {
                         $code = try { $process.ExitCode } catch { 'unknown' }
                         $result.Listening = $false
-                        $result.Message = "ollama serve exited with code $code before it listened on $address."
+                        $result.Message = "ollama serve exited with code $code, and nothing listens on $address."
                     }
                 } else {
                     $result.State = 'started'

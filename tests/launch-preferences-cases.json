@@ -69,6 +69,11 @@
    "reason": "jobs-map"
   },
   {
+   "name": "jobs id ends with a newline",
+   "text": "{\"SchemaVersion\":1,\"Jobs\":{\"job-1\\n\":true}}",
+   "reason": "jobs-map"
+  },
+  {
    "name": "jobs non-bool",
    "text": "{\"SchemaVersion\":1,\"Jobs\":{\"job-1\":1}}",
    "reason": "jobs-map"

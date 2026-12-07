@@ -55,7 +55,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $installRoot = $PSScriptRoot
-if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}$') {
+if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') {
     Write-Error "Invalid profile name: $Profile" -ErrorAction Continue
     exit 2
 }

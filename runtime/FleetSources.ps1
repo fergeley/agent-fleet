@@ -12,7 +12,7 @@ function Assert-FleetAbsolutePath([string]$Path) {
 
 function Assert-FleetProfileName([string]$Profile) {
     if ([string]::IsNullOrWhiteSpace($Profile)) { return }
-    if ($Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}$') {
+    if ($Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') {
         throw "The Fleet profile name is invalid (use 1-32 lowercase letters, digits, or hyphens): $Profile"
     }
 }
@@ -192,7 +192,7 @@ function Get-FleetJobIds($Manifest) {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($entry in $entries) {
         if ($entry -is [string] -or ($entry -isnot [psobject] -and $entry -isnot [Collections.IDictionary]) -or $entry -is [Array]) { throw 'Each Jobs entry must be an object.' }
-        if ($entry.Id -isnot [string] -or $entry.Id -cnotmatch '^[a-z][a-z0-9-]{0,31}$') {
+        if ($entry.Id -isnot [string] -or $entry.Id -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') {
             throw 'Every Jobs entry needs an explicit lowercase ASCII ID of 1 to 32 filename-safe characters.'
         }
         if (-not $seen.Add($entry.Id)) { throw "The Jobs ID is duplicated: $($entry.Id)" }
@@ -775,7 +775,7 @@ function Read-FleetLaunchContext([string]$Path, [bool]$AllowCustomArgsAndEnv = $
         }
     }
     if ($context.Nonce -cnotmatch '^[a-f0-9]{32}$') { throw 'The launch context nonce is invalid.' }
-    if ($context.Id -cnotmatch '^[a-z][a-z0-9-]{0,31}$') { throw 'The launch context job ID is invalid.' }
+    if ($context.Id -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') { throw 'The launch context job ID is invalid.' }
     if ($context.Client -cnotin @('Codex','Claude','Antigravity','OpenCode')) { throw 'The launch context client is unsupported.' }
     Assert-FleetAbsolutePath $context.Directory
     Assert-FleetAbsolutePath $context.GitDirectory

@@ -1487,8 +1487,9 @@ public static class FleetTestWindows {
         if ($exitedResult.State -cne 'unavailable' -or $exitedResult.Message -cne (Get-TestMessage 'O7' @{ code = $exitedCode; addr = $exitedResult.Host })) { throw "A server that exited was not reported with O7: $($exitedResult | ConvertTo-Json -Compress)" }
         Write-Output 'PASS: Start-FleetOllamaServer starts once, never twice, and reports a missing or failed ollama as unavailable.'
 
-        # P5-3: -NonInteractive in every spelling that pwsh 7 and Windows PowerShell 5.1 accept (checked in both: one dash or a slash,
-        # any case, any prefix down to -noni, and two dashes in pwsh 7), and the parameters that end those of pwsh.
+        # P5-3: -NonInteractive in every spelling that pwsh 7 and Windows PowerShell 5.1 accept (one dash or a slash, any case, any
+        # prefix down to -noni, and two dashes in pwsh 7), and the parameters that end those of pwsh. The parser is run against the
+        # command line of each real shell below: pwsh 7, and Windows PowerShell 5.1 when powershell.exe is there.
         foreach ($niForm in @('-NonInteractive', '-noninteractive', '-NONINTERACTIVE', '--NonInteractive', '/NonInteractive', '/noninteractive',
             '-NonInteractiv', '-NonInteract', '-NonInter', '-NonI', '-Noni', '--noni', '/noni', '-NONI')) {
             foreach ($niBefore in @(@(), @('-NoProfile'), @('-NoLogo', '-ExecutionPolicy', 'Bypass', '-NoProfile'))) {
@@ -1506,15 +1507,45 @@ public static class FleetTestWindows {
             if (Test-FleetNonInteractiveArguments @('-NoProfile', $niEnder, 'x', '-NonInteractive')) { throw "P5-3: -NonInteractive after $niEnder was read as a parameter of pwsh." }
             if (-not (Test-FleetNonInteractiveArguments @('-NonInteractive', $niEnder, 'x'))) { throw "P5-3: -NonInteractive before $niEnder was not read." }
         }
-        # The injected list decides Test-FleetInteractiveSession, in a session that is otherwise interactive for this test.
-        $niSession = Test-FleetInteractiveSession -Arguments @('-NoProfile', '-NonInteractive', '-File', 'x.ps1')
+        # The injected list decides Test-FleetInteractiveSession. A shell that runs this test is often not interactive (CI is set, or its
+        # input is redirected), and then the answer is false whatever the list says, so the answer alone proves nothing. The parser is
+        # replaced by a recorder instead: the list that Test-FleetInteractiveSession gives it, and the answer that it takes from it, are
+        # what the wiring consists of. CI is cleared for the check, because it comes before the list. A session that is not a user's
+        # session (UserInteractive false) never reaches the list, so there the check cannot run.
+        $niList = @('-NoProfile', '-NonInteractive', '-File', 'x.ps1')
+        $niSession = Test-FleetInteractiveSession -Arguments $niList
         if ($niSession) { throw 'P5-3: Test-FleetInteractiveSession ignored -NonInteractive in its argument list.' }
+        if (-not [Environment]::UserInteractive) {
+            Write-Output 'SKIP: P5-3 wiring check: this session is not UserInteractive, so Test-FleetInteractiveSession returns before it reads its argument list.'
+        } else {
+            $niReal = (Get-Item -Path Function:Test-FleetNonInteractiveArguments).ScriptBlock
+            $niOldCi = $env:CI
+            $niLog = @{ Seen = $null; Calls = 0 }
+            try {
+                $env:CI = ''
+                foreach ($niAnswer in @($true, $false)) {
+                    $niLog.Seen = $null; $niLog.Calls = 0; $niLog.Answer = $niAnswer
+                    Set-Item -Path Function:Test-FleetNonInteractiveArguments -Value ({ param([string[]]$Arguments) $niLog.Calls++; $niLog.Seen = @($Arguments); $niLog.Answer }.GetNewClosure())
+                    $niResult = Test-FleetInteractiveSession -Arguments $niList
+                    if ($niLog.Calls -ne 1 -or ($niLog.Seen -join '|') -cne ($niList -join '|')) { throw "P5-3: Test-FleetInteractiveSession gave the parser '$($niLog.Seen -join '|')' ($($niLog.Calls) calls), not its -Arguments list." }
+                    # A parser that says non-interactive makes the session non-interactive. The other answer leaves the redirected-input check, which this shell decides.
+                    if ($niAnswer -and $niResult) { throw 'P5-3: Test-FleetInteractiveSession ignored the answer of the parser.' }
+                    if (-not $niAnswer -and $niResult -ne -not [Console]::IsInputRedirected) { throw 'P5-3: a parser answer of false did not leave the input check to decide.' }
+                }
+            } finally {
+                Set-Item -Path Function:Test-FleetNonInteractiveArguments -Value $niReal
+                [Environment]::SetEnvironmentVariable('CI', $(if ($null -eq $niOldCi) { [NullString]::Value } else { $niOldCi }), 'Process')
+            }
+        }
         # A real shell: the command line that it gives is read as -NonInteractive in every spelling, and by that spelling only.
-        foreach ($niShell in @($pwshExe)) {
-            foreach ($niReal in @(@('-NonInteractive', $true), @('-noni', $true), @('/NonInteractive', $true), @('-NoLogo', $false))) {
+        $niShells = @($pwshExe)
+        $niWindowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if ($env:SystemRoot -and (Test-Path -LiteralPath $niWindowsPowerShell -PathType Leaf)) { $niShells += $niWindowsPowerShell }
+        foreach ($niShell in $niShells) {
+            foreach ($niCase in @(@('-NonInteractive', $true), @('-noni', $true), @('/NonInteractive', $true), @('-NoLogo', $false))) {
                 $niCommand = ". '$(Join-Path $runtimeRoot 'FleetJobs.ps1')'; Test-FleetNonInteractiveArguments @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)"
-                $niText = (& $niShell -NoProfile $niReal[0] -Command $niCommand 2>&1 | Out-String).Trim()
-                if ($niText -cne [string]$niReal[1]) { throw "P5-3: $(Split-Path -Leaf $niShell) $($niReal[0]) read as '$niText', not $($niReal[1])." }
+                $niText = (& $niShell -NoProfile $niCase[0] -Command $niCommand 2>&1 | Out-String).Trim()
+                if ($niText -cne [string]$niCase[1]) { throw "P5-3: $(Split-Path -Leaf $niShell) $($niCase[0]) read as '$niText', not $($niCase[1])." }
             }
         }
         Write-Output 'PASS: P5-3 -NonInteractive is read in every spelling that pwsh accepts, and -Command, -File and -EncodedCommand end its parameters.'
@@ -1588,10 +1619,10 @@ public static class FleetTestWindows {
         }.GetNewClosure())
         try { $stoppedResult = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $pwshExe $takenPort) 15000 10000 }
         finally { Set-Item -Path Function:Test-FleetTcpListening -Value $probeReal }
-        $stoppedCode = [regex]::Match($stoppedResult.Message, 'exited with code (\w+) before').Groups[1].Value
+        $stoppedCode = [regex]::Match($stoppedResult.Message, 'exited with code (\w+),').Groups[1].Value
         if ($stoppedResult.State -cne 'unavailable' -or $stoppedResult.Listening -or $stoppedResult.Executable -cne $pwshExe -or
-            $stoppedResult.Message -cne (Get-TestMessage 'O7' @{ code = $stoppedCode; addr = "127.0.0.1:$takenPort" })) {
-            throw "P5-2: a server that listened and stopped, with no other server, was not unavailable with O7: $($stoppedResult | ConvertTo-Json -Compress)"
+            $stoppedResult.Message -cne (Get-TestMessage 'O17' @{ code = $stoppedCode; addr = "127.0.0.1:$takenPort" })) {
+            throw "P5-2: a server that listened and stopped, with no other server, was not unavailable with O17: $($stoppedResult | ConvertTo-Json -Compress)"
         }
         # O8: the server stays up but nothing answers before the deadline.
         Set-Item -Path Function:Test-FleetTcpListening -Value ({ param([string]$HostName, [int]$Port, [int]$TimeoutMilliseconds = 500) $false })
@@ -1961,6 +1992,7 @@ try {
             @{ Name = '17 jobs'; Jobs = @(1..17 | ForEach-Object { @{ Id = "job-$_"; Client = 'Codex'; Directory = $ajDirectory } }); Expected = 'Configure 1 to 16 Jobs entries.' },
             @{ Name = 'entry that is not an object'; Jobs = @('job-1'); Expected = 'Each Jobs entry must be an object.' },
             @{ Name = 'ID with an underscore'; Jobs = @(@{ Id = 'Bad_ID'; Client = 'Codex'; Directory = $ajDirectory }); Expected = 'Every Jobs entry needs an explicit lowercase ASCII ID of 1 to 32 filename-safe characters.' },
+            @{ Name = 'ID that ends with a newline'; Jobs = @(@{ Id = "job-1`n"; Client = 'Codex'; Directory = $ajDirectory }); Expected = 'Every Jobs entry needs an explicit lowercase ASCII ID of 1 to 32 filename-safe characters.' },
             @{ Name = 'ID in capitals'; Jobs = @(@{ Id = 'BAD'; Client = 'Codex'; Directory = $ajDirectory }); Expected = 'Every Jobs entry needs an explicit lowercase ASCII ID of 1 to 32 filename-safe characters.' },
             @{ Name = 'duplicate ID'; Jobs = @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $ajDirectory }, @{ Id = 'job-1'; Client = 'Claude'; Directory = $workers[1] }); Expected = 'The Jobs ID is duplicated: job-1' })
         $ajRoot = Join-Path $tmpRoot 'bad-jobs'
@@ -2238,7 +2270,7 @@ try {
     } finally {
         Stop-TestServeRuns $stubExe
         [Environment]::SetEnvironmentVariable('OLLAMA_HOST', $(if ($null -eq $oldOllamaHost) { [NullString]::Value } else { $oldOllamaHost }), 'Process')
-        foreach ($globalName in @('FleetTestSelector', 'FleetTestPwsh', 'FleetTestProbe', 'FleetTestMutexAnswer')) {
+        foreach ($globalName in @('FleetTestSelector', 'FleetTestPwsh', 'FleetTestProbe', 'FleetTestMutexAnswer', 'FleetTestP54')) {
             Remove-Variable -Name $globalName -Scope Global -ErrorAction SilentlyContinue
         }
     }

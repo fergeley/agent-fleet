@@ -38,10 +38,10 @@ GIT_OVERRIDE_ENV = {
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 }
-JOB_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+JOB_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")  # \Z: $ would also accept an ID that ends with a newline
 TAB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9 _-]{0,31}$")
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
-PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 HEX64_RE = re.compile(r"^[A-F0-9]{64}$")
@@ -316,7 +316,7 @@ def tmux_session_name(install_root: Path, suffix: str, profile: str = "") -> str
 # new-session, new-window and split-window print the IDs of what they create. A later step names its target by
 # these IDs: a position (window 0, pane 0) depends on base-index and pane-base-index, and a window that ended shifts it.
 PANE_IDS_FORMAT = "#{window_id} #{pane_id}"
-PLACEHOLDER_RE = re.compile(r"^\{(pane|window):([a-z][a-z0-9-]{0,31})\}$")
+PLACEHOLDER_RE = re.compile(r"^\{(pane|window):([a-z][a-z0-9-]{0,31})\}\Z")
 
 
 def pane_placeholder(job_id: str) -> str:
@@ -334,8 +334,9 @@ def _build_tab_split_commands(session: str, tab_name: str, jobs: list[dict[str, 
     steps: list[tuple[list[str], str | None]] = []
     first = jobs[0]
     ids = ["-P", "-F", PANE_IDS_FORMAT]
-    # Every target names the exact session. A bare name is a prefix, so with the session gone a command would
-    # reach a session whose name starts the same.
+    # Every target names the exact session: new-window by =NAME:, and a later step by =NAME:@WINDOW.%PANE once
+    # run_session_plan fills in the IDs. A bare name is a prefix, and a bare %ID could reach another tmux server's pane
+    # when the session is gone, so tmux must find the ID in this session or refuse.
     if create_session:
         steps.append((["new-session", "-d", *ids, "-s", session, "-n", tab_name, "-c", tmux_literal(first["Directory"]), *build_pane_command(first)], first["Id"]))
     else:
@@ -951,7 +952,7 @@ def start_ollama_server(
 ) -> dict[str, Any]:
     """Start a detached `ollama serve` unless the endpoint already answers. Never raises, never stops it.
 
-    The message texts are O4 to O10 of tests/fleet-messages.json. Executable is what the search found in every state.
+    The message texts are O4 to O10 and O17 of tests/fleet-messages.json. Executable is what the search found in every state.
     After the first successful probe, settle seconds decide whether the server that answers is Fleet's: when Fleet's own
     process exits in that time (the address was in use), a second probe decides. If another server still listens, the state
     is already-running. Otherwise the answer was Fleet's own server, which stopped, so the state is unavailable.
@@ -998,7 +999,7 @@ def start_ollama_server(
                 if tcp_listening(endpoint["Host"], endpoint["Port"]):
                     message = f"A server already listens on {host}. The ollama serve that Fleet started stopped."
                     return _ollama_result("already-running", host, exe, message, listening=True)
-                message = f"ollama serve exited with code {code} before it listened on {host}. See {log_path}."
+                message = f"ollama serve exited with code {code}, and nothing listens on {host}. See {log_path}."
                 return _ollama_result("unavailable", host, exe, message, pid=proc.pid, listening=False)
             code = proc.poll()
             if code is not None:
@@ -1719,8 +1720,33 @@ def tmux_record_jobs(session: str, recorded: str) -> bool:
     if proc.returncode == 0:
         return True
     if tmux_has_session(session):  # the session is there, so this is a real failure
-        raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
+        raise TmuxStepError(proc.returncode, proc.args, proc.stdout, proc.stderr)
     return False  # a client that exits at once ends a session with one pane before this call
+
+
+class TmuxStepError(subprocess.CalledProcessError):
+    """A tmux call that failed. Its message holds the text that tmux wrote, which a captured call would otherwise lose."""
+
+    def __str__(self) -> str:
+        detail = (self.stderr or "").strip() or f"exit code {self.returncode}"
+        return f"tmux {self.cmd[1]} failed: {detail}"
+
+
+# The tmux options of a Fleet step that take a value. The pane command starts at the first argument that is no option.
+TMUX_VALUE_OPTIONS = ("-F", "-t", "-n", "-c", "-s")
+
+
+def tmux_target_index(argv: list[str]) -> int | None:
+    """The index of the -t value among tmux's own options of this step, or None when it has no target.
+
+    Only the options before the pane command count. A job's Args can hold -t, or a value that looks like a placeholder.
+    """
+    index = 1
+    while index < len(argv) and argv[index].startswith("-"):
+        if argv[index] == "-t":
+            return index + 1
+        index += 2 if argv[index] in TMUX_VALUE_OPTIONS else 1
+    return None
 
 
 def tmux_target_exists(target: str) -> bool:
@@ -1747,8 +1773,8 @@ def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[st
         job = jobs[index]
         argv = list(cmd)
         owner = None
-        if "-t" in argv:
-            target_at = argv.index("-t") + 1
+        target_at = tmux_target_index(argv)
+        if target_at is not None:
             placeholder = PLACEHOLDER_RE.match(argv[target_at])
             if placeholder:
                 owner = placeholder.group(2)
@@ -1764,15 +1790,17 @@ def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[st
                 window_id, pane_id = (proc.stdout.split() + ["", ""])[:2]
                 if not (re.fullmatch(r"@[0-9]+", window_id) and re.fullmatch(r"%[0-9]+", pane_id)):
                     raise RuntimeError(f"tmux did not print the window and pane IDs of {job}: {proc.stdout!r}")
-                made[pane_placeholder(job)] = pane_id
-                made[window_placeholder(job)] = window_id
+                # =SESSION:@WINDOW.%PANE: tmux refuses it when the pane is not in this session, as when the session has
+                # ended and another tmux server has handed out the same IDs.
+                made[pane_placeholder(job)] = f"{tmux_window_target(session)}{window_id}.{pane_id}"
+                made[window_placeholder(job)] = f"{tmux_window_target(session)}{window_id}"
             continue
         if index == 0:
-            raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
+            raise TmuxStepError(proc.returncode, proc.args, proc.stdout, proc.stderr)
         if not tmux_has_session(session):
             return None  # the first client exited at once, so there is no session to add a window or pane to
-        if "-t" not in argv or tmux_target_exists(argv[argv.index("-t") + 1]):  # the target is there, so this is a real failure
-            raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
+        if target_at is None or tmux_target_exists(argv[target_at]):  # the target is there, so this is a real failure
+            raise TmuxStepError(proc.returncode, proc.args, proc.stdout, proc.stderr)
         if job and owner:
             unopened[job] = owner
     return unopened

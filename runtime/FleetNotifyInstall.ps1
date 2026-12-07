@@ -220,7 +220,7 @@ function Write-FleetNotifyJson([string]$Path, $Value) {
 }
 
 function Get-FleetNotifyPowerShellPath([string]$InstallRoot, [string]$Profile = '') {
-    if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}$') { throw 'The Fleet profile name is invalid.' }
+    if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') { throw 'The Fleet profile name is invalid.' }
     $manifestPath = if ($Profile) { Join-Path $InstallRoot "profiles/$Profile/manifest.json" } else { Join-Path $InstallRoot 'manifest.json' }
     if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
         try {

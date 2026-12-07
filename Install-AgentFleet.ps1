@@ -37,7 +37,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     exit $LASTEXITCODE
 }
 if (-not $IsWindows) { throw 'Agent Fleet requires Windows, PowerShell 7, and Windows Terminal.' }
-if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}$') {
+if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') {
     throw "The Fleet profile name is invalid (use 1-32 lowercase letters, digits, or hyphens): $Profile"
 }
 if ([string]::IsNullOrWhiteSpace($ManifestPath)) {

@@ -1144,13 +1144,13 @@ class LaunchSelectorTests(unittest.TestCase):
 
     def plan_run(self, gone: set, extant: set | None = None) -> tuple:
         """A fake tmux. The steps that open a pane print the IDs @1 and %1, %2, ... A step whose target is in gone fails.
-        extant holds the targets that list-panes still finds."""
+        extant holds the IDs (%N or @N) that list-panes still finds. A pane target is =a:@1.%1, so its ID is the last part."""
         calls: list = []
         made = [0]
 
         def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
             calls.append(cmd)
-            target = cmd[cmd.index("-t") + 1] if "-t" in cmd else None
+            target = cmd[cmd.index("-t") + 1].split(":", 1)[-1].split(".")[-1] if "-t" in cmd else None
             if cmd[1] == "list-panes":
                 return subprocess.CompletedProcess(cmd, 0 if target in (extant or set()) else 1, "", "can't find pane")
             if target in gone:
@@ -1166,7 +1166,8 @@ class LaunchSelectorTests(unittest.TestCase):
         calls, fake_run = self.plan_run(set())
         with mock.patch.object(af.subprocess, "run", side_effect=fake_run), mock.patch.object(af, "tmux_has_session", return_value=True):
             self.assertEqual(af.run_session_plan("a", self.PLAN_STEPS, self.PLAN_JOBS), {})
-        self.assertEqual([c[-3:] if c[1] == "select-layout" else c[c.index("-t") + 1] if "-t" in c else "-" for c in calls], ["-", "%1", "%2", ["-t", "@1", "tiled"]])
+        # D-2: the target names the session too, so that an ID of another session or server is refused
+        self.assertEqual([c[-3:] if c[1] == "select-layout" else c[c.index("-t") + 1] if "-t" in c else "-" for c in calls], ["-", "=a:@1.%1", "=a:@1.%2", ["-t", "=a:@1", "tiled"]])
         # the plan itself is not changed, so that it can be shown and run again
         self.assertEqual(self.PLAN_STEPS[1][-1], "{pane:job-1}")
 
@@ -1177,7 +1178,7 @@ class LaunchSelectorTests(unittest.TestCase):
             self.assertEqual(af.run_session_plan("a", self.PLAN_STEPS, self.PLAN_JOBS), {"job-2": "job-1", "job-3": "job-1"})
         steps = [c for c in calls if c[1] != "list-panes"]
         self.assertEqual([c[1] for c in steps], ["new-session", "split-window", "select-layout"])  # no call for job-3
-        self.assertEqual(steps[-1][-3:], ["-t", "@1", "tiled"])  # the window is still there, so its layout is set
+        self.assertEqual(steps[-1][-3:], ["-t", "=a:@1", "tiled"])  # the window is still there, so its layout is set
 
     def test_run_session_plan_names_the_job_that_exited(self) -> None:
         # job-2 exited at once. job-3 opens from its pane, and the pane of job-1 is fine.
@@ -1201,6 +1202,65 @@ class LaunchSelectorTests(unittest.TestCase):
         with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "no server")):
             with self.assertRaises(subprocess.CalledProcessError):
                 af.run_session_plan("a", self.PLAN_STEPS, self.PLAN_JOBS)
+
+    def test_run_session_plan_reads_the_target_only_among_the_options_of_tmux(self) -> None:
+        # P6-1: a job's Args can end with -t, or hold -t and a value that looks like a placeholder. They are the client's.
+        manifest = self.manifest()
+        manifest["Jobs"][0]["Args"] = ["agents", "-t"]
+        manifest["Jobs"][1]["Args"] = ["-t", "{pane:job-1}"]
+        manifest["Jobs"][2]["Args"] = ["-t", "{window:job-1}", "-t"]
+        session_plan = af.build_launch_plan(manifest, self.install)["Sessions"][0]
+        session = session_plan["SessionName"]
+        calls: list = []
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, f"@1 %{len(calls)}\n" if "-P" in cmd else "", "")
+
+        with mock.patch.object(af.subprocess, "run", side_effect=fake_run), mock.patch.object(af, "tmux_has_session", return_value=True):
+            self.assertEqual(af.run_session_plan(session, session_plan["TmuxCommands"], session_plan["StepJobs"]), {})
+        self.assertEqual([c[1] for c in calls], ["new-session", "split-window", "split-window", "select-layout"])
+        self.assertEqual(calls[0][-2:], ["agents", "-t"])  # the client's words reach tmux as they are
+        self.assertEqual(calls[1][-2:], ["-t", "{pane:job-1}"])
+        self.assertEqual(calls[2][-3:], ["-t", "{window:job-1}", "-t"])
+        # tmux's own target is the one that was filled in
+        self.assertEqual([c[c.index("-t") + 1] for c in calls[1:]], [f"={session}:@1.%1", f"={session}:@1.%1", f"={session}:@1"])
+        # the same with one job, whose step has no target at all, and in the JobWindows layout
+        for layout in ("SingleWindow", "JobWindows"):
+            manifest["JobsLayout"] = layout
+            manifest["Jobs"] = manifest["Jobs"][:1]
+            manifest["Jobs"][0]["Args"] = ["-t", "{pane:job-1}"]
+            only = af.build_launch_plan(manifest, self.install)["Sessions"][0]
+            calls.clear()
+            with mock.patch.object(af.subprocess, "run", side_effect=fake_run), mock.patch.object(af, "tmux_has_session", return_value=True):
+                self.assertEqual(af.run_session_plan(only["SessionName"], only["TmuxCommands"], only["StepJobs"]), {})
+            self.assertEqual([c[1] for c in calls], ["new-session"])
+            self.assertEqual(calls[0][-2:], ["-t", "{pane:job-1}"])
+
+    def test_a_failed_first_step_raises_an_error_that_carries_the_text_of_tmux(self) -> None:
+        # D-4: the steps capture the output of tmux, so the error has to carry it or the person never sees why.
+        failure = subprocess.CompletedProcess(["tmux", "new-session"], 1, "", "duplicate session: a\n")
+        with mock.patch.object(af.subprocess, "run", return_value=failure):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                af.run_session_plan("a", self.PLAN_STEPS, self.PLAN_JOBS)
+        self.assertEqual(str(caught.exception), "tmux new-session failed: duplicate session: a")
+        # a failure that wrote nothing still says which command failed
+        silent = subprocess.CompletedProcess(["tmux", "new-session"], 3, "", "")
+        with mock.patch.object(af.subprocess, "run", return_value=silent):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                af.run_session_plan("a", self.PLAN_STEPS, self.PLAN_JOBS)
+        self.assertEqual(str(caught.exception), "tmux new-session failed: exit code 3")
+        # the record of the jobs does the same
+        record = subprocess.CompletedProcess(["tmux", "set-option"], 1, "", "no such option")
+        with mock.patch.object(af.subprocess, "run", return_value=record), mock.patch.object(af, "tmux_has_session", return_value=True):
+            with self.assertRaisesRegex(subprocess.CalledProcessError, "tmux set-option failed: no such option"):
+                af.tmux_record_jobs("a", "job-1")
+
+    def test_a_profile_name_that_ends_with_a_newline_is_refused(self) -> None:
+        # D-5
+        self.assertEqual(af.validate_profile_name("agents"), "agents")
+        with self.assertRaises(ValueError):
+            af.validate_profile_name("agents\n")
 
     def test_run_session_plan_refuses_a_step_that_prints_no_ids(self) -> None:
         with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ready\n", "")):
@@ -1690,6 +1750,7 @@ class LaunchSelectorTests(unittest.TestCase):
             ([entry(1), "job-2"], "Each Jobs entry must be an object."),
             ([entry(1), entry(2, Id="Bad_ID")], bad_id),
             ([entry(1), entry(2, Id="BAD")], bad_id),
+            ([entry(1), entry(2, Id="job-2\n")], bad_id),  # D-5: $ would accept an ID that ends with a newline
             ([entry(1), entry(1)], "The Jobs ID is duplicated: job-1"),
             ([entry(1, Id="BAD"), "x"], bad_id),  # the first entry in manifest order that fails names the error
         ]
@@ -2025,7 +2086,7 @@ class LaunchSelectorTests(unittest.TestCase):
         result, _ = self.start_with(manifest, [False, True, False], exited, settle=10.0)
         self.assertEqual(
             (result["State"], result["Listening"], result["Pid"], result["Executable"], result["Message"]),
-            ("unavailable", False, 77, exe, fleet_message("O7", code=3, addr=addr, log=log)),
+            ("unavailable", False, 77, exe, fleet_message("O17", code=3, addr=addr, log=log)),
         )
         # another server that still listens keeps the old answer
         result, _ = self.start_with(manifest, [False, True, True], FakeProcess(wait_code=0), settle=10.0)
@@ -2060,11 +2121,14 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(opened, [["job-1", "job-3"]])
         ollama.assert_not_called()  # the choice has ollama off
-        # with no selector, the saved file decides
+        # with no selector, the saved file decides. Its choice has ollama on, so the service would start: it is replaced here.
         opened.clear()
-        with mock.patch.object(af, "launch_tmux", side_effect=fake_tmux):
-            self.run_main(self.main_args(manifest))
+        with mock.patch.object(af, "launch_tmux", side_effect=fake_tmux), \
+                mock.patch.object(af, "start_ollama_server", return_value={"State": "started"}) as ollama:
+            code, _, _ = self.run_main(self.main_args(manifest))
+        self.assertEqual(code, 0)
         self.assertEqual(opened, [["job-2"]])
+        ollama.assert_called_once()
 
     # D-F4: --open-tab refuses a value in one line
 

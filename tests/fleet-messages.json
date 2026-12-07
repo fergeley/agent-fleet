@@ -33,6 +33,7 @@
   "O14": "{prog} is at {path}, but Fleet accepts only a path with printable ASCII characters and no quote or percent sign. Install Ollama in such a folder and set Ollama in manifest.json.",
   "O15": "The Ollama manifest field must be an absolute path to {prog} with printable ASCII characters only and no double quote or percent sign.",
   "O16": "The configured {prog} was not found or is not a program: {path}",
+  "O17": "ollama serve exited with code {code}, and nothing listens on {addr}.{logSuffix}",
   "N1": "Launch cancelled. Nothing was started.",
   "N2": "Agent Fleet started nothing, because your saved choice selects no job and no service. Run agent-fleet {select} to choose again.",
   "N3": "Agent Fleet could not start ollama serve. {Message}",

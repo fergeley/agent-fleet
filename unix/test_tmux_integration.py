@@ -253,6 +253,60 @@ class RealTmuxTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             af.run_session_plan(plan["SessionName"], commands, plan["StepJobs"])
 
+    def test_a_job_whose_args_hold_t_opens_normally(self) -> None:
+        # P6-1: the Args are the client's. The step that opens the session has no target, so none of them is one.
+        log = self.root / "args.log"
+        recorder = self.stub("recorder", f'printf "%s|" "$@" >> {log}\necho >> {log}\nexec sleep 300')
+        manifest = self.manifest("SingleWindow", "Claude", "Claude", "Claude")
+        manifest["Claude"] = str(recorder)
+        for job, args in zip(manifest["Jobs"], (["agents", "-t"], ["-t", "{pane:job-1}"], ["-t", "{window:job-1}", "-t"])):
+            job["Args"] = args
+        code, _ = self.launch(manifest)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.pane_count(self.name("single")), 3)
+        deadline = time.time() + 10
+        while len(log.read_text().splitlines() if log.exists() else []) < 3 and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(sorted(log.read_text().splitlines()), ["-t|{pane:job-1}|", "-t|{window:job-1}|-t|", "agents|-t|"])
+        # a job of its own session, whose step has no target either
+        self.tmux("kill-server")
+        manifest["JobsLayout"] = "JobWindows"
+        manifest["Jobs"] = manifest["Jobs"][:1]
+        self.assertEqual(self.launch(manifest)[0], 0)
+        self.assertEqual(self.pane_count(self.name("job-1")), 1)
+
+    def test_an_id_that_another_server_hands_out_is_not_used(self) -> None:
+        # D-2: the first client exits at once, the server ends, and a stranger's server starts before Fleet's next call. It
+        # hands out the same IDs, so a target of %0 would split the stranger's pane. The session name in the target prevents it.
+        plan = af.build_launch_plan(self.manifest("SingleWindow", "Claude", "Claude"), self.install)["Sessions"][0]
+        real_run = subprocess.run
+        printed: list = []
+
+        def run(cmd: list, *args: object, **kwargs: object) -> subprocess.CompletedProcess:
+            result = real_run(cmd, *args, **kwargs)
+            if cmd[:2] == ["tmux", "new-session"] and not printed:
+                printed.extend(result.stdout.split())
+                real_run(["tmux", "kill-server"], capture_output=True)
+                while real_run(["tmux", "list-sessions"], capture_output=True).returncode == 0:  # kill-server returns before the server is gone
+                    time.sleep(0.02)
+                real_run(["tmux", "new-session", "-d", "-s", "user", str(self.sleeper)], check=True, capture_output=True)
+            return result
+
+        with mock.patch.object(af.subprocess, "run", side_effect=run):
+            self.assertIsNone(af.run_session_plan(plan["SessionName"], plan["TmuxCommands"], plan["StepJobs"]))
+        # the test is only meaningful when the stranger's pane has the ID that Fleet was given
+        self.assertEqual(self.tmux("list-panes", "-a", "-F", "#{window_id} #{pane_id}").stdout.split(), printed)
+        self.assertEqual(self.session_names(), ["user"])
+        self.assertEqual(self.pane_count("user"), 1)
+
+    def test_a_first_step_that_tmux_refuses_shows_the_text_of_tmux(self) -> None:
+        # D-4: the session is there already, and the person has to see why tmux refused.
+        plan = af.build_launch_plan(self.manifest("SingleWindow", "Claude"), self.install)["Sessions"][0]
+        self.assertEqual(self.tmux("new-session", "-d", "-s", plan["SessionName"], str(self.sleeper)).returncode, 0)
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            af.run_session_plan(plan["SessionName"], plan["TmuxCommands"], plan["StepJobs"])
+        self.assertIn("duplicate session", str(caught.exception))
+
     def pane_jobs(self, name: str) -> dict:
         """The jobs that run in each window of a session, found by the folder that each pane started in.
 
