@@ -1104,6 +1104,33 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "tmux session ready: fleet-a (attach with: tmux attach -t fleet-a)\n" * 2)
         self.assertEqual(run.call_count, 3)
 
+    def test_an_attach_to_a_session_that_is_gone_does_not_say_how_to_attach(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)), \
+                mock.patch.object(af, "tmux_has_session", return_value=False), contextlib.redirect_stdout(out):
+            af.tmux_attach("attach-session", "fleet-a")
+        self.assertEqual(out.getvalue(), "")
+
+    def test_a_job_launch_or_full_launch_that_validation_refuses_is_one_line(self) -> None:
+        duplicated = self.manifest()
+        duplicated["Jobs"] = [duplicated["Jobs"][0], dict(duplicated["Jobs"][0])]
+        shared = self.manifest()
+        shared["Jobs"][1]["Directory"] = shared["Jobs"][0]["Directory"]
+        same = f"Jobs job-1 and job-2 use the same worktree: {os.path.normpath(str(self.worktrees[0]))}"
+        cases = [
+            (duplicated, ("--job", "job-1"), "The Jobs ID is duplicated: job-1"),
+            (self.manifest(), ("--job", "job-9"), "The Jobs ID is not configured: job-9"),
+            (shared, (), same),  # job-2 is not selected, so the text check refuses it
+        ]
+        self.save_prefs({"job-1": True, "job-2": False, "job-3": True}, dont_ask=True)
+        for manifest, extra, message in cases:
+            with self.subTest(extra=extra):
+                with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                        mock.patch.object(af, "is_interactive_session", return_value=False), \
+                        mock.patch.object(af.subprocess, "run", side_effect=AssertionError("tmux must not run")):
+                    code, out, err = self.run_main(self.main_args(manifest, *extra))
+                self.assertEqual((code, out, err), (1, "", message + "\n"))
+
     def test_a_launch_attaches_only_when_stdin_and_stdout_are_terminals(self) -> None:
         class Terminal(io.StringIO):
             def isatty(self) -> bool:

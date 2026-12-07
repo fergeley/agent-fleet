@@ -94,9 +94,11 @@ class RealTmuxTests(unittest.TestCase):
         return af.tmux_session_name(self.install, suffix)
 
     def exit_at_once(self) -> mock._patch:
-        """Make a client that exits at once do so before the next tmux call, as it does on a slow client.
+        """Make a client that exits at once do so before Fleet's next tmux call.
 
-        The tmux call is the real one. This waits only until tmux has dropped the session of a pane that ended.
+        Without this the client usually exits a moment after that call, and Fleet does not see it (README says so).
+        This forces the other order, the one that used to crash. The tmux call is the real one; this waits only until
+        tmux has dropped the session of a pane that ended.
         """
         real_run = subprocess.run
 

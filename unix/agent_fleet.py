@@ -1686,7 +1686,8 @@ def tmux_attach(action: str, session: str, notice: str = "") -> None:
         # after a real attach (for example "[server exited]") leaves no session, and attaching again would fail.
         if proc.returncode == 0 or not tmux_has_session(session):
             return
-    if subprocess.run(command).returncode != 0:
+    # A session that is gone (for example "[server exited]") cannot be attached by hand either.
+    if subprocess.run(command).returncode != 0 and tmux_has_session(session):
         print_session_ready(session)
 
 
@@ -1883,6 +1884,12 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
         return 0
     try:
         return launch_tmux(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"], before_attach=start_services)
+    except ValueError as exc:
+        # Only the manifest checks raise ValueError, before any session opens: a user error, so one line.
+        if not services_ran:
+            start_services()
+        print(str(exc), file=sys.stderr)
+        return 1
     except Exception:
         # A job that fails to open must not keep the selected service from starting.
         if not services_ran:
@@ -1997,7 +2004,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Fleet status unavailable: {exc}", file=sys.stderr)
             return 2
     if args.job:
-        return launch_tmux(manifest, install_root, job_id=args.job, profile=profile)
+        try:
+            return launch_tmux(manifest, install_root, job_id=args.job, profile=profile)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     return full_launch(manifest, install_root, profile=profile, force_select=args.select)
 
 
