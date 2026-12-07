@@ -118,6 +118,9 @@ def parse_job_args(job: dict[str, Any], job_id: str) -> list[str] | None:
     raw = job["Args"]
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
         raise ValueError(f"The Jobs Args field must be a string array for {job_id}.")
+    # tmux reads an argument that ends with a semicolon as the end of its command, so the value would change or run another command.
+    if any(item.endswith(";") for item in raw):
+        raise ValueError(f"A Jobs Args entry for {job_id} cannot end with a semicolon, because tmux reads it as a command separator.")
     return list(raw)
 
 
@@ -133,6 +136,8 @@ def parse_job_env(job: dict[str, Any], job_id: str) -> dict[str, str] | None:
             raise ValueError(f"The Jobs Env entries must map non-empty keys to strings for {job_id}.")
         if k.upper() in GIT_OVERRIDE_ENV:
             raise ValueError(f"The Jobs Env cannot override Git source variables: {k}")
+        if v.endswith(";"):  # the argument that reaches tmux is NAME=value
+            raise ValueError(f"The Jobs Env value of {k} for {job_id} cannot end with a semicolon, because tmux reads it as a command separator.")
         parsed[k] = v
     return parsed
 
@@ -218,9 +223,14 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
         if client not in SUPPORTED_CLIENTS:
             raise ValueError(f"The Jobs client is unsupported: {client}")
         directory = ensure_absolute_path(str(entry.get("Directory", "")), "Job Directory")
+        # As on Windows, where Windows Terminal reads a semicolon in the directory as a command separator.
+        if ";" in directory:
+            raise ValueError(f"The Jobs directory for {jid} cannot contain a semicolon: {directory}")
         if not os.path.isdir(directory):
             raise ValueError(f"The configured directory is unavailable: {directory}")
         exe = ensure_absolute_path(str(manifest.get(client, "")), client)
+        if exe.endswith(";"):
+            raise ValueError(f"The {client} path cannot end with a semicolon, because tmux reads it as a command separator: {exe}")
         if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
             raise ValueError(f"The configured executable is unavailable: {client}")
         custom_args = parse_job_args(entry, jid)
@@ -285,29 +295,34 @@ def tmux_session_name(install_root: Path, suffix: str, profile: str = "") -> str
     return f"agent-fleet-{tag}-{suffix}"
 
 
-def _build_tab_split_commands(session: str, win_idx: int, tab_name: str, jobs: list[dict[str, Any]], create_session: bool) -> list[list[str]]:
-    steps: list[list[str]] = []
+def _build_tab_split_commands(session: str, win_idx: int, tab_name: str, jobs: list[dict[str, Any]], create_session: bool) -> list[tuple[list[str], str | None]]:
+    """The tmux steps of one tab, each with the ID of the job whose pane it opens (None for select-layout)."""
+    steps: list[tuple[list[str], str | None]] = []
     first = jobs[0]
     if create_session:
-        steps.append(["new-session", "-d", "-s", session, "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)])
+        steps.append((["new-session", "-d", "-s", session, "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)], first["Id"]))
     else:
-        steps.append(["new-window", "-t", tmux_window_target(session), "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)])
+        steps.append((["new-window", "-t", tmux_window_target(session), "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)], first["Id"]))
 
     # Every target names the exact session. A bare name is a prefix, so with the session gone a command would
     # reach a session whose name starts the same.
     target_base = tmux_window_target(session, str(win_idx))
+
+    def split(direction: str, pane: int, job: dict[str, Any]) -> tuple[list[str], str | None]:
+        return (["split-window", direction, "-t", f"{target_base}.{pane}", "-c", job["Directory"], *build_pane_command(job)], job["Id"])
+
     if len(jobs) == 2:
-        steps.append(["split-window", "-h", "-t", f"{target_base}.0", "-c", jobs[1]["Directory"], *build_pane_command(jobs[1])])
-        steps.append(["select-layout", "-t", target_base, "even-horizontal"])
+        steps.append(split("-h", 0, jobs[1]))
+        steps.append((["select-layout", "-t", target_base, "even-horizontal"], None))
     elif len(jobs) == 3:
-        steps.append(["split-window", "-h", "-t", f"{target_base}.0", "-c", jobs[1]["Directory"], *build_pane_command(jobs[1])])
-        steps.append(["split-window", "-v", "-t", f"{target_base}.0", "-c", jobs[2]["Directory"], *build_pane_command(jobs[2])])
-        steps.append(["select-layout", "-t", target_base, "tiled"])
+        steps.append(split("-h", 0, jobs[1]))
+        steps.append(split("-v", 0, jobs[2]))
+        steps.append((["select-layout", "-t", target_base, "tiled"], None))
     elif len(jobs) == 4:
-        steps.append(["split-window", "-h", "-t", f"{target_base}.0", "-c", jobs[1]["Directory"], *build_pane_command(jobs[1])])
-        steps.append(["split-window", "-v", "-t", f"{target_base}.1", "-c", jobs[3]["Directory"], *build_pane_command(jobs[3])])
-        steps.append(["split-window", "-v", "-t", f"{target_base}.0", "-c", jobs[2]["Directory"], *build_pane_command(jobs[2])])
-        steps.append(["select-layout", "-t", target_base, "tiled"])
+        steps.append(split("-h", 0, jobs[1]))
+        steps.append(split("-v", 1, jobs[3]))
+        steps.append(split("-v", 0, jobs[2]))
+        steps.append((["select-layout", "-t", target_base, "tiled"], None))
     return steps
 
 
@@ -330,7 +345,7 @@ def build_launch_plan(
         tab_groups: dict[str, list[dict[str, Any]]] = {}
         for job in jobs:
             tab_groups.setdefault(job["Tab"], []).append(job)
-        steps: list[list[str]] = []
+        steps: list[tuple[list[str], str | None]] = []
         tabs_meta = []
         for idx, (tab_name, tab_jobs) in enumerate(tab_groups.items()):
             steps.extend(_build_tab_split_commands(session, idx, tab_name, tab_jobs, create_session=(idx == 0)))
@@ -340,7 +355,7 @@ def build_launch_plan(
             "Layout": "SingleWindow",
             "Profile": profile or None,
             "Tabs": tabs_meta,
-            "Sessions": [{"SessionName": session, "TmuxCommands": steps, "Jobs": jobs}],
+            "Sessions": [{"SessionName": session, "TmuxCommands": [c for c, _ in steps], "StepJobs": [j for _, j in steps], "Jobs": jobs}],
         }
 
     sessions = []
@@ -352,6 +367,7 @@ def build_launch_plan(
                 "TmuxCommands": [
                     ["new-session", "-d", "-s", session, "-n", job["Id"], "-c", job["Directory"], *build_pane_command(job)]
                 ],
+                "StepJobs": [job["Id"]],
                 "Jobs": [job],
             }
         )
@@ -361,6 +377,11 @@ def build_launch_plan(
 LAUNCH_PREFS_SCHEMA_VERSION = 1
 DEFAULT_OLLAMA_HOST = "127.0.0.1"
 DEFAULT_OLLAMA_PORT = "11434"
+
+
+def utc_now_text() -> str:
+    """The current UTC time in the .NET round-trip form: 7 fractional digits."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"
 
 
 def launch_preferences_path(install_root: Path, profile: str = "") -> Path:
@@ -448,7 +469,7 @@ def write_launch_preferences(path: Path, selection: dict[str, Any]) -> None:
         "DontAskAgain": bool(selection.get("DontAskAgain", False)),
         "Jobs": {k: bool(v) for k, v in selection.get("Jobs", {}).items()},
         "Services": {"Ollama": bool(selection.get("Ollama", False))},
-        "SavedAtUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z",  # the .NET round-trip form: 7 fractional digits
+        "SavedAtUtc": utc_now_text(),
     }
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -502,12 +523,16 @@ def launch_selection(manifest: dict[str, Any], prefs: dict[str, Any] | None) -> 
     }
 
 
-def is_interactive_session() -> bool:
+def has_terminal() -> bool:
+    """True when input and output are both terminals. A stream is None when its file descriptor is closed."""
     try:
-        tty = bool(sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty())
+        return bool(sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty())
     except (AttributeError, ValueError):
         return False
-    return tty and os.environ.get("CI", "").strip().lower() in ("", "0", "false")
+
+
+def is_interactive_session() -> bool:
+    return has_terminal() and os.environ.get("CI", "").strip().lower() in ("", "0", "false")
 
 
 def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write: Any = print) -> dict[str, Any] | None:
@@ -1409,8 +1434,16 @@ def open_tab(
         raise ValueError(f"Invalid branch name: {branch}")
     if not base_ref.strip() or base_ref.strip().startswith("-"):
         raise ValueError(f"Invalid base ref: {base_ref}")
+    # As on Windows, where Windows Terminal reads a semicolon in these as a command separator. tmux does the same.
+    if ";" in exe:
+        raise ValueError(f"Client executable path cannot contain a semicolon: {exe}")
+    if ";" in tab_title:
+        raise ValueError("The --tab-title cannot contain a semicolon.")
     resolved_args = client_arguments(client, client_args)
+    if any(";" in arg for arg in resolved_args):
+        raise ValueError("Client arguments passed to --open-tab cannot contain a semicolon.")
     created_wt = None
+    new_candidate: tuple[str, str] | None = None
     target_dir = directory
     if not target_dir:
         if not branch or not repository:
@@ -1423,16 +1456,22 @@ def open_tab(
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-")
         if not slug:
             raise ValueError(f"Could not derive folder name from branch: {branch}")
-        candidate = os.path.join(os.path.dirname(repo_top), f"{os.path.basename(repo_top)}-{slug}")
-        if not plan_only:
-            created_wt = new_worktree(repo_top, candidate, base_ref=base_ref, branch=branch, lock=lock, manifest=manifest, allow_worktree_include=allow_worktree_include)
-            target_dir = created_wt["Path"]
-        else:
-            target_dir = candidate
+        target_dir = os.path.join(os.path.dirname(repo_top), f"{os.path.basename(repo_top)}-{slug}")
+        new_candidate = (repo_top, target_dir)
     else:
         target_dir = ensure_absolute_path(target_dir, "Directory")
         if not os.path.isdir(target_dir):
             raise ValueError(f"The directory is unavailable: {target_dir}")
+
+    if ";" in target_dir:
+        raise ValueError(f"The --open-tab directory cannot contain a semicolon: {target_dir}")
+    win_name = tab_title.strip() if tab_title.strip() else (f"{client}:{branch}" if branch else f"{client}:{os.path.basename(target_dir)}")
+    if ";" in win_name:  # a branch name can hold one
+        raise ValueError("A tmux argument cannot contain a semicolon, because tmux reads it as a command separator.")
+    # Refused before the worktree exists, so that a refused tab leaves no worktree or branch behind.
+    if new_candidate and not plan_only:
+        created_wt = new_worktree(new_candidate[0], new_candidate[1], base_ref=base_ref, branch=branch, lock=lock, manifest=manifest, allow_worktree_include=allow_worktree_include)
+        target_dir = created_wt["Path"]
 
     if os.path.isdir(target_dir):
         gd = subprocess.run(["git", "-C", target_dir, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
@@ -1442,7 +1481,6 @@ def open_tab(
         if resolve_final_dir(gd.stdout.strip()) in known_gits:
             raise ValueError(f"The worktree is already owned by a configured Agent Fleet job: {target_dir}")
 
-    win_name = tab_title.strip() if tab_title.strip() else (f"{client}:{branch}" if branch else f"{client}:{os.path.basename(target_dir)}")
     session = tmux_session_name(install_root, "single", profile=profile)
     if shutil.which("tmux") and tmux_has_session(session):
         tmux_cmd = ["new-window", "-t", tmux_window_target(session), "-n", win_name, "-c", target_dir, exe, *resolved_args]
@@ -1633,8 +1671,22 @@ def tmux_record_jobs(session: str, recorded: str) -> bool:
     return False  # a client that exits at once ends a session with one pane before this call
 
 
-def run_session_plan(session: str, commands: list[list[str]]) -> bool:
-    """Run the commands that open a session. False when the session ended before the last of them."""
+def tmux_target_exists(target: str) -> bool:
+    """True when tmux finds the session, window or pane that the target names. display-message would not do: it accepts a target that does not exist."""
+    return subprocess.run(["tmux", "list-panes", "-t", target], capture_output=True, text=True).returncode == 0
+
+
+def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[str | None] | None = None) -> list[str] | None:
+    """Run the commands that open a session.
+
+    Returns None when the session ended before the last of them. Otherwise it returns the jobs whose step failed because
+    its window or pane was already gone, and goes on with the rest of the plan. A step that fails for another reason raises.
+    Limit: this sees only a client that has exited before the next tmux call. With normal timing it exits a moment later, so
+    Fleet does not report it here. A window that ended frees its index, so a tab after it takes that index, and the
+    later panes of that tab then fail their step and are reported too.
+    """
+    jobs = step_jobs or [None] * len(commands)
+    unopened: list[str] = []
     for index, cmd in enumerate(commands):
         if index == 0:
             subprocess.run(["tmux", *cmd], check=True)
@@ -1642,10 +1694,13 @@ def run_session_plan(session: str, commands: list[list[str]]) -> bool:
         proc = subprocess.run(["tmux", *cmd], capture_output=True, text=True)
         if proc.returncode == 0:
             continue
-        if tmux_has_session(session):  # the session is there, so this is a real failure
+        if not tmux_has_session(session):
+            return None  # the first client exited at once, so there is no session to add a window or pane to
+        if tmux_target_exists(cmd[cmd.index("-t") + 1]):  # the target is there, so this is a real failure
             raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
-        return False  # the first client exited at once, so there is no session to add a pane to
-    return True
+        if jobs[index]:
+            unopened.append(jobs[index])
+    return unopened
 
 
 def tmux_session_jobs(session: str) -> list[str] | None:
@@ -1664,13 +1719,19 @@ def print_session_ready(session: str) -> None:
     print(f"tmux session ready: {session} (attach with: tmux attach -t {session})")
 
 
+def tmux_text(text: str) -> str:
+    """The text as one tmux argument. # starts a format, and a trailing ; would end the command, so a backslash goes before it."""
+    text = text.replace("#", "##")
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
 def tmux_attach(action: str, session: str, notice: str = "") -> None:
     """Attach or switch to the session. A notice shows inside tmux for ten seconds, as tmux has no client before this.
 
     When tmux cannot attach (it has no terminal), the line that says how to attach by hand takes its place.
     """
     command = ["tmux", action, "-t", tmux_session_target(session)]
-    message = ["display-message", "-d", "10000", notice.replace("#", "##")]
+    message = ["display-message", "-d", "10000", tmux_text(notice)]
     if notice and action == "switch-client":
         # switch-client creates no client, and display-message with no -c takes the client that was active last on the
         # server, which may be another person's. So both commands name the client that is switched.
@@ -1709,7 +1770,15 @@ def launch_tmux(
         session = session_plan["SessionName"]
         planned = [job["Id"] for job in session_plan.get("Jobs", [])]
         if not tmux_has_session(session):
-            if run_session_plan(session, session_plan["TmuxCommands"]) and (not planned or tmux_record_jobs(session, ",".join(planned))):
+            unopened = run_session_plan(session, session_plan["TmuxCommands"], session_plan.get("StepJobs"))
+            held = [name for name in planned if name not in (unopened or [])]
+            # The record holds the jobs that opened, so a later launch names the others as missing.
+            if unopened is not None and (not planned or tmux_record_jobs(session, ",".join(held) or NO_JOBS_RECORDED)):
+                if unopened:
+                    line = f"{', '.join(name for name in planned if name in unopened)} did not stay open in tmux session {session}: the window or pane of each ended as soon as it started."
+                    print(line)
+                    notices.append(line)
+                    blocked = True
                 continue
             # The launch goes on with the other sessions. As for a job that was never opened, the exit code says it.
             line = f"tmux session {session} ended as soon as it started, so {', '.join(planned)} did not stay open."
@@ -1745,7 +1814,7 @@ def launch_tmux(
     if len(plan["Sessions"]) == 1:
         if not open_sessions:
             pass  # the line above says that it ended, and there is nothing to attach to
-        elif sys.stdin.isatty() and sys.stdout.isatty():  # tmux attach needs a terminal on both
+        elif has_terminal():  # tmux attach needs a terminal on both
             # The attach hides the lines printed above, so tmux shows them too.
             tmux_attach("switch-client" if os.environ.get("TMUX") else "attach-session", open_sessions[0], " ".join(notices))
         else:
@@ -1897,6 +1966,38 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
         raise
 
 
+def load_manifest(path: Path) -> dict[str, Any]:
+    """The parsed manifest. A ValueError with one line says that it is missing or cannot be read."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"The Fleet manifest is missing: {path}") from None
+    except (OSError, ValueError):
+        raise ValueError(f"The Fleet manifest cannot be read: {path}") from None
+
+
+def report_status_unavailable(message: str, install_root: Path, started: str, as_json: bool) -> int:
+    """Report that the status cannot be collected, and return the exit code 2.
+
+    With --json, stdout gets the failure document that Start-Fleet.ps1 prints on Windows, with the same fields.
+    Otherwise stderr gets one line.
+    """
+    if as_json:
+        failure = {
+            "SchemaVersion": 2,
+            "CollectionStartedAtUtc": started,
+            "CollectionFinishedAtUtc": utc_now_text(),
+            "Result": "unavailable",
+            "Jobs": [],
+            "Diagnostics": [{"Code": "status-unavailable", "Message": message, "Path": str(install_root)}],
+            "ExitCode": 2,
+        }
+        print(json.dumps(failure, indent=2))
+    else:
+        print(f"Fleet status unavailable: {message}", file=sys.stderr)
+    return 2
+
+
 def run_status(args: argparse.Namespace, manifest: dict[str, Any], install_root: Path, profile: str) -> int:
     if args.watch:
         count = 0
@@ -1945,13 +2046,14 @@ def main(argv: list[str] | None = None) -> int:
     install_root = Path(args.install_root)
     profile = validate_profile_name(args.profile)
     manifest_path = resolve_manifest_path(args.manifest, install_root, profile)
+    status_started = utc_now_text()
 
     if args.init:
         manifest = init_manifest(manifest_path, args.worktree, layout=args.layout, update_repo=args.update_repo)
         print(json.dumps({"Result": "initialized", "Manifest": str(manifest_path), "Jobs": len(manifest["Jobs"])}, indent=2))
         return 0
-    manifest_ops = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
     if args.new_worktree:
+        manifest_ops = load_manifest(manifest_path) if manifest_path.exists() else None
         repo = args.repository or os.getcwd()
         print(json.dumps(new_worktree(repo, args.new_worktree, base_ref=args.base_ref, branch=args.branch, lock=args.lock, manifest=manifest_ops, allow_worktree_include=args.allow_worktree_include), indent=2))
         return 0
@@ -1968,7 +2070,16 @@ def main(argv: list[str] | None = None) -> int:
         print("Rolled back Unix Agent Fleet runtime.")
         return 0
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = load_manifest(manifest_path)
+    except ValueError as exc:
+        # A manifest that is missing or cannot be read is a user fault for these two: one line, no traceback.
+        if args.status:
+            return report_status_unavailable(str(exc), install_root, status_started, args.json)
+        if args.print_plan:
+            print(str(exc), file=sys.stderr)
+            return 1
+        raise
     if args.open_tab:
         print(json.dumps(open_tab(manifest, install_root, args.client, directory=args.directory, repository=args.repository, branch=args.branch, base_ref=args.base_ref, tab_title=args.tab_title, lock=args.lock, allow_worktree_include=args.allow_worktree_include, profile=profile, manifest_path=manifest_path), indent=2))
         return 0
@@ -1999,10 +2110,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         try:
             return run_status(args, manifest, install_root, profile)
-        except ValueError as exc:
-            # As on Windows: one line and exit 2 for a job list or manifest that cannot be read.
-            print(f"Fleet status unavailable: {exc}", file=sys.stderr)
-            return 2
+        except ValueError as exc:  # a job list that cannot launch
+            return report_status_unavailable(str(exc), install_root, status_started, args.json)
     if args.job:
         try:
             return launch_tmux(manifest, install_root, job_id=args.job, profile=profile)

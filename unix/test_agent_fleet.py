@@ -1131,6 +1131,161 @@ class LaunchSelectorTests(unittest.TestCase):
                     code, out, err = self.run_main(self.main_args(manifest, *extra))
                 self.assertEqual((code, out, err), (1, "", message + "\n"))
 
+    # tmux steps whose window or pane is already gone
+
+    def plan_run(self, gone: set, session_exists: bool = True, extant: set | None = None) -> tuple:
+        """A fake tmux where the steps named in gone fail. extant holds the targets that list-panes still finds."""
+        calls: list = []
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[1] == "list-panes":
+                return subprocess.CompletedProcess(cmd, 0 if cmd[cmd.index("-t") + 1] in (extant or set()) else 1, "", "can't find pane")
+            return subprocess.CompletedProcess(cmd, 1 if cmd[1] in gone else 0, "", "boom")
+
+        return calls, fake_run
+
+    def test_run_session_plan_reports_the_jobs_of_steps_whose_target_is_gone_and_goes_on(self) -> None:
+        commands = [["new-session", "-s", "a"], ["split-window", "-t", "=a:0.0"], ["split-window", "-t", "=a:0.1"], ["select-layout", "-t", "=a:0"]]
+        step_jobs = ["job-1", "job-2", "job-3", None]
+        calls, fake_run = self.plan_run({"split-window"})
+        with mock.patch.object(af.subprocess, "run", side_effect=fake_run), mock.patch.object(af, "tmux_has_session", return_value=True):
+            self.assertEqual(af.run_session_plan("a", commands, step_jobs), ["job-2", "job-3"])
+        self.assertEqual([c[1] for c in calls if c[1] != "list-panes"], ["new-session", "split-window", "split-window", "select-layout"])
+
+    def test_run_session_plan_raises_when_the_session_and_the_target_are_there(self) -> None:
+        # D-4: any other failure is a real one, so the error shows. Here tmux refuses a split of a pane that exists.
+        commands = [["new-session", "-s", "a"], ["split-window", "-t", "=a:0.0"]]
+        calls, fake_run = self.plan_run({"split-window"}, extant={"=a:0.0"})
+        with mock.patch.object(af.subprocess, "run", side_effect=fake_run), mock.patch.object(af, "tmux_has_session", return_value=True):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                af.run_session_plan("a", commands, ["job-1", "job-2"])
+        self.assertEqual(caught.exception.cmd[:2], ["tmux", "split-window"])
+        self.assertEqual(caught.exception.stderr, "boom")
+        # a session that is gone ends the plan
+        calls, fake_run = self.plan_run({"split-window"})
+        with mock.patch.object(af.subprocess, "run", side_effect=fake_run), mock.patch.object(af, "tmux_has_session", return_value=False):
+            self.assertIsNone(af.run_session_plan("a", commands, ["job-1", "job-2"]))
+
+    def test_tmux_record_jobs_raises_when_the_session_is_there(self) -> None:
+        # D-4: the record fails for a reason other than a session that ended.
+        failure = subprocess.CompletedProcess(["tmux"], 1, "", "boom")
+        with mock.patch.object(af.subprocess, "run", return_value=failure), mock.patch.object(af, "tmux_has_session", return_value=True):
+            with self.assertRaises(subprocess.CalledProcessError):
+                af.tmux_record_jobs("a", "job-1")
+        with mock.patch.object(af.subprocess, "run", return_value=failure), mock.patch.object(af, "tmux_has_session", return_value=False):
+            self.assertFalse(af.tmux_record_jobs("a", "job-1"))
+        with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess(["tmux"], 0)):
+            self.assertTrue(af.tmux_record_jobs("a", "job-1"))
+
+    def test_a_plan_names_the_job_of_each_step_that_opens_a_pane(self) -> None:
+        manifest = self.manifest()
+        manifest["Jobs"][0]["Tab"] = "second"
+        plan = af.build_launch_plan(manifest, self.install)
+        session = plan["Sessions"][0]
+        self.assertEqual(len(session["StepJobs"]), len(session["TmuxCommands"]))
+        self.assertEqual([c[0] for c in session["TmuxCommands"]], ["new-session", "new-window", "split-window", "select-layout"])
+        self.assertEqual(session["StepJobs"], ["job-1", "job-2", "job-3", None])
+        manifest["JobsLayout"] = "JobWindows"
+        self.assertEqual([s["StepJobs"] for s in af.build_launch_plan(manifest, self.install)["Sessions"]], [["job-1"], ["job-2"], ["job-3"]])
+
+    def test_a_launch_names_the_jobs_that_did_not_open_and_records_the_others(self) -> None:
+        plan = {"Sessions": [{
+            "SessionName": "fleet-a",
+            "TmuxCommands": [["new-session", "-d", "-s", "fleet-a"], ["split-window", "-t", "=fleet-a:0.0"], ["split-window", "-t", "=fleet-a:0.1"]],
+            "StepJobs": ["job-1", "job-2", "job-3"],
+            "Jobs": [{"Id": "job-1"}, {"Id": "job-2"}, {"Id": "job-3"}],
+        }]}
+        calls: list = []
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[1] == "list-panes":
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            return subprocess.CompletedProcess(cmd, 1 if cmd[1] == "split-window" and cmd[-1] == "=fleet-a:0.1" else 0, "", "")
+
+        out = io.StringIO()
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", side_effect=[False, True]), \
+                mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out):
+            code = af.launch_tmux(self.manifest(), self.install)
+        self.assertEqual(code, 1)
+        line = "job-3 did not stay open in tmux session fleet-a: the window or pane of each ended as soon as it started."
+        self.assertEqual(out.getvalue().splitlines()[0], line)
+        self.assertEqual(calls[-1], ["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-1,job-2"])
+
+    def test_a_status_or_plan_of_a_manifest_that_cannot_be_read_is_one_line(self) -> None:
+        # D-3: the read raised before the try, so a manifest that is missing or not JSON ended in a traceback.
+        broken = self.work / "broken.json"
+        broken.write_text("{ not json", encoding="utf-8")
+        missing = self.work / "missing.json"
+        cases = [
+            (broken, f"The Fleet manifest cannot be read: {broken}"),
+            (missing, f"The Fleet manifest is missing: {missing}"),
+        ]
+        for path, message in cases:
+            for extra in (("--status",), ("--status", "--json"), ("--print-plan",)):
+                with self.subTest(path=path.name, extra=extra):
+                    code, out, err = self.run_main(["--manifest", str(path), "--install-root", str(self.install), *extra])
+                    if extra == ("--status", "--json"):
+                        self.assert_status_failure_document(code, out, err, message)
+                    elif extra == ("--status",):
+                        self.assertEqual((code, out, err), (2, "", f"Fleet status unavailable: {message}\n"))
+                    else:
+                        self.assertEqual((code, out, err), (1, "", message + "\n"))
+
+    def test_a_launch_without_stdin_does_not_look_for_a_terminal(self) -> None:
+        # D-2: sys.stdin is None when file descriptor 0 is closed.
+        with mock.patch.object(af.sys, "stdin", None):
+            self.assertFalse(af.has_terminal())
+            self.assertFalse(af.is_interactive_session())
+        out = io.StringIO()
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af.sys, "stdin", None), \
+                mock.patch.object(af, "build_launch_plan", return_value={"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [], "Jobs": []}]}), \
+                mock.patch.object(af, "tmux_has_session", return_value=True), \
+                mock.patch.object(af, "tmux_attach") as attach, \
+                mock.patch.object(af, "tmux_session_jobs", return_value=[]), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(af.launch_tmux(self.manifest(), self.install), 0)
+        attach.assert_not_called()
+        self.assertIn("tmux session ready: fleet-a", out.getvalue())
+
+    def test_a_notice_that_ends_with_a_semicolon_is_escaped_for_tmux(self) -> None:
+        self.assertEqual(af.tmux_text("note;"), "note\\;")
+        self.assertEqual(af.tmux_text("#1;"), "##1\\;")
+        self.assertEqual(af.tmux_text("a;b"), "a;b")
+        self.assertEqual(af.tmux_text("none"), "none")
+        calls: list = []
+        with mock.patch.object(af.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0)):
+            af.tmux_attach("attach-session", "fleet-a", "path: /opt/x;")
+        self.assertEqual(calls, [["tmux", "attach-session", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "path: /opt/x\\;"]])
+
+    def test_a_job_value_that_tmux_would_read_as_a_separator_is_refused_by_validation(self) -> None:
+        semicolon_dir = self.root / "semi;"
+        semicolon_dir.mkdir()
+        cases = [
+            (lambda m: m["Jobs"][0].update(Args=["--a", "x;"]), "A Jobs Args entry for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
+            (lambda m: m["Jobs"][0].update(Args=[";"]), "A Jobs Args entry for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
+            (lambda m: m["Jobs"][0].update(Env={"K": "a;"}), "The Jobs Env value of K for job-1 cannot end with a semicolon, because tmux reads it as a command separator."),
+            (lambda m: m["Jobs"][0].update(Directory=str(semicolon_dir)), f"The Jobs directory for job-1 cannot contain a semicolon: {semicolon_dir}"),
+        ]
+        for change, message in cases:
+            with self.subTest(message=message):
+                manifest = self.manifest()
+                change(manifest)
+                with self.assertRaises(ValueError) as caught:
+                    af.build_launch_plan(manifest, self.install)
+                self.assertEqual(str(caught.exception), message)
+        # a semicolon inside an argument is not a separator, and the job that is not selected is not checked
+        manifest = self.manifest()
+        manifest["Jobs"][0]["Args"] = ["--prompt", "a; b", "c;d"]
+        manifest["Jobs"][1]["Args"] = ["x;"]
+        plan = af.build_launch_plan(manifest, self.install, job_ids=["job-1", "job-3"])
+        self.assertEqual([j["Id"] for j in plan["Sessions"][0]["Jobs"]], ["job-1", "job-3"])
+
     def test_a_launch_attaches_only_when_stdin_and_stdout_are_terminals(self) -> None:
         class Terminal(io.StringIO):
             def isatty(self) -> bool:
@@ -1445,8 +1600,22 @@ class LaunchSelectorTests(unittest.TestCase):
         """-PrintPlan fails as a full launch does, and -Status as on Windows, with no traceback."""
         for extra in (("--print-plan",), ("--status",), ("--status", "--json"), ("--status", "--watch", "--max-iterations", "1")):
             code, out, err = self.run_main(self.main_args(manifest, *extra))
+            if extra == ("--status", "--json"):
+                self.assert_status_failure_document(code, out, err, message)
+                continue
             expected = (2, f"Fleet status unavailable: {message}\n") if extra[0] == "--status" else (1, message + "\n")
             self.assertEqual((code, out, err), (expected[0], "", expected[1]), extra)
+
+    def assert_status_failure_document(self, code: int, out: str, err: str, message: str) -> None:
+        """--status --json prints the failure document of Start-Fleet.ps1 on stdout: same fields and values, exit 2."""
+        self.assertEqual((code, err), (2, ""))
+        document = json.loads(out)
+        self.assertEqual(list(document), ["SchemaVersion", "CollectionStartedAtUtc", "CollectionFinishedAtUtc", "Result", "Jobs", "Diagnostics", "ExitCode"])
+        self.assertEqual((document["SchemaVersion"], document["Result"], document["Jobs"], document["ExitCode"]), (2, "unavailable", [], 2))
+        self.assertEqual(document["Diagnostics"], [{"Code": "status-unavailable", "Message": message, "Path": str(self.install)}])
+        for field in ("CollectionStartedAtUtc", "CollectionFinishedAtUtc"):
+            self.assertRegex(document[field], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z$")
+        self.assertLessEqual(document["CollectionStartedAtUtc"], document["CollectionFinishedAtUtc"])
 
     def test_a_job_list_that_cannot_launch_is_refused_before_anything_is_asked(self) -> None:
         def entry(number: int, **changes: object) -> dict:
