@@ -79,7 +79,7 @@ Add `~/.local/bin` to your `PATH`, then run `agent-fleet` (or `fleet`).
 - `agent-fleet` (`fleet`): Open or focus your configured workspace window(s).
 - `agent-fleet -Profile <name>`: Launch or manage an isolated workspace profile (`profiles/<name>/manifest.json`).
 - `agent-fleet -PrintPlan`: Inspect resolved tabs, worktrees, client args, and commit SHAs without launching.
-- `agent-fleet -Status [-Json | -Watch [-IntervalSeconds 3]]`: Inspect window/`tmux` state, Git branch/dirty counts, and live `claude agents --json --all` sessions.
+- `agent-fleet -Status [-Json | -Watch [-IntervalSeconds 3]]`: Inspect window/`tmux` state, Git branch/dirty counts, and live `claude agents --json --all` sessions. When an open window still runs a client that differs from the manifest, the line shows `(live: ...)` and a relaunch hint.
 - `agent-fleet -NewWorktree <path> -Repository <repo> [-Branch <name>] [-Lock]`: Create an isolated Git worktree and copy configured untracked env files. Omit `-Branch` for a detached worktree.
 - `agent-fleet -OpenTab -Client Antigravity -Repository <repo> -Branch <name> [-TabColor #40a02b]`: Create a worktree if needed and open an ad-hoc tab inside the live Agent Fleet window.
 - `agent-fleet -CleanWorktree <path> [-DryRun] [-Force]`: Safely unlock and remove an unused linked worktree after verifying it is not the main repo, not configured in Agent Fleet, not CWD, clean, and merged/pushed.

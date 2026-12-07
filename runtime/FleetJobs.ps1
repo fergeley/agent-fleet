@@ -212,6 +212,27 @@ function Get-FleetStatusBinding($File, [string]$LockHash, [string]$InstallRoot, 
     }
 }
 
+function Get-FleetStatusClientLabel($Row) {
+    $configured = [string]$Row.Configured.Client
+    if ((Test-FleetProperty $Row 'Instance') -and $Row.Instance -and
+        (Test-FleetProperty $Row.Instance 'Client') -and $Row.Instance.Client -cne $configured) {
+        return "$configured (live: $($Row.Instance.Client))"
+    }
+    $configured
+}
+
+function Get-FleetStatusDriftHint($Jobs) {
+    $ids = [Collections.Generic.List[string]]::new()
+    foreach ($row in @($Jobs)) {
+        if ($row.Instance -and (Test-FleetProperty $row.Instance 'Client') -and
+            $row.Instance.Client -cne $row.Configured.Client) {
+            $ids.Add([string]$row.Id)
+        }
+    }
+    if ($ids.Count -eq 0) { return $null }
+    "Configured and live clients differ for $($ids -join ', '). Close the whole Fleet window, then relaunch to apply the manifest."
+}
+
 function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [string]$JobId = '', [string]$Profile = '') {
     $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
     $state = Get-FleetStateDirectory $InstallRoot $Profile

@@ -217,8 +217,11 @@ if ($Status) {
                 'git unavailable'
             }
             $win = if ($row.Instance) { $row.Instance.Window.State } elseif ($row.Pending) { "pending ($($row.Pending.Window.State))" } else { 'absent' }
-            Write-Output "- $tabName$($row.Id) [$($row.Configured.Client)] window: $win | $git | $($row.Configured.Directory)"
+            $client = Get-FleetStatusClientLabel $row
+            Write-Output "- $tabName$($row.Id) [$client] window: $win | $git | $($row.Configured.Directory)"
         }
+        $driftHint = Get-FleetStatusDriftHint @($snapshot.Jobs)
+        if ($driftHint) { Write-Output $driftHint }
         if ($snapshot.ProviderSessions -and $snapshot.ProviderSessions.Claude -and $snapshot.ProviderSessions.Claude.State -eq 'observed') {
             Write-Output "Claude sessions: $(@($snapshot.ProviderSessions.Claude.Sessions).Count)"
         }
