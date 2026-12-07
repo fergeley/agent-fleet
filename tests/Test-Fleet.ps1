@@ -114,7 +114,10 @@ class Program {
             UserProfile = Environment.GetEnvironmentVariable("USERPROFILE"),
             FleetClient = Environment.GetEnvironmentVariable("FLEET_CLIENT"),
             FleetJobId = Environment.GetEnvironmentVariable("FLEET_JOB_ID"),
-            FleetNotify = Environment.GetEnvironmentVariable("FLEET_NOTIFY")
+            FleetNotify = Environment.GetEnvironmentVariable("FLEET_NOTIFY"),
+            StubKeep = Environment.GetEnvironmentVariable("STUB_KEEP"),
+            StubNew = Environment.GetEnvironmentVariable("STUB_NEW"),
+            StubAdded = Environment.GetEnvironmentVariable("STUB_ADDED")
         }));
         if (args.Length == 3 && args[0] == "agents" && args[1] == "--json" && args[2] == "--all") {
             Console.WriteLine("[{\"id\":\"bg-1\",\"status\":\"working\",\"cwd\":\"C:\\\\work\"}]");
@@ -249,6 +252,40 @@ static class StubWindow {
         Remove-Item Env:FLEET_PUBLIC_RECEIPT -ErrorAction SilentlyContinue
     }
     Write-Output 'PASS: Open-Fleet pane execution with custom Args/Env.'
+
+    # D-1: a job Env value of "" removes the variable for the client on every PowerShell version, whatever the shell of the pane has
+    # set (.NET 9 and later set it empty for '', and for the $null that removes the names that the pane added). After the client
+    # exits, a variable that the pane shell had keeps its value and the added names are gone, not empty. Each variable is read as
+    # one value: the process environment is never printed.
+    $d1Ctx = [ordered]@{} + $ctx
+    $d1Ctx.NativeEnv = @{ STUB_KEEP = ''; STUB_NEW = ''; STUB_ADDED = 'added' }
+    [IO.File]::WriteAllText($contextPath, ($d1Ctx | ConvertTo-Json -Depth 6))
+    $d1After = Join-Path $tmpRoot 'pane-after.ps1'
+    [IO.File]::WriteAllText($d1After, @'
+param([string]$OpenFleet, [string]$Directory, [string]$Context, [string]$Root)
+$null = & $OpenFleet -Job job-1 -Pane Codex -Directory $Directory -LaunchContext $Context -InstallRoot $Root
+foreach ($name in 'STUB_KEEP', 'STUB_NEW', 'STUB_ADDED') {
+    $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+    "$name=$(if ($null -eq $value) { 'unset' } elseif ($value -ceq '') { 'empty' } else { "set:$value" })"
+}
+'@)
+    try {
+        [Environment]::SetEnvironmentVariable('STUB_KEEP', 'from the shell', 'Process')
+        [Environment]::SetEnvironmentVariable('STUB_NEW', [NullString]::Value, 'Process')
+        [Environment]::SetEnvironmentVariable('STUB_ADDED', [NullString]::Value, 'Process')
+        Clear-TestStubRun $stubExe
+        $d1Lines = @(& $pwshExe -NoLogo -NoProfile -File $d1After -OpenFleet (Join-Path $installRoot 'Open-Fleet.ps1') -Directory $workers[0] -Context $contextPath -Root $installRoot)
+        if ($LASTEXITCODE -ne 0) { throw 'D-1: the pane with an empty Env value failed.' }
+        $d1Run = Wait-TestStubRun $stubExe
+        if ($null -ne $d1Run.StubKeep -or $null -ne $d1Run.StubNew -or $d1Run.StubAdded -cne 'added') {
+            throw "D-1: the client saw STUB_KEEP '$($d1Run.StubKeep)', STUB_NEW '$($d1Run.StubNew)' and STUB_ADDED '$($d1Run.StubAdded)', not unset, unset and added."
+        }
+        $d1Shell = (@($d1Lines | Where-Object { $_ -match '^STUB_' }) -join ' ')
+        if ($d1Shell -cne 'STUB_KEEP=set:from the shell STUB_NEW=unset STUB_ADDED=unset') { throw "D-1: after the client exited the pane shell holds: $d1Shell" }
+    } finally {
+        foreach ($d1Name in @('STUB_KEEP', 'STUB_NEW', 'STUB_ADDED')) { [Environment]::SetEnvironmentVariable($d1Name, [NullString]::Value, 'Process') }
+    }
+    Write-Output "PASS: D-1 an empty job Env value removes the variable for the client, and the pane leaves its shell as it was (PowerShell $($PSVersionTable.PSVersion))."
 
     # P4-3: a job Env value and Args entry that look like a date pass the manifest checks as strings, so the pane reads them as
     # strings too. Only PowerShell 7.5 or later has ConvertFrom-Json -DateKind; before that the manifest check refuses them first.
@@ -736,10 +773,11 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     try { [void](Get-FleetJobDefinitions $badColor) } catch { if ($_.Exception.Message -match 'RRGGBB') { $colorRejected = $true } }
     if (-not $colorRejected) { throw 'Invalid TabColor hex was accepted.' }
     # P7-1: a color or a tab name that ends with a newline was accepted, because $ also matches before a final newline.
-    foreach ($p71Colors in @(@{ hub = "#40a02b`n" }, @{ "hub`n" = '#40a02b' })) {
+    foreach ($p71Case in @(@{ Colors = @{ hub = "#40a02b`n" }; Message = 'RRGGBB' }, @{ Colors = @{ "hub`n" = '#40a02b' }; Message = 'tab name is invalid' })) {
+        $p71Colors = $p71Case.Colors
         $p71Manifest = [ordered]@{} + $multiManifest; $p71Manifest.TabColors = $p71Colors
         $p71Rejected = $false
-        try { [void](Get-FleetJobDefinitions $p71Manifest) } catch { $p71Rejected = $true }
+        try { [void](Get-FleetJobDefinitions $p71Manifest) } catch { if ($_.Exception.Message -match $p71Case.Message) { $p71Rejected = $true } }
         if (-not $p71Rejected) { throw "P7-1: TabColors $($p71Colors.Keys -join ',') with a final newline was accepted." }
     }
 
@@ -1352,6 +1390,18 @@ public static class FleetTestWindows {
         Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true } $true $false)
         [void](Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $false $true $testSelector)
         if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false) { throw 'The ollama choice was saved as true although ollama.exe is not available.' }
+        # P8-2: a saved true is kept when ollama is not found in this session, because the disabled box says nothing about the service.
+        # When ollama is found, the saved value follows the box as before.
+        Write-FleetLaunchPreferences $olPrefs ([pscustomobject]@{ DontAskAgain = $false; Jobs = [ordered]@{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true }; Ollama = $true })
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true } $false $true)
+        $keepResult = Invoke-FleetLaunchSelection $olNoOllama $olRoot '' $true $true $testSelector
+        $keepSaved = Read-TestPreferences $olPrefs
+        if ($keepSaved.Services.Ollama -ne $true -or $keepSaved.DontAskAgain -ne $true -or $keepResult.Selection.Ollama -ne $true) {
+            throw "P8-2: a saved Ollama true was not kept while ollama.exe is not available: $($keepSaved | ConvertTo-Json -Compress -Depth 4)"
+        }
+        Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true } $false $true)
+        [void](Invoke-FleetLaunchSelection $olManifest $olRoot '' $true $true $testSelector)
+        if ((Read-TestPreferences $olPrefs).Services.Ollama -ne $false) { throw 'P8-2: the saved ollama value did not follow the box while ollama.exe is available.' }
         Write-Output 'PASS: Launch selection: first-run prompt, Do not ask again, -Select, Cancel, no prompt without a desktop, new jobs, invalid preferences, and no ollama.'
 
         # 10b. OLLAMA_HOST endpoint, ollama path, and OllamaEnv validation.
@@ -1469,8 +1519,10 @@ public static class FleetTestWindows {
         Stop-TestServeRuns $stubExe
         Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'serve-runs.txt')
 
-        # P7-2: an OllamaEnv value of "" removes the variable for the server (SetEnvironmentVariable with '' deletes it), and a
-        # variable that OllamaEnv does not name still reaches the server from the shell. The Unix launcher does the same.
+        # P7-2: an OllamaEnv value of "" removes the variable for the server, and a variable that OllamaEnv does not name still
+        # reaches the server from the shell. The Unix launcher does the same. SetEnvironmentVariable with '' deletes it on .NET 8
+        # and earlier (Windows PowerShell 5.1, pwsh 7.0 to 7.4) but sets it empty on .NET 9 and later (pwsh 7.5 and later);
+        # [NullString]::Value deletes it on all of them, and the PASS line below names the PowerShell version that ran.
         $oldStubProbe = [Environment]::GetEnvironmentVariable('STUB_PROBE', 'Process')
         [Environment]::SetEnvironmentVariable('STUB_PROBE', 'from the shell', 'Process')
         try {
@@ -1486,9 +1538,9 @@ public static class FleetTestWindows {
                 Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $stubExe) 'serve-runs.txt')
             }
         } finally {
-            [Environment]::SetEnvironmentVariable('STUB_PROBE', $oldStubProbe, 'Process')
+            [Environment]::SetEnvironmentVariable('STUB_PROBE', $(if ($null -eq $oldStubProbe) { [NullString]::Value } else { $oldStubProbe }), 'Process')
         }
-        Write-Output 'PASS: P7-2 an empty OllamaEnv value removes the variable for the server.'
+        Write-Output "PASS: P7-2 an empty OllamaEnv value removes the variable for the server (PowerShell $($PSVersionTable.PSVersion))."
 
         # A server that another program runs is not started again.
         $heldPort = Get-TestFreePort
@@ -1537,6 +1589,19 @@ public static class FleetTestWindows {
         foreach ($niEnder in $niEnders) {
             if (Test-FleetNonInteractiveArguments @('-NoProfile', $niEnder, 'x', '-NonInteractive')) { throw "P5-3: -NonInteractive after $niEnder was read as a parameter of pwsh." }
             if (-not (Test-FleetNonInteractiveArguments @('-NonInteractive', $niEnder, 'x'))) { throw "P5-3: -NonInteractive before $niEnder was not read." }
+        }
+        # P8-3: a parameter that ends with a newline is not -NonInteractive, because $ also matches before a final newline.
+        if (Test-FleetNonInteractiveArguments @("-NonInteractive`n", '-File', 'x.ps1')) { throw 'P8-3: -NonInteractive with a final newline was read as -NonInteractive.' }
+        if (-not (Test-FleetNonInteractiveArguments @('-NonInteractive', '-File', 'x.ps1'))) { throw 'P8-3: the control -NonInteractive was not read.' }
+        # P8-3: the nonce of an evidence record is read only from a whole WindowName or ContextPath, as Read-FleetJobEvidence reads them.
+        $p83Nonce = 'a' * 32
+        foreach ($p83Case in @(
+            @{ Name = 'WindowName'; Value = "AgentFleetJob-abc123-job-1-$p83Nonce" },
+            @{ Name = 'ContextPath'; Value = "C:\state\launch-context-$p83Nonce.json" })) {
+            $p83Evidence = [pscustomobject]@{ $p83Case.Name = $p83Case.Value }
+            if ((Get-FleetEvidenceNonce $p83Evidence) -cne $p83Nonce) { throw "P8-3: the control $($p83Case.Name) gave no nonce." }
+            $p83Evidence = [pscustomobject]@{ $p83Case.Name = "$($p83Case.Value)`n" }
+            if ($null -ne (Get-FleetEvidenceNonce $p83Evidence)) { throw "P8-3: a $($p83Case.Name) with a final newline gave a nonce." }
         }
         # The injected list decides Test-FleetInteractiveSession. A shell that runs this test is often not interactive (CI is set, or its
         # input is redirected), and then the answer is false whatever the list says, so the answer alone proves nothing. The parser is
@@ -2108,6 +2173,56 @@ try {
             -not $fqQuiet.Notice.EndsWith("`n`nIf an update damaged this version, run agent-fleet -Rollback.")) {
             throw "A21: the quiet popup did not name the batch error and the ollama failure, then the -Rollback sentence: exit $($fqQuiet.ExitCode), '$($fqQuiet.Notice)', $($fqQuiet.Output)"
         }
+
+        # P8-1: Ctrl+C during the job batch must not start a hidden ollama serve, and a batch that fails with an error still does.
+        # A copy of the runtime gets a batch that blocks or throws and a Start-FleetOllamaServer that only records its call. Fleet.ps1
+        # runs in a hosted pipeline, which Stop() ends the way Ctrl+C does: a stopped pipeline runs finally blocks but no catch block.
+        $ctRuntime = Join-Path $tmpRoot 'ctrlc-runtime'
+        $ctRoot = Join-Path $tmpRoot 'ctrlc-install'
+        [void][IO.Directory]::CreateDirectory($ctRuntime)
+        [void][IO.Directory]::CreateDirectory($ctRoot)
+        Copy-Item -Path (Join-Path $lrRuntime '*') -Destination $ctRuntime -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $lrRoot 'manifest.json') -Destination $ctRoot -Force
+        Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $ctRoot) ([pscustomobject]@{ DontAskAgain = $true; Jobs = [ordered]@{ 'job-1' = $true; 'job-2' = $true; 'job-3' = $true }; Ollama = $true })
+        $ctMarkers = $ctRoot.Replace("'", "''")
+        [IO.File]::AppendAllText((Join-Path $ctRuntime 'FleetJobs.ps1'), @"
+
+function Invoke-FleetJobBatch {
+    [IO.File]::WriteAllText((Join-Path '$ctMarkers' 'batch-started.txt'), 'x')
+    if ([IO.File]::ReadAllText((Join-Path '$ctMarkers' 'mode.txt')) -ceq 'throw') { throw 'stub batch failure' }
+    Start-Sleep -Seconds 120
+}
+function Start-FleetOllamaServer(`$Manifest) {
+    [IO.File]::WriteAllText((Join-Path '$ctMarkers' 'ollama-started.txt'), 'x')
+    [pscustomobject]@{ State = 'started'; Message = '' }
+}
+"@)
+        foreach ($ctMode in @('stop', 'throw')) {
+            foreach ($ctFile in @('batch-started.txt', 'ollama-started.txt')) { Remove-Item -LiteralPath (Join-Path $ctRoot $ctFile) -ErrorAction SilentlyContinue }
+            [IO.File]::WriteAllText((Join-Path $ctRoot 'mode.txt'), $ctMode)
+            $ctShell = [powershell]::Create()
+            try {
+                [void]$ctShell.AddCommand((Join-Path $ctRuntime 'Fleet.ps1')).AddParameter('InstallRoot', $ctRoot)
+                $ctAsync = $ctShell.BeginInvoke()
+                $ctClock = [Diagnostics.Stopwatch]::StartNew()
+                while (-not (Test-Path -LiteralPath (Join-Path $ctRoot 'batch-started.txt')) -and $ctClock.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+                if (-not (Test-Path -LiteralPath (Join-Path $ctRoot 'batch-started.txt'))) { throw "P8-1: the stub batch never started ($ctMode): $($ctShell.Streams.Error | Out-String)" }
+                if ($ctMode -ceq 'stop') {
+                    $ctShell.Stop()
+                } else {
+                    [void]$ctAsync.AsyncWaitHandle.WaitOne(60000)
+                    $ctFailure = ''
+                    try { [void]$ctShell.EndInvoke($ctAsync) } catch { $ctFailure = $_.Exception.Message }
+                    if ($ctFailure -notmatch 'stub batch failure') { throw "P8-1: the failing batch did not rethrow its error: '$ctFailure'" }
+                }
+            } finally {
+                $ctShell.Dispose()
+            }
+            $ctStarted = Test-Path -LiteralPath (Join-Path $ctRoot 'ollama-started.txt')
+            if ($ctMode -ceq 'stop' -and $ctStarted) { throw 'P8-1: Ctrl+C during the job batch still started ollama serve.' }
+            if ($ctMode -ceq 'throw' -and -not $ctStarted) { throw 'P8-1: a job batch that failed with an error did not leave ollama serve to start.' }
+        }
+        Write-Output 'PASS: P8-1 Ctrl+C during the job batch starts no ollama serve, and a failing batch still does.'
 
         # -SelectLaunch without -Select goes on when the manifest cannot be read, so that the locked launch reports the real error.
         # Its Reason is 'manifest', so that Start-Fleet does not say that the selector could not run.

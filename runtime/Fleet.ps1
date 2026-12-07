@@ -276,13 +276,13 @@ try {
     $outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile -LaunchIds $launchIds
 } catch {
     $batchError = $_
-} finally {
-    # After the windows, so that a missing or slow server never holds them back. A job that fails to launch, even with an
-    # exception, does not stop it: the two do not affect each other.
-    if ($launchSelection) {
-        $ollama = if ($launchSelection.Ollama) { Start-FleetOllamaServer $manifest } else { Get-FleetOllamaState $manifest $false }
-        if ($null -eq $outcome -and $ollama.State -ceq 'unavailable' -and -not $Quiet) { Write-Warning "Agent Fleet could not start ollama serve. $($ollama.Message)" }
-    }
+}
+# After the windows, so that a missing or slow server never holds them back. A job that fails to launch, even with an
+# exception, does not stop it: the two do not affect each other. This is not a finally block: Ctrl+C stops the pipeline,
+# which runs a finally block but no catch block and no code after the try, and it must not start a hidden server.
+if ($launchSelection) {
+    $ollama = if ($launchSelection.Ollama) { Start-FleetOllamaServer $manifest } else { Get-FleetOllamaState $manifest $false }
+    if ($null -eq $outcome -and $ollama.State -ceq 'unavailable' -and -not $Quiet) { Write-Warning "Agent Fleet could not start ollama serve. $($ollama.Message)" }
 }
 if ($batchError) {
     # A quiet launch shows one popup, so it names the ollama failure too. A terminal already printed it as a warning.

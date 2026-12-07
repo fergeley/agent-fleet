@@ -44,7 +44,6 @@ HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
-HEX64_RE = re.compile(r"^[A-F0-9]{64}\Z")
 COMMIT40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 DEFAULT_UPDATE_REPO = "fergeley/agent-fleet"
 MAX_COPY_FILE_BYTES = 10 * 1024 * 1024
@@ -292,9 +291,11 @@ def pane_command(exe: str, args: list[str], env: dict[str, str] | None = None) -
 
     tmux reads a command of one argument as a shell command (default-shell -c), so a space or shell character in the
     client path would reach the shell. env gives a second argument, and runs the client by its path.
+    An empty value removes the variable (env -u, which GNU and BSD env both read), as on Windows. env reads -u only before NAME=value.
     """
     cmd = [exe, *args]
-    pairs = [f"{k}={v}" for k, v in (env or {}).items()]
+    unsets = [arg for k, v in (env or {}).items() if v == "" for arg in ("-u", k)]
+    pairs = unsets + [f"{k}={v}" for k, v in (env or {}).items() if v != ""]
     if not pairs and len(cmd) > 1:
         return cmd
     if "=" in exe:  # env would read the path as a variable assignment
@@ -680,7 +681,8 @@ def run_launch_selection(
         return {"Result": "cancel", "Prompted": True, "Reason": "cancelled"}
     selection = {
         "Jobs": {jid: bool(choice.get("Jobs", {}).get(jid, False)) for jid in manifest_job_ids(manifest)},
-        "Ollama": bool(choice.get("Ollama")) and available,
+        # The box is disabled when ollama cannot be found in this session, so the saved value stays and is not overwritten with False.
+        "Ollama": bool(choice.get("Ollama")) if available else current["Ollama"],
         "DontAskAgain": bool(choice.get("DontAskAgain")),
     }
     try:

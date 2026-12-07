@@ -1119,6 +1119,38 @@ try {
         $env:FLEET_JOB_ID = $oldJob
     }
 
+    # 19. D-1: the toast variables are removed again when they were not set. A plain $null reaches SetEnvironmentVariable as '', which
+    # .NET 9 and later (pwsh 7.5 and later) sets instead of removing. FleetNotify.ps1 is a script with parameters, so the function is
+    # read from its syntax tree, and Start-Process is replaced by a recorder so that no toast shows. One variable is read at a time.
+    $toastTree = [Management.Automation.Language.Parser]::ParseFile($notify, [ref]$null, [ref]$null)
+    $toastFunction = $toastTree.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Show-FleetNotifyToast' }, $true)
+    if (-not $toastFunction) { throw 'Show-FleetNotifyToast was not found in FleetNotify.ps1.' }
+    . ([scriptblock]::Create($toastFunction.Extent.Text))
+    $global:FleetToastSeen = $null
+    function Start-Process { param($FilePath, $ArgumentList, $WindowStyle) $global:FleetToastSeen = [Environment]::GetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', 'Process') }
+    $oldToastTitle = [Environment]::GetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', 'Process')
+    $oldToastBody = [Environment]::GetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', 'Process')
+    try {
+        foreach ($toastBefore in @($null, 'kept title')) {
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', $(if ($null -eq $toastBefore) { [NullString]::Value } else { $toastBefore }), 'Process')
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', [NullString]::Value, 'Process')
+            $global:FleetToastSeen = $null
+            Show-FleetNotifyToast 'toast title' 'toast body'
+            if ($global:FleetToastSeen -cne 'toast title') { throw "D-1: the toast process did not see the title: '$($global:FleetToastSeen)'." }
+            $toastTitleAfter = [Environment]::GetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', 'Process')
+            $toastBodyAfter = [Environment]::GetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', 'Process')
+            if ($null -eq $toastBefore -and ($null -ne $toastTitleAfter -or $null -ne $toastBodyAfter)) {
+                throw "D-1: the toast variables were left set after the toast, title empty: $($toastTitleAfter -ceq ''), body empty: $($toastBodyAfter -ceq '')."
+            }
+            if ($null -ne $toastBefore -and $toastTitleAfter -cne $toastBefore) { throw 'D-1: the toast title was not restored.' }
+            if ($null -ne $toastBodyAfter) { throw 'D-1: the toast body was left set after the toast.' }
+        }
+    } finally {
+        Remove-Item Function:Start-Process -ErrorAction SilentlyContinue
+        [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', $(if ($null -eq $oldToastTitle) { [NullString]::Value } else { $oldToastTitle }), 'Process')
+        [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', $(if ($null -eq $oldToastBody) { [NullString]::Value } else { $oldToastBody }), 'Process')
+    }
+
     Write-Output 'PASS: notification sounds, event-first motifs, mute, installer merge, idempotence, uninstall, toast safety, config variables, Antigravity decisions, OpenCode mute, conflicts, and coalescing.'
 } finally {
     $env:FLEET_CLIENT = $oldFleetClient

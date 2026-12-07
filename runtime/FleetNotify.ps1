@@ -207,8 +207,9 @@ $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
             Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -WindowStyle Hidden | Out-Null
         } finally {
-            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', $previousTitle, 'Process')
-            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', $previousBody, 'Process')
+            # [NullString]::Value removes a variable that was not set; a plain $null would set it to an empty string.
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_TITLE', $(if ($null -eq $previousTitle) { [NullString]::Value } else { $previousTitle }), 'Process')
+            [Environment]::SetEnvironmentVariable('FLEET_NOTIFY_TOAST_BODY', $(if ($null -eq $previousBody) { [NullString]::Value } else { $previousBody }), 'Process')
         }
     } catch { }
 }

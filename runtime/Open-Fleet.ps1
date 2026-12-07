@@ -56,7 +56,10 @@ if ($Pane -ne 'None') {
             foreach ($prop in $context.NativeEnv.PSObject.Properties) {
                 $existing = [Environment]::GetEnvironmentVariable($prop.Name, 'Process')
                 if ($null -eq $existing) { $addedEnv.Add($prop.Name) } else { $savedEnv[$prop.Name] = $existing }
-                [Environment]::SetEnvironmentVariable($prop.Name, [string]$prop.Value, 'Process')
+                # An empty value removes the variable on every platform and PowerShell version. SetEnvironmentVariable with ''
+                # deletes it on .NET 8 and earlier but sets it empty on .NET 9 and later, so the removal is asked for by [NullString].
+                $envValue = [string]$prop.Value
+                [Environment]::SetEnvironmentVariable($prop.Name, $(if ($envValue -ceq '') { [NullString]::Value } else { $envValue }), 'Process')
             }
         }
         $global:LASTEXITCODE = 0
@@ -65,7 +68,8 @@ if ($Pane -ne 'None') {
         $invocation.ExitCode = $LASTEXITCODE
         Write-FleetInvocationRecord $invocationPath $invocation $true
     } finally {
-        foreach ($name in $addedEnv) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
+        # A plain $null reaches SetEnvironmentVariable as '', which .NET 9 and later sets instead of removing.
+        foreach ($name in $addedEnv) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
         foreach ($entry in $savedEnv.GetEnumerator()) { [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process') }
     }
     return

@@ -427,6 +427,20 @@ class RealTmuxTests(unittest.TestCase):
         self.wait_for(marker)
         self.assertEqual(marker.read_text(encoding="utf-8").strip(), str(client))
 
+    def test_a_job_env_value_of_empty_removes_the_variable_for_the_client(self) -> None:
+        # D-1: "" means unset, as on Windows and as OllamaEnv. The client prints the value of each variable, or "unset".
+        # The tmux server is started by the launch, so it takes AF_KEEP from this process, as a user's shell would give it.
+        marker = self.root / "env-seen"
+        client = self.stub("envprobe", 'echo "${AF_KEEP-unset}|${AF_SET-unset}|${AF_NEW-unset}" > "' + str(marker) + '"\nexec sleep 300')
+        manifest = {
+            "DefaultMode": "Jobs", "JobsLayout": "SingleWindow", "Antigravity": str(client),
+            "Jobs": [{"Id": "job-1", "Client": "Antigravity", "Directory": str(self.worktrees[0]), "Env": {"AF_KEEP": "", "AF_SET": "value", "AF_NEW": ""}}],
+        }
+        with mock.patch.dict(os.environ, {"AF_KEEP": "from the shell"}):
+            self.assertEqual(self.launch(manifest)[0], 0)
+        self.wait_for(marker)
+        self.assertEqual(marker.read_text(encoding="utf-8").strip(), "unset|value|unset")
+
     def wait_for(self, path: Path) -> None:
         deadline = time.time() + 10
         while not path.exists():

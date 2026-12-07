@@ -116,11 +116,11 @@ class AgentFleetUnixTests(unittest.TestCase):
 
     def test_tab_colors_that_end_with_a_newline_are_refused(self) -> None:
         # P7-1: $ also matches before a final newline, so these once passed.
-        for colors in ({"hub": "#40a02b\n"}, {"hub\n": "#40a02b"}):
+        for colors, message in (({"hub": "#40a02b\n"}, "RRGGBB"), ({"hub\n": "#40a02b"}, "tab name is invalid")):
             with self.subTest(colors=colors):
                 manifest = self.base_manifest()
                 manifest["TabColors"] = colors
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, message):
                     af.validate_manifest(manifest)
 
     def test_rejects_git_dir_in_job_env(self) -> None:
@@ -490,6 +490,21 @@ class LaunchSelectorTests(unittest.TestCase):
         prefs = af.read_launch_preferences(self.prefs_path())
         self.assertEqual(prefs["Services"], {"Ollama": False})
         self.assertEqual(prefs["Jobs"], {"job-1": False, "job-2": False, "job-3": False})
+
+    def test_a_saved_ollama_choice_is_kept_when_ollama_is_unavailable_and_follows_the_box_when_available(self) -> None:
+        # P8-2: the disabled box says nothing about the service, so a saved true is not overwritten with false.
+        self.save_prefs({"job-1": True, "job-2": True, "job-3": True}, ollama=True)
+        missing = self.manifest()
+        missing["Ollama"] = str(self.work / "missing-ollama")
+        answer = {"Jobs": {"job-1": True, "job-2": True, "job-3": True}, "Ollama": False, "DontAskAgain": True}
+        outcome = af.run_launch_selection(missing, self.install, force_select=True, interactive=True, selector=lambda model: dict(answer))
+        prefs = af.read_launch_preferences(self.prefs_path())
+        self.assertEqual((prefs["Services"], prefs["DontAskAgain"], outcome["Selection"]["Ollama"]), ({"Ollama": True}, True, True))
+        # a box that can be used still follows the answer
+        found = self.manifest()
+        found["Ollama"] = str(self.cli)
+        af.run_launch_selection(found, self.install, force_select=True, interactive=True, selector=lambda model: dict(answer))
+        self.assertEqual(af.read_launch_preferences(self.prefs_path())["Services"], {"Ollama": False})
 
     def test_dont_ask_again_skips_the_selector(self) -> None:
         self.save_prefs({"job-1": True, "job-2": False, "job-3": True}, dont_ask=True)
@@ -2195,6 +2210,12 @@ class LaunchSelectorTests(unittest.TestCase):
         command = result["TmuxCommand"]
         self.assertEqual((command[command.index("-n") + 1], command[command.index("-c") + 1]), ("feat##1", str(folder).replace("#", "##")))
         self.assertEqual(command[command.index("-c") + 2:], ["env", str(self.cli)])
+
+    def test_a_job_env_value_of_empty_is_removed_by_env_and_not_set(self) -> None:
+        # D-1: "" removes the variable on every platform. env reads -u only before NAME=value, so the unsets come first.
+        job = {"Executable": "/opt/client", "NativeArguments": ["x"], "NativeEnv": {"A": "1", "B": "", "C": "3", "D": ""}}
+        self.assertEqual(af.build_pane_command(job), ["env", "-u", "B", "-u", "D", "A=1", "C=3", "/opt/client", "x"])
+        self.assertEqual(af.build_pane_command({**job, "NativeEnv": {"B": ""}}), ["env", "-u", "B", "/opt/client", "x"])
 
     def test_the_server_starts_in_the_folder_of_the_program(self) -> None:
         _, spawned = self.start_with(self.ollama_manifest(4321), [False, True], FakeProcess())

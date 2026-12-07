@@ -1024,7 +1024,7 @@ function Test-FleetCiRun([string]$Value) {
 # `pwsh script.ps1 -NonInteractive` counts as non-interactive. The session then uses the saved choice and shows no window.
 function Test-FleetNonInteractiveArguments([string[]]$Arguments) {
     foreach ($argument in @($Arguments)) {
-        if ($argument -cnotmatch '^(?:--?|/)([A-Za-z]+)$') { continue }
+        if ($argument -cnotmatch '^(?:--?|/)([A-Za-z]+)\z') { continue }
         $name = $Matches[1].ToLowerInvariant()
         if ($name.Length -ge 4 -and 'noninteractive'.StartsWith($name, [StringComparison]::Ordinal)) { return $true }
         if ($name -ceq 'ec' -or $name -ceq 'cwa') { return $false }
@@ -1102,7 +1102,8 @@ function Invoke-FleetLaunchSelection($Manifest, [string]$InstallRoot, [string]$P
     $selection = [pscustomobject]@{
         DontAskAgain = [bool]$choice.DontAskAgain
         Jobs = $jobs
-        Ollama = ([bool]$choice.Ollama -and $model.Ollama.Available)
+        # The box is disabled when ollama cannot be found in this session, so the saved value stays and is not overwritten with false.
+        Ollama = if ($model.Ollama.Available) { [bool]$choice.Ollama } else { [bool]$saved.Ollama }
     }
     try {
         Write-FleetLaunchPreferences (Get-FleetLaunchPreferencesPath $InstallRoot $Profile) $selection
@@ -1308,8 +1309,8 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
             # Each value is saved before it is set, so the finally block restores every variable that changed.
             foreach ($name in @($plan.Env.Keys)) {
                 $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-                # An empty value removes the variable. .NET Framework (Windows PowerShell 5.1) does that for '', but .NET (pwsh 7)
-                # sets it to an empty string, so the removal is asked for by name, as the Unix launcher does.
+                # An empty value removes the variable. .NET 8 and earlier (Windows PowerShell 5.1, pwsh 7.0 to 7.4) delete it for '',
+                # but .NET 9 and later (pwsh 7.5 and later) set it to an empty string. [NullString]::Value deletes it on all of them.
                 $setValue = if ($plan.Env[$name] -ceq '') { [NullString]::Value } else { $plan.Env[$name] }
                 [Environment]::SetEnvironmentVariable($name, $setValue, 'Process')
             }

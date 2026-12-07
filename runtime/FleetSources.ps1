@@ -530,10 +530,10 @@ function Get-FleetEvidenceNonce($Evidence) {
     if ((Test-FleetProperty $Evidence 'LaunchNonce') -and $Evidence.LaunchNonce -is [string] -and $Evidence.LaunchNonce -cmatch '^[a-f0-9]{32}\z') {
         return $Evidence.LaunchNonce
     }
-    if ((Test-FleetProperty $Evidence 'WindowName') -and $Evidence.WindowName -is [string] -and $Evidence.WindowName -cmatch '^AgentFleetJob-[a-f0-9]+-[a-z][a-z0-9-]{0,31}-(?<nonce>[a-f0-9]{32})$') {
+    if ((Test-FleetProperty $Evidence 'WindowName') -and $Evidence.WindowName -is [string] -and $Evidence.WindowName -cmatch '^AgentFleetJob-[a-f0-9]+-[a-z][a-z0-9-]{0,31}-(?<nonce>[a-f0-9]{32})\z') {
         return $Matches.nonce
     }
-    if ((Test-FleetProperty $Evidence 'ContextPath') -and $Evidence.ContextPath -is [string] -and $Evidence.ContextPath -cmatch 'launch-context-(?<nonce>[a-f0-9]{32})\.json$') {
+    if ((Test-FleetProperty $Evidence 'ContextPath') -and $Evidence.ContextPath -is [string] -and $Evidence.ContextPath -cmatch 'launch-context-(?<nonce>[a-f0-9]{32})\.json\z') {
         return $Matches.nonce
     }
     $null
