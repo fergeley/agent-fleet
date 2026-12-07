@@ -29,11 +29,16 @@ import agent_fleet as af
 @unittest.skipIf(os.name == "nt", "tmux does not run on Windows")
 @unittest.skipUnless(shutil.which("tmux"), "tmux is not on PATH")
 class RealTmuxTests(unittest.TestCase):
+    TMUX_CONF = ""
+
     def setUp(self) -> None:
         # /tmp keeps the socket path short enough on macOS.
         self.root = Path(tempfile.mkdtemp(prefix="af-it-", dir="/tmp" if os.path.isdir("/tmp") else None))
         self.addCleanup(shutil.rmtree, str(self.root), ignore_errors=True)
-        env = mock.patch.dict(os.environ, {"TMUX_TMPDIR": str(self.root / "tmux")})
+        # The server reads this config. The classes below change it, so that every test runs with each index setting.
+        (self.root / "home").mkdir()
+        (self.root / "home" / ".tmux.conf").write_text(self.TMUX_CONF, encoding="utf-8")
+        env = mock.patch.dict(os.environ, {"TMUX_TMPDIR": str(self.root / "tmux"), "HOME": str(self.root / "home")})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("TMUX", None)  # a test run inside tmux must not reach that server
@@ -218,7 +223,7 @@ class RealTmuxTests(unittest.TestCase):
         with self.exit_at_once():
             code, out = self.launch(manifest)
         self.assertEqual(code, 1)
-        self.assertIn(f"job-3 did not stay open in tmux session {session}", out)
+        self.assertIn(f"job-3 did not open in tmux session {session}, because job-2 exited as soon as it started.", out)
         self.assertNotIn(f"tmux session {session} ended", out)  # the session itself still runs
         self.assertTrue(self.session_exists(session))
         # job-1 and job-4 run, in the first and the third tab. The record is what Fleet opened: it did not open job-3.
@@ -233,7 +238,7 @@ class RealTmuxTests(unittest.TestCase):
         with self.exit_at_once():
             code, out = self.launch(manifest)
         self.assertEqual(code, 1)
-        self.assertIn(f"job-4 did not stay open in tmux session {session}", out)
+        self.assertIn(f"job-4 did not open in tmux session {session}, because job-2 exited as soon as it started.", out)
         self.assertEqual(self.pane_count(session), 2)
         self.assertEqual(af.tmux_session_jobs(session), ["job-1", "job-2", "job-3"])
         self.assertEqual(self.states(manifest), ["observed", "observed", "observed", "absent"])
@@ -246,6 +251,153 @@ class RealTmuxTests(unittest.TestCase):
         commands[1][1:1] = ["-l", "bogus"]  # a size that tmux cannot read
         with self.assertRaises(subprocess.CalledProcessError):
             af.run_session_plan(plan["SessionName"], commands, plan["StepJobs"])
+
+    def pane_jobs(self, name: str) -> dict:
+        """The jobs that run in each window of a session, found by the folder that each pane started in.
+
+        A pane reports its folder only when its process has changed into it, so this waits until every pane has.
+        """
+        by_folder = {str(path): f"job-{index}" for index, path in enumerate(self.worktrees, 1)}
+        deadline = time.time() + 10
+        while True:
+            rows = self.tmux("list-panes", "-s", "-t", "=" + name + ":", "-F", "#{window_name}|#{pane_current_path}").stdout.splitlines()
+            found: dict = {}
+            for row in rows:
+                window, folder = row.split("|", 1)
+                if folder in by_folder:
+                    found.setdefault(window, []).append(by_folder[folder])
+            if sum(len(jobs) for jobs in found.values()) == len(rows) or time.time() > deadline:
+                return {window: sorted(jobs) for window, jobs in found.items()}
+            time.sleep(0.05)
+
+    def tab_manifest(self, shape: list) -> dict:
+        """Claude jobs in tabs: shape lists the jobs of each tab. The first tab is fleet, the others tab1, tab2..."""
+        manifest = self.manifest("SingleWindow", *["Claude"] * sum(shape))
+        number = 0
+        for tab, count in enumerate(shape):
+            for _ in range(count):
+                manifest["Jobs"][number]["Tab"] = "fleet" if tab == 0 else f"tab{tab}"
+                number += 1
+        return manifest
+
+    def test_every_job_opens_in_its_planned_tab_whatever_the_tmux_indexes_are(self) -> None:
+        # P5-1: the steps used window 0 and pane 0 first, so base-index 1 sent a job to another tab or lost it
+        session = self.name("single")
+        shapes = {
+            "one tab, one job": [1],
+            "one tab, four jobs": [4],
+            "two tabs of two": [2, 2],
+            "three tabs, the middle one a single job": [2, 1, 2],
+        }
+        for label, shape in shapes.items():
+            with self.subTest(label):
+                self.tmux("kill-server")
+                manifest = self.tab_manifest(shape)
+                code, out = self.launch(manifest)
+                self.assertEqual((code, out), (0, f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"))
+                expected: dict = {}
+                number = 0
+                for tab, count in enumerate(shape):
+                    expected["fleet" if tab == 0 else f"tab{tab}"] = [f"job-{number + i + 1}" for i in range(count)]
+                    number += count
+                self.assertEqual(self.pane_jobs(session), expected)
+                self.assertEqual(af.tmux_session_jobs(session), [f"job-{i + 1}" for i in range(sum(shape))])
+
+    def test_a_job_windows_launch_opens_each_job_in_its_own_session_whatever_the_tmux_indexes_are(self) -> None:
+        manifest = self.manifest("JobWindows", "Claude", "Claude")
+        code, out = self.launch(manifest)
+        self.assertEqual(code, 0)
+        for index in (1, 2):
+            self.assertEqual(self.pane_jobs(self.name(f"job-{index}")), {f"job-{index}": [f"job-{index}"]})
+
+    def test_clients_that_exit_at_once_in_other_places_are_reported_and_the_others_open(self) -> None:
+        # S is a client that stays and Q one that exits at once, one letter for each job of a tab.
+        session = self.name("single")
+        cases = {
+            # a later tab whose first client exits: its other panes open from a pane that is gone
+            "later tab, first pane": (["S", "QS"], {"fleet": ["job-1"]}, ["job-3 did not open in tmux session {s}, because job-2 exited as soon as it started."]),
+            "later tab of three, first pane": (["S", "QSS"], {"fleet": ["job-1"]}, ["job-3, job-4 did not open in tmux session {s}, because job-2 exited as soon as it started."]),
+            # a middle tab that is one job: nothing opens from it, and the tabs after it still open
+            "middle tab, one job": (["S", "Q", "SS"], {"fleet": ["job-1"], "tab2": ["job-3", "job-4"]}, []),
+            "middle tab, two jobs": (["S", "QS", "S"], {"fleet": ["job-1"], "tab2": ["job-4"]}, ["job-3 did not open in tmux session {s}, because job-2 exited as soon as it started."]),
+            # the second pane of a tab of four, which the fourth job opens from
+            "later tab of four, second pane": (["S", "SQSS"], {"fleet": ["job-1"], "tab1": ["job-2", "job-4"]}, ["job-5 did not open in tmux session {s}, because job-3 exited as soon as it started."]),
+        }
+        for label, (shape, panes, lines) in cases.items():
+            with self.subTest(label):
+                self.tmux("kill-server")
+                manifest = self.tab_manifest([len(tab) for tab in shape])
+                number = 0
+                for tab in shape:
+                    for kind in tab:
+                        manifest["Jobs"][number]["Client"] = "Claude" if kind == "S" else "Codex"
+                        number += 1
+                with self.exit_at_once():
+                    code, out = self.launch(manifest)
+                expected_lines = [line.format(s=session) for line in lines]
+                printed = out.splitlines()
+                self.assertEqual((code, printed[:-1]), (1 if lines else 0, expected_lines))
+                self.assertTrue(printed[-1].startswith("tmux session ready"), out)
+                self.assertEqual(self.pane_jobs(session), panes)
+                unopened = {name for line in expected_lines for name in line.split(" did not open")[0].split(", ")}
+                recorded = af.tmux_session_jobs(session)
+                self.assertEqual(recorded, [job["Id"] for job in manifest["Jobs"] if job["Id"] not in unopened])
+
+    def test_a_client_path_with_a_space_runs_without_arguments(self) -> None:
+        # O-1: a command of one argument goes through the shell, which splits the path at the space
+        folder = self.root / "my client"
+        folder.mkdir()
+        marker = folder / "ran"
+        client = folder / "agy"
+        client.write_text(f'#!/bin/sh\necho "$0" > "{marker}"\nexec sleep 300\n', encoding="utf-8")
+        client.chmod(client.stat().st_mode | stat.S_IXUSR)
+        manifest = {
+            "DefaultMode": "Jobs", "JobsLayout": "SingleWindow", "Antigravity": str(client),
+            "Jobs": [{"Id": "job-1", "Client": "Antigravity", "Directory": str(self.worktrees[0])}],
+        }
+        self.assertEqual(self.launch(manifest)[0], 0)
+        self.wait_for(marker)
+        self.assertEqual(marker.read_text(encoding="utf-8").strip(), str(client))
+        marker.unlink()
+        # and the tab that --open-tab adds
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        af.open_tab(manifest, self.install, "Antigravity", directory=str(self.worktrees[4]), manifest_path=manifest_path)
+        self.wait_for(marker)
+        self.assertEqual(marker.read_text(encoding="utf-8").strip(), str(client))
+
+    def wait_for(self, path: Path) -> None:
+        deadline = time.time() + 10
+        while not path.exists():
+            self.assertLess(time.time(), deadline, f"{path} was not made")
+            time.sleep(0.05)
+
+    def test_a_folder_name_with_a_hash_is_a_folder_for_tmux(self) -> None:
+        # O-2: tmux expands formats in -c, so C#Projects was another folder, and #(command) would have run
+        old = os.getcwd()
+        os.chdir(self.root)  # where the tmux server, which runs a stray command, would start it
+        self.addCleanup(os.chdir, old)
+        odd = {"C#Projects": self.root / "C#Projects", "run": self.root / "x#(echo ran>HIT)y"}
+        for path in odd.values():
+            self.git("-C", str(self.repo), "worktree", "add", "-q", "--detach", str(path))
+        manifest = self.manifest("SingleWindow", "Claude", "Claude")
+        manifest["Jobs"][0]["Directory"] = str(odd["C#Projects"])
+        manifest["Jobs"][1]["Directory"] = str(odd["run"])
+        self.assertEqual(self.launch(manifest)[0], 0)
+        session = self.name("single")
+        deadline = time.time() + 10
+        while True:
+            folders = sorted(self.tmux("list-panes", "-s", "-t", "=" + session + ":", "-F", "#{pane_current_path}").stdout.splitlines())
+            if folders == sorted(str(path) for path in odd.values()) or time.time() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(folders, sorted(str(path) for path in odd.values()))
+        self.assertFalse((self.root / "HIT").exists())
+        # --open-tab: the folder and the title
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        af.open_tab(manifest, self.install, "Claude", directory=str(self.worktrees[4]), tab_title="feat#{session_name}", manifest_path=manifest_path)
+        self.assertEqual(self.tmux("list-windows", "-t", "=" + session + ":", "-F", "#{window_name}").stdout.split()[-1], "feat#{session_name}")
 
     # Values that end with a semicolon: tmux reads one as the end of its command.
 
@@ -383,6 +535,22 @@ class RealTmuxTests(unittest.TestCase):
         self.assertEqual(windows[-1], "Claude:feat")
         self.assertEqual(len(windows), 2)
         self.assertEqual(self.pane_count("user"), 1)
+
+
+class RealTmuxBaseIndexTests(RealTmuxTests):
+    TMUX_CONF = "set -g base-index 1\n"
+
+
+class RealTmuxPaneBaseIndexTests(RealTmuxTests):
+    TMUX_CONF = "setw -g pane-base-index 1\n"
+
+
+class RealTmuxBothIndexTests(RealTmuxTests):
+    TMUX_CONF = "set -g base-index 1\nsetw -g pane-base-index 1\n"
+
+
+class RealTmuxRenumberTests(RealTmuxTests):
+    TMUX_CONF = "set -g renumber-windows on\n"
 
 
 if __name__ == "__main__":

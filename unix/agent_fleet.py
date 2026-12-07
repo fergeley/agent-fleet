@@ -278,14 +278,32 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
     return layout, definitions
 
 
+def tmux_literal(text: str) -> str:
+    """The text as a tmux argument that tmux expands as a format, so that # reads as itself.
+
+    tmux expands formats in the -c start directory and the -n window name. A folder such as C#Projects would start the
+    client in another folder, and #(command) would run the command.
+    """
+    return text.replace("#", "##")
+
+
+def pane_command(exe: str, args: list[str], env: dict[str, str] | None = None) -> list[str]:
+    """The command of a tmux pane as separate arguments.
+
+    tmux reads a command of one argument as a shell command (default-shell -c), so a space or shell character in the
+    client path would reach the shell. env gives a second argument, and runs the client by its path.
+    """
+    cmd = [exe, *args]
+    pairs = [f"{k}={v}" for k, v in (env or {}).items()]
+    if not pairs and len(cmd) > 1:
+        return cmd
+    if "=" in exe:  # env would read the path as a variable assignment
+        raise ValueError(f"The client path cannot contain '=', because env would read it as a variable: {exe}")
+    return ["env", *pairs, *cmd]
+
+
 def build_pane_command(job: dict[str, Any]) -> list[str]:
-    cmd: list[str] = []
-    if job.get("NativeEnv"):
-        env_pairs = [f"{k}={v}" for k, v in job["NativeEnv"].items()]
-        cmd.extend(["env", *env_pairs])
-    cmd.append(job["Executable"])
-    cmd.extend(job["NativeArguments"])
-    return cmd
+    return pane_command(job["Executable"], job["NativeArguments"], job.get("NativeEnv"))
 
 
 def tmux_session_name(install_root: Path, suffix: str, profile: str = "") -> str:
@@ -295,34 +313,50 @@ def tmux_session_name(install_root: Path, suffix: str, profile: str = "") -> str
     return f"agent-fleet-{tag}-{suffix}"
 
 
-def _build_tab_split_commands(session: str, win_idx: int, tab_name: str, jobs: list[dict[str, Any]], create_session: bool) -> list[tuple[list[str], str | None]]:
+# new-session, new-window and split-window print the IDs of what they create. A later step names its target by
+# these IDs: a position (window 0, pane 0) depends on base-index and pane-base-index, and a window that ended shifts it.
+PANE_IDS_FORMAT = "#{window_id} #{pane_id}"
+PLACEHOLDER_RE = re.compile(r"^\{(pane|window):([a-z][a-z0-9-]{0,31})\}$")
+
+
+def pane_placeholder(job_id: str) -> str:
+    """The target of the pane that the step of this job creates. run_session_plan fills in its ID."""
+    return "{pane:" + job_id + "}"
+
+
+def window_placeholder(job_id: str) -> str:
+    """The target of the window that holds the pane that the step of this job creates."""
+    return "{window:" + job_id + "}"
+
+
+def _build_tab_split_commands(session: str, tab_name: str, jobs: list[dict[str, Any]], create_session: bool) -> list[tuple[list[str], str | None]]:
     """The tmux steps of one tab, each with the ID of the job whose pane it opens (None for select-layout)."""
     steps: list[tuple[list[str], str | None]] = []
     first = jobs[0]
-    if create_session:
-        steps.append((["new-session", "-d", "-s", session, "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)], first["Id"]))
-    else:
-        steps.append((["new-window", "-t", tmux_window_target(session), "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)], first["Id"]))
-
+    ids = ["-P", "-F", PANE_IDS_FORMAT]
     # Every target names the exact session. A bare name is a prefix, so with the session gone a command would
     # reach a session whose name starts the same.
-    target_base = tmux_window_target(session, str(win_idx))
+    if create_session:
+        steps.append((["new-session", "-d", *ids, "-s", session, "-n", tab_name, "-c", tmux_literal(first["Directory"]), *build_pane_command(first)], first["Id"]))
+    else:
+        steps.append((["new-window", *ids, "-t", tmux_window_target(session), "-n", tab_name, "-c", tmux_literal(first["Directory"]), *build_pane_command(first)], first["Id"]))
 
-    def split(direction: str, pane: int, job: dict[str, Any]) -> tuple[list[str], str | None]:
-        return (["split-window", direction, "-t", f"{target_base}.{pane}", "-c", job["Directory"], *build_pane_command(job)], job["Id"])
+    def split(direction: str, source: dict[str, Any], job: dict[str, Any]) -> tuple[list[str], str | None]:
+        return (["split-window", *ids, direction, "-t", pane_placeholder(source["Id"]), "-c", tmux_literal(job["Directory"]), *build_pane_command(job)], job["Id"])
 
+    layout_step = (["select-layout", "-t", window_placeholder(first["Id"]), "even-horizontal" if len(jobs) == 2 else "tiled"], None)
     if len(jobs) == 2:
-        steps.append(split("-h", 0, jobs[1]))
-        steps.append((["select-layout", "-t", target_base, "even-horizontal"], None))
+        steps.append(split("-h", jobs[0], jobs[1]))
+        steps.append(layout_step)
     elif len(jobs) == 3:
-        steps.append(split("-h", 0, jobs[1]))
-        steps.append(split("-v", 0, jobs[2]))
-        steps.append((["select-layout", "-t", target_base, "tiled"], None))
+        steps.append(split("-h", jobs[0], jobs[1]))
+        steps.append(split("-v", jobs[0], jobs[2]))
+        steps.append(layout_step)
     elif len(jobs) == 4:
-        steps.append(split("-h", 0, jobs[1]))
-        steps.append(split("-v", 1, jobs[3]))
-        steps.append(split("-v", 0, jobs[2]))
-        steps.append((["select-layout", "-t", target_base, "tiled"], None))
+        steps.append(split("-h", jobs[0], jobs[1]))
+        steps.append(split("-v", jobs[1], jobs[3]))
+        steps.append(split("-v", jobs[0], jobs[2]))
+        steps.append(layout_step)
     return steps
 
 
@@ -348,7 +382,7 @@ def build_launch_plan(
         steps: list[tuple[list[str], str | None]] = []
         tabs_meta = []
         for idx, (tab_name, tab_jobs) in enumerate(tab_groups.items()):
-            steps.extend(_build_tab_split_commands(session, idx, tab_name, tab_jobs, create_session=(idx == 0)))
+            steps.extend(_build_tab_split_commands(session, tab_name, tab_jobs, create_session=(idx == 0)))
             tabs_meta.append({"Tab": tab_name, "JobIds": [j["Id"] for j in tab_jobs]})
         return {
             "Mode": "Jobs",
@@ -365,7 +399,7 @@ def build_launch_plan(
             {
                 "SessionName": session,
                 "TmuxCommands": [
-                    ["new-session", "-d", "-s", session, "-n", job["Id"], "-c", job["Directory"], *build_pane_command(job)]
+                    ["new-session", "-d", "-P", "-F", PANE_IDS_FORMAT, "-s", session, "-n", job["Id"], "-c", tmux_literal(job["Directory"]), *build_pane_command(job)]
                 ],
                 "StepJobs": [job["Id"]],
                 "Jobs": [job],
@@ -643,18 +677,17 @@ def run_launch_selection(
     choice = (selector or prompt_launch_selection)(model)
     if choice is None:
         return {"Result": "cancel", "Prompted": True, "Reason": "cancelled"}
+    selection = {
+        "Jobs": {jid: bool(choice.get("Jobs", {}).get(jid, False)) for jid in manifest_job_ids(manifest)},
+        "Ollama": bool(choice.get("Ollama")) and available,
+        "DontAskAgain": bool(choice.get("DontAskAgain")),
+    }
     try:
-        write_launch_preferences(
-            path,
-            {
-                "Jobs": {jid: bool(choice.get("Jobs", {}).get(jid, False)) for jid in manifest_job_ids(manifest)},
-                "Ollama": bool(choice.get("Ollama")) and available,
-                "DontAskAgain": bool(choice.get("DontAskAgain")),
-            },
-        )
+        write_launch_preferences(path, selection)
     except OSError as exc:
         return {"Result": "error", "Prompted": True, "Reason": "not-saved", "Message": f"Agent Fleet could not save your launch choice, so it started nothing: {exc}"}
-    return {"Result": "launch", "Prompted": True, "Reason": "selected"}
+    # The launch applies this choice, not the file: another Fleet command could write the file after this save.
+    return {"Result": "launch", "Prompted": True, "Reason": "selected", "Selection": selection}
 
 
 def parse_ollama_env(manifest: dict[str, Any]) -> tuple[dict[str, str], str]:
@@ -920,7 +953,8 @@ def start_ollama_server(
 
     The message texts are O4 to O10 of tests/fleet-messages.json. Executable is what the search found in every state.
     After the first successful probe, settle seconds decide whether the server that answers is Fleet's: when Fleet's own
-    process exits in that time (the address was in use), another server answers and the state is already-running.
+    process exits in that time (the address was in use), a second probe decides. If another server still listens, the state
+    is already-running. Otherwise the answer was Fleet's own server, which stopped, so the state is unavailable.
     """
     endpoint, env_overrides, env_note = _ollama_endpoint_for(manifest)
     if endpoint is None:
@@ -956,11 +990,16 @@ def start_ollama_server(
         while True:
             if tcp_listening(endpoint["Host"], endpoint["Port"]):
                 try:
-                    proc.wait(timeout=settle)
+                    code = proc.wait(timeout=settle)
                 except subprocess.TimeoutExpired:
                     return _ollama_result("started", host, exe, f"Started ollama serve on {host}.", pid=proc.pid, listening=True)
-                message = f"A server already listens on {host}. The ollama serve that Fleet started stopped."
-                return _ollama_result("already-running", host, exe, message, listening=True)
+                # Fleet's process stopped, so the answer that it gave may have been its own. Another server still listens
+                # only if the probe finds one now.
+                if tcp_listening(endpoint["Host"], endpoint["Port"]):
+                    message = f"A server already listens on {host}. The ollama serve that Fleet started stopped."
+                    return _ollama_result("already-running", host, exe, message, listening=True)
+                message = f"ollama serve exited with code {code} before it listened on {host}. See {log_path}."
+                return _ollama_result("unavailable", host, exe, message, pid=proc.pid, listening=False)
             code = proc.poll()
             if code is not None:
                 message = f"ollama serve exited with code {code} before it listened on {host}. See {log_path}."
@@ -973,13 +1012,25 @@ def start_ollama_server(
         return _ollama_result("unavailable", host, found["Path"] if found else None, f"ollama serve could not start: {exc}")
 
 
-def launch_summary(manifest: dict[str, Any], install_root: Path, profile: str = "", probe: bool = True) -> dict[str, Any]:
-    """probe=False leaves the ollama endpoint unchecked, for a launch that starts it after the sessions."""
+def launch_summary(
+    manifest: dict[str, Any],
+    install_root: Path,
+    profile: str = "",
+    probe: bool = True,
+    chosen: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """probe=False leaves the ollama endpoint unchecked, for a launch that starts it after the sessions.
+
+    chosen is the selection that the selector returned. It is used as it is, and the saved file is not read.
+    """
     problem = ""
-    try:
-        prefs = read_launch_preferences(launch_preferences_path(install_root, profile))
-    except ValueError as exc:
-        prefs, problem = None, str(exc)  # an invalid file launches every job
+    if chosen is not None:
+        prefs: dict[str, Any] | None = {"DontAskAgain": chosen["DontAskAgain"], "Jobs": chosen["Jobs"], "Services": {"Ollama": chosen["Ollama"]}}
+    else:
+        try:
+            prefs = read_launch_preferences(launch_preferences_path(install_root, profile))
+        except ValueError as exc:
+            prefs, problem = None, str(exc)  # an invalid file launches every job
     selection = launch_selection(manifest, prefs)
     return {
         "Selection": selection["Source"],
@@ -1049,13 +1100,13 @@ def tmux_session_target(session: str) -> str:
     return "=" + session
 
 
-def tmux_window_target(session: str, window: str = "") -> str:
-    """The -t of a command that takes a window or a pane: new-window, split-window, select-layout, set-option and show-options.
+def tmux_window_target(session: str) -> str:
+    """The -t of a command that takes a window or a pane: new-window, set-option and show-options.
 
     '=NAME' alone is no target for them (set-option says "no such session"). '=NAME:' is the exact session, and a window
-    of another session with a similar name is not read as it. window is an index such as "1", or "1.0" for a pane.
+    of another session with a similar name is not read as it. A window or pane that Fleet opened is named by its ID instead.
     """
-    return f"={session}:{window}"
+    return f"={session}:"
 
 
 def tmux_has_session(session: str) -> bool:
@@ -1468,6 +1519,7 @@ def open_tab(
     win_name = tab_title.strip() if tab_title.strip() else (f"{client}:{branch}" if branch else f"{client}:{os.path.basename(target_dir)}")
     if ";" in win_name:  # a branch name can hold one
         raise ValueError("A tmux argument cannot contain a semicolon, because tmux reads it as a command separator.")
+    pane = pane_command(exe, resolved_args)  # refused here too, before the worktree exists
     # Refused before the worktree exists, so that a refused tab leaves no worktree or branch behind.
     if new_candidate and not plan_only:
         created_wt = new_worktree(new_candidate[0], new_candidate[1], base_ref=base_ref, branch=branch, lock=lock, manifest=manifest, allow_worktree_include=allow_worktree_include)
@@ -1483,10 +1535,10 @@ def open_tab(
 
     session = tmux_session_name(install_root, "single", profile=profile)
     if shutil.which("tmux") and tmux_has_session(session):
-        tmux_cmd = ["new-window", "-t", tmux_window_target(session), "-n", win_name, "-c", target_dir, exe, *resolved_args]
+        tmux_cmd = ["new-window", "-t", tmux_window_target(session), "-n", tmux_literal(win_name), "-c", tmux_literal(target_dir), *pane]
         target = "existing"
     else:
-        tmux_cmd = ["new-session", "-d", "-s", session, "-n", win_name, "-c", target_dir, exe, *resolved_args]
+        tmux_cmd = ["new-session", "-d", "-s", session, "-n", tmux_literal(win_name), "-c", tmux_literal(target_dir), *pane]
         target = "new"
     if not plan_only:
         if not shutil.which("tmux"):
@@ -1676,30 +1728,53 @@ def tmux_target_exists(target: str) -> bool:
     return subprocess.run(["tmux", "list-panes", "-t", target], capture_output=True, text=True).returncode == 0
 
 
-def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[str | None] | None = None) -> list[str] | None:
+def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[str | None] | None = None) -> dict[str, str] | None:
     """Run the commands that open a session.
 
-    Returns None when the session ended before the last of them. Otherwise it returns the jobs whose step failed because
-    its window or pane was already gone, and goes on with the rest of the plan. A step that fails for another reason raises.
-    Limit: this sees only a client that has exited before the next tmux call. With normal timing it exits a moment later, so
-    Fleet does not report it here. A window that ended frees its index, so a tab after it takes that index, and the
-    later panes of that tab then fail their step and are reported too.
+    Each step that opens a pane prints the IDs of its window and pane (-P -F), and a later step names its target by them:
+    {pane:JOB} and {window:JOB} in the plan stand for the pane that the step of JOB created and the window that holds it.
+    Returns None when the session ended before the last of them. Otherwise it returns the jobs that did not open, each with
+    the job whose client had exited at once, so that its pane was gone, and goes on with the rest of the plan. A step that
+    fails for another reason raises. A step whose pane was never made, because the step of its source failed, did not open
+    either, and names the same job.
+    Limit: this sees only a client that has exited before the next tmux call that names its pane. With normal timing it
+    exits a moment later, so Fleet does not report it here.
     """
     jobs = step_jobs or [None] * len(commands)
-    unopened: list[str] = []
+    made: dict[str, str] = {}
+    unopened: dict[str, str] = {}
     for index, cmd in enumerate(commands):
-        if index == 0:
-            subprocess.run(["tmux", *cmd], check=True)
-            continue
-        proc = subprocess.run(["tmux", *cmd], capture_output=True, text=True)
+        job = jobs[index]
+        argv = list(cmd)
+        owner = None
+        if "-t" in argv:
+            target_at = argv.index("-t") + 1
+            placeholder = PLACEHOLDER_RE.match(argv[target_at])
+            if placeholder:
+                owner = placeholder.group(2)
+                if argv[target_at] not in made:
+                    # The step that made it did not open, so this one cannot either.
+                    if job:
+                        unopened[job] = unopened.get(owner, owner)
+                    continue
+                argv[target_at] = made[argv[target_at]]
+        proc = subprocess.run(["tmux", *argv], capture_output=True, text=True)
         if proc.returncode == 0:
+            if job:
+                window_id, pane_id = (proc.stdout.split() + ["", ""])[:2]
+                if not (re.fullmatch(r"@[0-9]+", window_id) and re.fullmatch(r"%[0-9]+", pane_id)):
+                    raise RuntimeError(f"tmux did not print the window and pane IDs of {job}: {proc.stdout!r}")
+                made[pane_placeholder(job)] = pane_id
+                made[window_placeholder(job)] = window_id
             continue
+        if index == 0:
+            raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
         if not tmux_has_session(session):
             return None  # the first client exited at once, so there is no session to add a window or pane to
-        if tmux_target_exists(cmd[cmd.index("-t") + 1]):  # the target is there, so this is a real failure
+        if "-t" not in argv or tmux_target_exists(argv[argv.index("-t") + 1]):  # the target is there, so this is a real failure
             raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
-        if jobs[index]:
-            unopened.append(jobs[index])
+        if job and owner:
+            unopened[job] = owner
     return unopened
 
 
@@ -1771,11 +1846,12 @@ def launch_tmux(
         planned = [job["Id"] for job in session_plan.get("Jobs", [])]
         if not tmux_has_session(session):
             unopened = run_session_plan(session, session_plan["TmuxCommands"], session_plan.get("StepJobs"))
-            held = [name for name in planned if name not in (unopened or [])]
+            held = [name for name in planned if name not in (unopened or {})]
             # The record holds the jobs that opened, so a later launch names the others as missing.
             if unopened is not None and (not planned or tmux_record_jobs(session, ",".join(held) or NO_JOBS_RECORDED)):
-                if unopened:
-                    line = f"{', '.join(name for name in planned if name in unopened)} did not stay open in tmux session {session}: the window or pane of each ended as soon as it started."
+                for exited in dict.fromkeys(unopened.values()):
+                    ids = ", ".join(name for name in planned if unopened.get(name) == exited)
+                    line = f"{ids} did not open in tmux session {session}, because {exited} exited as soon as it started."
                     print(line)
                     notices.append(line)
                     blocked = True
@@ -1927,7 +2003,7 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
         print("Launch cancelled. Nothing was started.")
         return 0
     # No probe yet: the ollama endpoint is checked by start_services, after the sessions.
-    launch = launch_summary(manifest, install_root, profile=profile, probe=False)
+    launch = launch_summary(manifest, install_root, profile=profile, probe=False, chosen=outcome.get("Selection"))
 
     services_ran = False
 
@@ -1967,13 +2043,24 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
-    """The parsed manifest. A ValueError with one line says that it is missing or cannot be read."""
+    """The parsed manifest. A ValueError with one line says that it is missing or cannot be read, and why."""
+
+    def unreadable(reason: str) -> ValueError:
+        return ValueError(f"The Fleet manifest cannot be read: {path} ({reason})")
+
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        manifest = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ValueError(f"The Fleet manifest is missing: {path}") from None
-    except (OSError, ValueError):
-        raise ValueError(f"The Fleet manifest cannot be read: {path}") from None
+    except OSError as exc:
+        raise unreadable(exc.strerror or type(exc).__name__) from None
+    except RecursionError:
+        raise unreadable("the JSON is nested too deeply") from None
+    except ValueError as exc:  # a JSON error, with its line and column, or bytes that are not UTF-8
+        raise unreadable(str(exc)) from None
+    if not isinstance(manifest, dict):
+        raise unreadable("the JSON value is not an object")
+    return manifest
 
 
 def report_status_unavailable(message: str, install_root: Path, started: str, as_json: bool) -> int:
@@ -2081,7 +2168,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         raise
     if args.open_tab:
-        print(json.dumps(open_tab(manifest, install_root, args.client, directory=args.directory, repository=args.repository, branch=args.branch, base_ref=args.base_ref, tab_title=args.tab_title, lock=args.lock, allow_worktree_include=args.allow_worktree_include, profile=profile, manifest_path=manifest_path), indent=2))
+        try:
+            opened = open_tab(manifest, install_root, args.client, directory=args.directory, repository=args.repository, branch=args.branch, base_ref=args.base_ref, tab_title=args.tab_title, lock=args.lock, allow_worktree_include=args.allow_worktree_include, profile=profile, manifest_path=manifest_path)
+        except ValueError as exc:
+            # A value that cannot be opened is a user error: one line, no traceback.
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(opened, indent=2))
         return 0
     if args.update:
         print(json.dumps(run_self_update(install_root, manifest), indent=2))
