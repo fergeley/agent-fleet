@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1619,7 +1620,8 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
 
     state_dir = resolve_state_dir(install_root, profile)
     state_dir.mkdir(parents=True, exist_ok=True)
-    log_path = state_dir / f"dispatch-codex-{int(time.time() * 1000)}.jsonl"
+    # A random name, as on Windows: two dispatches in the same millisecond must not share a log or a prompt file.
+    log_path = state_dir / f"dispatch-codex-{uuid.uuid4().hex}.jsonl"
     cmd = [exe, "exec", "-C", dir_abs, "--json"]
     if model:
         cmd.extend(["-m", model])

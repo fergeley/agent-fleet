@@ -287,6 +287,14 @@ class AgentFleetUnixTests(unittest.TestCase):
                     self.assertEqual((res["Result"], res["Pid"]), ("dispatched", 4321))
                     self.assertEqual(Path(res["LogPath"] + ".prompt.txt").read_bytes(), prompt.encode("utf-8"))
 
+    def test_two_codex_dispatches_in_the_same_millisecond_get_their_own_files(self) -> None:
+        m = self.base_manifest()
+        with mock.patch.object(af.subprocess, "Popen", return_value=mock.Mock(pid=1)), mock.patch.object(af.time, "time", return_value=1700000000.0):
+            first = af.dispatch_task(m, self.root / "install", "Codex", str(self.wt2), "first task")
+            second = af.dispatch_task(m, self.root / "install", "Codex", str(self.wt2), "second task")
+        self.assertNotEqual(first["LogPath"], second["LogPath"])
+        self.assertEqual(Path(first["LogPath"] + ".prompt.txt").read_text(encoding="utf-8"), "first task")
+
     @unittest.skipIf(os.name == "nt", "the stub client is a script that starts through its shebang line")
     def test_a_detached_codex_child_reads_the_prompt_file(self) -> None:
         stub = self.bin_dir / "codex-stub"
