@@ -96,6 +96,8 @@ function Read-FleetSharedText([string]$Path, [switch]$Utf8Only) {
 }
 
 # ConvertFrom-Json turns a string such as "2025-01-01T10:00:00" into a date, which a manifest field must not become.
+# Only PowerShell 7.5 or later has -DateKind, so there such a value stays as written. On 7.0 to 7.4 it is read as a date,
+# and a manifest field that holds one (an OllamaEnv value, for example) is refused as a value that is not a string.
 function ConvertFrom-FleetManifestJson([string]$Text) {
     $options = @{ ErrorAction = 'Stop' }
     if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }

@@ -394,14 +394,17 @@ fi
             throw 'Reinstall dropped PreviousRuntime.'
         }
 
+        $hasDateKind = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
         $legacyManifest = Join-Path $tmpRoot 'legacy-manifest.json'
-        # A29: an OllamaEnv value that looks like a date stays the exact string through the import.
+        # A29: an OllamaEnv value that looks like a date stays the exact string through the import (PowerShell 7.5 or later).
         $legacyContent = [ordered]@{} + $manifest
         $legacyContent.OllamaEnv = @{ OLLAMA_KEEP_ALIVE = '2025-01-01T10:00:00' }
         [IO.File]::WriteAllText($legacyManifest, ($legacyContent | ConvertTo-Json -Depth 7))
         $impOut = & $installer -ImportManifest $legacyManifest -DesktopDirectory $fakeDesktop -StartupDirectory $fakeStartup
         if ($LASTEXITCODE -ne 0) { throw "Install -ImportManifest failed: $impOut" }
-        if ((ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $initManifestFile -Raw)).OllamaEnv.OLLAMA_KEEP_ALIVE -cne '2025-01-01T10:00:00') {
+        if (-not $hasDateKind) {
+            Write-Output 'SKIP: A29 import: this PowerShell has no ConvertFrom-Json -DateKind (7.5 or later), so a date-like OllamaEnv value is read as a date.'
+        } elseif ((ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $initManifestFile -Raw)).OllamaEnv.OLLAMA_KEEP_ALIVE -cne '2025-01-01T10:00:00') {
             throw 'A29: the import changed an OllamaEnv value that looks like a date.'
         }
 
@@ -1501,7 +1504,8 @@ public static class FleetTestWindows {
         $throwResult = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $badOllama (Get-TestFreePort)) 1000
         if ($throwResult.State -cne 'unavailable' -or $throwResult.Executable -cne $badOllama -or -not $throwResult.Message.StartsWith((Get-TestMessage 'O9' @{ error = '' }))) {
             throw "A19: an exception while starting was not unavailable with O9 and the executable: $($throwResult | ConvertTo-Json -Compress)"
-        }        Write-Output 'PASS: A plan with a problem is unavailable with its host, ollama.exe in a folder with brackets starts, and an address that another program holds is already-running.'
+        }
+        Write-Output 'PASS: A plan with a problem is unavailable with its host, ollama.exe in a folder with brackets starts, and an address that another program holds is already-running.'
 
         # 10d. Invoke-FleetJobBatch applies -LaunchIds to a full launch only. A state file that no job owns makes the
         # state uncertain, so any job that the batch would open is blocked before it opens a window.
@@ -2043,6 +2047,10 @@ public static class FleetTestWindows {
             }
         }
         Test-Parity 'A29 an OllamaEnv value that looks like a date stays a string in Fleet.ps1, Open-Fleet.ps1 and the status' {
+            if (-not $hasDateKind) {
+                Write-Output 'SKIP: A29 status: this PowerShell has no ConvertFrom-Json -DateKind (7.5 or later), so a date-like OllamaEnv value is read as a date.'
+                return
+            }
             $dateManifest = New-TestLaunchManifest $olJobs $stubExe $lrPort
             $dateManifest.OllamaEnv.OLLAMA_KEEP_ALIVE = '2025-01-01T10:00:00'
             [IO.File]::WriteAllText($mfPath, ($dateManifest | ConvertTo-Json -Depth 7))

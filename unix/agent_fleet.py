@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -176,7 +177,8 @@ def assert_distinct_directories(raw_jobs: list[dict[str, Any]], job_ids: list[st
     """Refuse two jobs that share a directory when one of them is not selected, by text and with no file system access.
 
     Two selected jobs get the Git based check of validate_manifest. Limit: two spellings of one worktree
-    (a symlink, a subfolder) are caught only when both jobs are selected.
+    (a symlink, a subfolder, or letters of another case on a volume that ignores case) are caught only when both
+    jobs are selected.
     """
     for i, first in enumerate(raw_jobs):
         for second in raw_jobs[i + 1:]:
@@ -187,7 +189,7 @@ def assert_distinct_directories(raw_jobs: list[dict[str, Any]], job_ids: list[st
                 raise ValueError(f"Jobs {first['Id']} and {second['Id']} use the same worktree: {os.path.normpath(dirs[0])}")
 
 
-def validate_manifest(manifest: dict[str, Any], job_id: str = "",job_ids: list[str] | None = None) -> tuple[str, list[dict[str, Any]]]:
+def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[str] | None = None) -> tuple[str, list[dict[str, Any]]]:
     assert_no_git_overrides()
     default_mode = manifest.get("DefaultMode", "Jobs")
     if default_mode != "Jobs":
@@ -289,9 +291,11 @@ def _build_tab_split_commands(session: str, win_idx: int, tab_name: str, jobs: l
     if create_session:
         steps.append(["new-session", "-d", "-s", session, "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)])
     else:
-        steps.append(["new-window", "-t", session, "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)])
+        steps.append(["new-window", "-t", tmux_window_target(session), "-n", tab_name, "-c", first["Directory"], *build_pane_command(first)])
 
-    target_base = f"{session}:{win_idx}"
+    # Every target names the exact session. A bare name is a prefix, so with the session gone a command would
+    # reach a session whose name starts the same.
+    target_base = tmux_window_target(session, str(win_idx))
     if len(jobs) == 2:
         steps.append(["split-window", "-h", "-t", f"{target_base}.0", "-c", jobs[1]["Directory"], *build_pane_command(jobs[1])])
         steps.append(["select-layout", "-t", target_base, "even-horizontal"])
@@ -380,11 +384,23 @@ def read_launch_preferences(path: Path) -> dict[str, Any] | None:
         return ValueError(f"{reason}: {path}")
 
     try:
-        raw_text = Path(path).read_text(encoding="utf-8-sig")  # a byte order mark is ignored
+        # O_NONBLOCK, so that a named pipe with no writer opens at once and is refused below instead of blocking the read
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None
+    except (OSError, ValueError):
+        raise invalid("The launch preferences file cannot be read")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # a pipe or a device could block or never end
+            raise invalid("The launch preferences file cannot be read")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1  # the handle owns the descriptor now
+            raw_text = handle.read().decode("utf-8-sig")  # a byte order mark is ignored
     except (OSError, UnicodeDecodeError):
         raise invalid("The launch preferences file cannot be read")
+    finally:
+        if fd >= 0:
+            os.close(fd)
     try:
         # json.loads accepts NaN and Infinity by default, which RFC 8259 does not
         raw = json.loads(raw_text, parse_constant=_reject_json_constant)
@@ -1000,13 +1016,25 @@ def claude_sessions(claude_exe: str) -> dict[str, Any]:
         return empty
 
 
-def tmux_exact(session: str) -> str:
-    """tmux -t takes a name prefix, so agent-fleet-x-api would match a session agent-fleet-x-api2. = asks for the exact name."""
+def tmux_session_target(session: str) -> str:
+    """The -t of a command that takes a session: has-session, attach-session, switch-client and kill-session.
+
+    tmux -t takes a name prefix, so agent-fleet-x-api would match a session agent-fleet-x-api2. = asks for the exact name.
+    """
     return "=" + session
 
 
+def tmux_window_target(session: str, window: str = "") -> str:
+    """The -t of a command that takes a window or a pane: new-window, split-window, select-layout, set-option and show-options.
+
+    '=NAME' alone is no target for them (set-option says "no such session"). '=NAME:' is the exact session, and a window
+    of another session with a similar name is not read as it. window is an index such as "1", or "1.0" for a pane.
+    """
+    return f"={session}:{window}"
+
+
 def tmux_has_session(session: str) -> bool:
-    proc = subprocess.run(["tmux", "has-session", "-t", tmux_exact(session)], capture_output=True, text=True)
+    proc = subprocess.run(["tmux", "has-session", "-t", tmux_session_target(session)], capture_output=True, text=True)
     return proc.returncode == 0
 
 
@@ -1417,7 +1445,7 @@ def open_tab(
     win_name = tab_title.strip() if tab_title.strip() else (f"{client}:{branch}" if branch else f"{client}:{os.path.basename(target_dir)}")
     session = tmux_session_name(install_root, "single", profile=profile)
     if shutil.which("tmux") and tmux_has_session(session):
-        tmux_cmd = ["new-window", "-t", session, "-n", win_name, "-c", target_dir, exe, *resolved_args]
+        tmux_cmd = ["new-window", "-t", tmux_window_target(session), "-n", win_name, "-c", target_dir, exe, *resolved_args]
         target = "existing"
     else:
         tmux_cmd = ["new-session", "-d", "-s", session, "-n", win_name, "-c", target_dir, exe, *resolved_args]
@@ -1428,7 +1456,8 @@ def open_tab(
         subprocess.run(["tmux", *tmux_cmd], check=True)
         if target == "new":
             # A session that only a tab opened holds no job, so a later full launch names every selected job as missing.
-            subprocess.run(["tmux", "set-option", "-t", tmux_exact(session), FLEET_JOBS_OPTION, NO_JOBS_RECORDED], check=True)
+            # A client that exits at once ends the session, and then there is nothing to record.
+            tmux_record_jobs(session, NO_JOBS_RECORDED)
     return {
         "Result": "planned" if plan_only else "opened",
         "WindowTarget": target,
@@ -1590,10 +1619,39 @@ def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, A
 
 
 
+def tmux_record_jobs(session: str, recorded: str) -> bool:
+    """Record the job IDs of a session that Fleet created. False when the session is already gone.
+
+    Limit: this is the list from the start. A pane that closes later stays in it, so Fleet does not name that job
+    as missing, and -Status still shows it as observed, until the session is killed.
+    """
+    proc = subprocess.run(["tmux", "set-option", "-t", tmux_window_target(session), FLEET_JOBS_OPTION, recorded], capture_output=True, text=True)
+    if proc.returncode == 0:
+        return True
+    if tmux_has_session(session):  # the session is there, so this is a real failure
+        raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
+    return False  # a client that exits at once ends a session with one pane before this call
+
+
+def run_session_plan(session: str, commands: list[list[str]]) -> bool:
+    """Run the commands that open a session. False when the session ended before the last of them."""
+    for index, cmd in enumerate(commands):
+        if index == 0:
+            subprocess.run(["tmux", *cmd], check=True)
+            continue
+        proc = subprocess.run(["tmux", *cmd], capture_output=True, text=True)
+        if proc.returncode == 0:
+            continue
+        if tmux_has_session(session):  # the session is there, so this is a real failure
+            raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
+        return False  # the first client exited at once, so there is no session to add a pane to
+    return True
+
+
 def tmux_session_jobs(session: str) -> list[str] | None:
     """Return the job IDs that Fleet recorded when it created the session, or None when they cannot be read."""
     try:
-        proc = subprocess.run(["tmux", "show-options", "-v", "-t", tmux_exact(session), FLEET_JOBS_OPTION], capture_output=True, text=True)
+        proc = subprocess.run(["tmux", "show-options", "-v", "-t", tmux_window_target(session), FLEET_JOBS_OPTION], capture_output=True, text=True)
     except OSError:
         return None
     recorded = proc.stdout.strip()
@@ -1602,17 +1660,34 @@ def tmux_session_jobs(session: str) -> list[str] | None:
     return [] if recorded == NO_JOBS_RECORDED else recorded.split(",")
 
 
+def print_session_ready(session: str) -> None:
+    print(f"tmux session ready: {session} (attach with: tmux attach -t {session})")
+
+
 def tmux_attach(action: str, session: str, notice: str = "") -> None:
-    """Attach or switch to the session. A notice shows inside tmux for ten seconds, as tmux has no client before this."""
-    command = ["tmux", action, "-t", tmux_exact(session)]
+    """Attach or switch to the session. A notice shows inside tmux for ten seconds, as tmux has no client before this.
+
+    When tmux cannot attach (it has no terminal), the line that says how to attach by hand takes its place.
+    """
+    command = ["tmux", action, "-t", tmux_session_target(session)]
+    message = ["display-message", "-d", "10000", notice.replace("#", "##")]
+    if notice and action == "switch-client":
+        # switch-client creates no client, and display-message with no -c takes the client that was active last on the
+        # server, which may be another person's. So both commands name the client that is switched.
+        who = subprocess.run(["tmux", "display-message", "-p", "#{client_name}"], capture_output=True, text=True)
+        client = who.stdout.strip() if who.returncode == 0 else ""
+        if client:
+            command = ["tmux", action, "-c", client, "-t", tmux_session_target(session)]
+            message = ["display-message", "-c", client, *message[1:]]
     if notice:
-        # One tmux call, so that the message goes to the client that this call creates.
-        proc = subprocess.run([*command, ";", "display-message", "-d", "10000", notice.replace("#", "##")])
+        # One tmux call, so that with attach-session the message goes to the client that this call creates.
+        proc = subprocess.run([*command, ";", *message])
         # A tmux older than 3.2 rejects -d before it attaches, so the session still runs. A nonzero code
         # after a real attach (for example "[server exited]") leaves no session, and attaching again would fail.
         if proc.returncode == 0 or not tmux_has_session(session):
             return
-    subprocess.run(command, check=True)
+    if subprocess.run(command).returncode != 0:
+        print_session_ready(session)
 
 
 def launch_tmux(
@@ -1628,14 +1703,19 @@ def launch_tmux(
     plan = build_launch_plan(manifest, install_root, job_id=job_id, profile=profile, job_ids=job_ids)
     notices: list[str] = []
     blocked = False
+    ended: set[str] = set()
     for session_plan in plan["Sessions"]:
         session = session_plan["SessionName"]
         planned = [job["Id"] for job in session_plan.get("Jobs", [])]
         if not tmux_has_session(session):
-            for cmd in session_plan["TmuxCommands"]:
-                subprocess.run(["tmux", *cmd], check=True)
-            if planned:
-                subprocess.run(["tmux", "set-option", "-t", tmux_exact(session), FLEET_JOBS_OPTION, ",".join(planned)], check=True)
+            if run_session_plan(session, session_plan["TmuxCommands"]) and (not planned or tmux_record_jobs(session, ",".join(planned))):
+                continue
+            # The launch goes on with the other sessions. As for a job that was never opened, the exit code says it.
+            line = f"tmux session {session} ended as soon as it started, so {', '.join(planned)} did not stay open."
+            print(line)
+            notices.append(line)
+            blocked = True
+            ended.add(session)
             continue
         # A session that is still running keeps its panes, so a job that was selected since then did not open.
         held = tmux_session_jobs(session)
@@ -1660,16 +1740,17 @@ def launch_tmux(
     notice = before_attach() if before_attach is not None else None
     if notice:
         notices.append(notice)
+    open_sessions = [s["SessionName"] for s in plan["Sessions"] if s["SessionName"] not in ended]
     if len(plan["Sessions"]) == 1:
-        session = plan["Sessions"][0]["SessionName"]
-        if sys.stdout.isatty():
+        if not open_sessions:
+            pass  # the line above says that it ended, and there is nothing to attach to
+        elif sys.stdin.isatty() and sys.stdout.isatty():  # tmux attach needs a terminal on both
             # The attach hides the lines printed above, so tmux shows them too.
-            tmux_attach("switch-client" if os.environ.get("TMUX") else "attach-session", session, " ".join(notices))
+            tmux_attach("switch-client" if os.environ.get("TMUX") else "attach-session", open_sessions[0], " ".join(notices))
         else:
-            print(f"tmux session ready: {session} (attach with: tmux attach -t {session})")
-    else:
-        names = ", ".join(s["SessionName"] for s in plan["Sessions"])
-        print(f"tmux sessions ready: {names}")
+            print_session_ready(open_sessions[0])
+    elif open_sessions:
+        print(f"tmux sessions ready: {', '.join(open_sessions)}")
     # As on Windows, a selected job that did not open is a blocked launch, so the exit code says so after the attach.
     return 1 if blocked else 0
 
@@ -1809,6 +1890,32 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
         raise
 
 
+def run_status(args: argparse.Namespace, manifest: dict[str, Any], install_root: Path, profile: str) -> int:
+    if args.watch:
+        count = 0
+        while True:
+            count += 1
+            snap = status_snapshot(manifest, install_root, job_id=args.job, profile=profile)
+            print(format_status_watch(snap))
+            if args.max_iterations > 0 and count >= args.max_iterations:
+                break
+            time.sleep(max(1, min(60, args.interval)))
+        return 0
+    snap = status_snapshot(manifest, install_root, job_id=args.job, profile=profile)
+    if args.json:
+        print(json.dumps(snap, indent=2))
+    else:
+        for row in snap["Jobs"]:
+            git = row["Git"]
+            git_txt = f"{git['Branch']} ({git['DirtyCount']} dirty)" if git["State"] == "observed" else "unavailable"
+            print(f"{row['Configured'].get('Tab', 'fleet')} / {row['Id']}: {row['Configured']['Client']} | tmux {row['Session']['State']} | git {git_txt}")
+        print(format_launch_line(snap["Launch"]))
+        for line in format_launch_problem(snap["Launch"]):
+            print(line)
+        print(format_ollama_line(snap["Launch"]))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.select:
@@ -1868,39 +1975,27 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(queue_message(manifest, args.thread, args.message, resume=args.resume), indent=2))
         return 0
     if args.print_plan:
-        if args.job:
-            plan = build_launch_plan(manifest, install_root, job_id=args.job, profile=profile)
-            plan["Launch"] = None  # a single job ignores the saved selection, and the key is always there
-        else:
-            launch = launch_summary(manifest, install_root, profile=profile)
-            plan = build_launch_plan(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"])
-            plan["Launch"] = launch
+        try:
+            if args.job:
+                plan = build_launch_plan(manifest, install_root, job_id=args.job, profile=profile)
+                plan["Launch"] = None  # a single job ignores the saved selection, and the key is always there
+            else:
+                launch = launch_summary(manifest, install_root, profile=profile)
+                plan = build_launch_plan(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"])
+                plan["Launch"] = launch
+        except ValueError as exc:
+            # A job list that cannot launch is a user error, as in a full launch: one line, no traceback.
+            print(str(exc), file=sys.stderr)
+            return 1
         print(json.dumps(plan, indent=2))
         return 0
     if args.status:
-        if args.watch:
-            count = 0
-            while True:
-                count += 1
-                snap = status_snapshot(manifest, install_root, job_id=args.job, profile=profile)
-                print(format_status_watch(snap))
-                if args.max_iterations > 0 and count >= args.max_iterations:
-                    break
-                time.sleep(max(1, min(60, args.interval)))
-            return 0
-        snap = status_snapshot(manifest, install_root, job_id=args.job, profile=profile)
-        if args.json:
-            print(json.dumps(snap, indent=2))
-        else:
-            for row in snap["Jobs"]:
-                git = row["Git"]
-                git_txt = f"{git['Branch']} ({git['DirtyCount']} dirty)" if git["State"] == "observed" else "unavailable"
-                print(f"{row['Configured'].get('Tab', 'fleet')} / {row['Id']}: {row['Configured']['Client']} | tmux {row['Session']['State']} | git {git_txt}")
-            print(format_launch_line(snap["Launch"]))
-            for line in format_launch_problem(snap["Launch"]):
-                print(line)
-            print(format_ollama_line(snap["Launch"]))
-        return 0
+        try:
+            return run_status(args, manifest, install_root, profile)
+        except ValueError as exc:
+            # As on Windows: one line and exit 2 for a job list or manifest that cannot be read.
+            print(f"Fleet status unavailable: {exc}", file=sys.stderr)
+            return 2
     if args.job:
         return launch_tmux(manifest, install_root, job_id=args.job, profile=profile)
     return full_launch(manifest, install_root, profile=profile, force_select=args.select)

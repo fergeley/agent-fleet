@@ -722,6 +722,7 @@ class LaunchSelectorTests(unittest.TestCase):
                 mock.patch.object(af, "tmux_has_session", return_value=False), \
                 mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(af.sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(af.sys, "stdin", mock.Mock(isatty=mock.Mock(return_value=True))), \
                 mock.patch.dict(af.os.environ, {"TMUX": ""}):
             code = af.launch_tmux(self.manifest(), self.install, job_ids=["job-1"], before_attach=lambda: order.append("services"))
         self.assertEqual(code, 0)
@@ -1027,6 +1028,7 @@ class LaunchSelectorTests(unittest.TestCase):
 
         out = Terminal()
         with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af.sys, "stdin", Terminal()), \
                 mock.patch.object(af, "build_launch_plan", return_value=plan), \
                 mock.patch.object(af, "tmux_has_session", return_value=existing), \
                 mock.patch.object(af.subprocess, "run", side_effect=self.tmux_fake(existing, recorded, calls)), \
@@ -1038,7 +1040,7 @@ class LaunchSelectorTests(unittest.TestCase):
 
     def test_a_new_session_records_its_jobs(self) -> None:
         calls, out = self.run_launch_tmux(False, None)
-        self.assertEqual(calls, [["tmux", "new-session", "-d", "-s", "fleet-a"], ["tmux", "set-option", "-t", "=fleet-a", "@agent_fleet_jobs", "job-1,job-3"]])
+        self.assertEqual(calls, [["tmux", "new-session", "-d", "-s", "fleet-a"], ["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-1,job-3"]])
         self.assertNotIn("already running", out)
 
     def test_a_running_session_without_a_selected_job_says_how_to_open_it(self) -> None:
@@ -1070,6 +1072,55 @@ class LaunchSelectorTests(unittest.TestCase):
                 mock.patch.object(af, "tmux_has_session", return_value=False):
             af.tmux_attach("attach-session", "fleet-a", "note")
         self.assertEqual(run.call_count, 1)
+
+    def test_a_switch_shows_its_notice_on_the_client_that_is_switched(self) -> None:
+        calls: list = []
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "/dev/pts/8\n", "")
+
+        with mock.patch.object(af.subprocess, "run", side_effect=fake_run):
+            af.tmux_attach("switch-client", "fleet-a", "note #1")
+        self.assertEqual(calls[0], ["tmux", "display-message", "-p", "#{client_name}"])
+        self.assertEqual(calls[1], ["tmux", "switch-client", "-c", "/dev/pts/8", "-t", "=fleet-a", ";", "display-message", "-c", "/dev/pts/8", "-d", "10000", "note ##1"])
+        self.assertEqual(len(calls), 2)
+        # a tmux that names no client gets the plain switch, and an attach never asks
+        calls.clear()
+        with mock.patch.object(af.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "")) as run, \
+                mock.patch.object(af, "tmux_has_session", return_value=False):
+            af.tmux_attach("switch-client", "fleet-a", "note")
+        self.assertEqual(run.call_args_list[1].args[0], ["tmux", "switch-client", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "note"])
+        with mock.patch.object(af.subprocess, "run", side_effect=fake_run):
+            af.tmux_attach("attach-session", "fleet-a", "note")
+        self.assertEqual(calls, [["tmux", "attach-session", "-t", "=fleet-a", ";", "display-message", "-d", "10000", "note"]])
+
+    def test_an_attach_that_tmux_cannot_make_says_how_to_attach_by_hand(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run, \
+                mock.patch.object(af, "tmux_has_session", return_value=True), contextlib.redirect_stdout(out):
+            af.tmux_attach("attach-session", "fleet-a", "note")
+            af.tmux_attach("attach-session", "fleet-a")
+        self.assertEqual(out.getvalue(), "tmux session ready: fleet-a (attach with: tmux attach -t fleet-a)\n" * 2)
+        self.assertEqual(run.call_count, 3)
+
+    def test_a_launch_attaches_only_when_stdin_and_stdout_are_terminals(self) -> None:
+        class Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        for stdin_tty, stdout_tty in ((False, True), (True, False), (False, False)):
+            out = Terminal() if stdout_tty else io.StringIO()
+            with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                    mock.patch.object(af.sys, "stdin", Terminal() if stdin_tty else io.StringIO()), \
+                    mock.patch.object(af, "build_launch_plan", return_value={"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [], "Jobs": []}]}), \
+                    mock.patch.object(af, "tmux_has_session", return_value=True), \
+                    mock.patch.object(af, "tmux_attach") as attach, \
+                    mock.patch.object(af, "tmux_session_jobs", return_value=[]), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(af.launch_tmux(self.manifest(), self.install), 0)
+            attach.assert_not_called()
+            self.assertIn("tmux session ready: fleet-a (attach with: tmux attach -t fleet-a)", out.getvalue())
 
     def test_a_missing_job_shows_inside_tmux_when_attaching(self) -> None:
         calls, out = self.run_launch_tmux(True, "job-1", before_attach=lambda: "ollama serve unavailable: x", tty=True, code=1)
@@ -1209,7 +1260,22 @@ class LaunchSelectorTests(unittest.TestCase):
         named = [c for c in calls if c[1] in ("has-session", "show-options", "set-option", "attach-session", "switch-client")]
         self.assertEqual(len(named), 6)
         for command in named:
-            self.assertEqual(command[command.index("-t") + 1], "=fleet-a", command)
+            # set-option and show-options take a pane, where "=fleet-a" fails with "no such session"
+            exact = "=fleet-a:" if command[1] in ("show-options", "set-option") else "=fleet-a"
+            self.assertEqual(command[command.index("-t") + 1], exact, command)
+
+    def test_every_window_and_pane_target_of_a_plan_names_the_session_exactly(self) -> None:
+        manifest = self.manifest()
+        manifest["Jobs"][1]["Tab"] = "second"
+        manifest["Jobs"][2]["Tab"] = "second"
+        session = af.tmux_session_name(self.install, "single")
+        commands = af.build_launch_plan(manifest, self.install)["Sessions"][0]["TmuxCommands"]
+        self.assertEqual([c[0] for c in commands].count("new-window"), 1)
+        targets = [c[c.index("-t") + 1] for c in commands if c[0] != "new-session"]
+        self.assertEqual(len(targets), len(commands) - 1)
+        for target in targets:
+            self.assertTrue(target.startswith("=" + session + ":"), target)
+        self.assertEqual(commands[0][commands[0].index("-s") + 1], session)  # -s is a name, not a target
 
     def test_status_does_not_report_a_job_that_the_running_session_does_not_hold(self) -> None:
         manifest = self.manifest()
@@ -1234,6 +1300,29 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(shown.count("Unknown entry"), 3)
         self.assertEqual(result["Jobs"], {"job-1": True, "job-2": True})
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "a named pipe needs a Unix file system")
+    def test_a_launch_preferences_file_that_is_not_a_regular_file_is_refused_and_does_not_block(self) -> None:
+        path = self.prefs_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+        outcome: list = []
+
+        def read() -> None:
+            try:
+                outcome.append(af.read_launch_preferences(path))
+            except ValueError as exc:
+                outcome.append(str(exc))
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(5)
+        if reader.is_alive():
+            # a writer lets a blocked read end, so that a failing run does not leave its thread behind
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            reader.join(5)
+            self.fail("the read of a named pipe blocked")
+        self.assertEqual(outcome, [fleet_message("pref.problem", reason=fleet_message("pref.read"), path=path)])
+
     def test_a_jobs_value_that_is_not_a_list_gets_the_manifest_error(self) -> None:
         for bad in (None, 5, {"Id": "job-1"}, "job-1"):
             manifest = self.manifest()
@@ -1245,9 +1334,7 @@ class LaunchSelectorTests(unittest.TestCase):
                 af.status_snapshot(manifest, self.install)
             with self.assertRaisesRegex(ValueError, message):
                 af.run_launch_selection(manifest, self.install, interactive=True, selector=mock.Mock())
-            for flag in ("--print-plan", "--status"):
-                with self.assertRaisesRegex(ValueError, message):
-                    self.run_main(self.main_args(manifest, flag))
+            self.assert_one_line_failures(manifest, message)
 
     def test_a_remembered_choice_that_selects_nothing_is_not_remembered(self) -> None:
         # job-1 was the only selected job, and it left the manifest
@@ -1327,6 +1414,13 @@ class LaunchSelectorTests(unittest.TestCase):
 
     # parity batch: the job list is checked before anything is read or asked
 
+    def assert_one_line_failures(self, manifest: dict, message: str) -> None:
+        """-PrintPlan fails as a full launch does, and -Status as on Windows, with no traceback."""
+        for extra in (("--print-plan",), ("--status",), ("--status", "--json"), ("--status", "--watch", "--max-iterations", "1")):
+            code, out, err = self.run_main(self.main_args(manifest, *extra))
+            expected = (2, f"Fleet status unavailable: {message}\n") if extra[0] == "--status" else (1, message + "\n")
+            self.assertEqual((code, out, err), (expected[0], "", expected[1]), extra)
+
     def test_a_job_list_that_cannot_launch_is_refused_before_anything_is_asked(self) -> None:
         def entry(number: int, **changes: object) -> dict:
             return {"Id": f"job-{number}", "Client": "Codex", "Directory": str(self.worktrees[0]), **changes}
@@ -1352,10 +1446,7 @@ class LaunchSelectorTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), message)
                 spy.assert_not_called()
                 self.assertFalse(self.prefs_path().exists())
-                for flag in ("--print-plan", "--status"):
-                    with self.assertRaises(ValueError) as caught:
-                        self.run_main(self.main_args(manifest, flag))
-                    self.assertEqual(str(caught.exception), message)
+                self.assert_one_line_failures(manifest, message)
                 for interactive, extra in ((False, []), (True, []), (True, ["--select"]), (False, ["--select"])):
                     with mock.patch.object(af, "is_interactive_session", return_value=interactive), \
                             mock.patch.object(af, "prompt_launch_selection") as prompt, \
@@ -1496,7 +1587,8 @@ class LaunchSelectorTests(unittest.TestCase):
 
         calls = run_open_tab(False)
         self.assertEqual([c[1] for c in calls], ["new-session", "set-option"])
-        self.assertEqual(calls[1], ["tmux", "set-option", "-t", "=" + session, "@agent_fleet_jobs", "-"])
+        self.assertEqual(calls[1], ["tmux", "set-option", "-t", "=" + session + ":", "@agent_fleet_jobs", "-"])
+        self.assertEqual(run_open_tab(True)[0][:4], ["tmux", "new-window", "-t", "=" + session + ":"])
         self.assertEqual([c[1] for c in run_open_tab(True)], ["new-window"])
 
     # parity batch: the choice cannot be saved
