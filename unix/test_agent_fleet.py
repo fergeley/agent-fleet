@@ -1157,13 +1157,16 @@ class LaunchSelectorTests(unittest.TestCase):
                 if recorded is None:
                     return subprocess.CompletedProcess(cmd, 1, "", "unknown option")
                 return subprocess.CompletedProcess(cmd, 0, recorded + "\n", "")
+            if "-P" in cmd:  # a step that opens a pane prints the IDs of its window and pane
+                return subprocess.CompletedProcess(cmd, 0, f"@1 %{len(calls)}\n", "")
             return subprocess.CompletedProcess(cmd, 0)
 
         return fake_run
 
     def run_launch_tmux(self, existing: bool, recorded: str | None, before_attach: object = None, tty: bool = False, layout: str = "", code: int = 0) -> tuple:
         calls: list = []
-        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [["new-session", "-d", "-s", "fleet-a"]], "Jobs": [{"Id": "job-1"}, {"Id": "job-3"}]}]}
+        jobs = af.build_launch_plan(self.manifest(), self.install, job_ids=["job-1", "job-3"])["Sessions"][0]["Jobs"]
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [["new-session", "-d", "-s", "fleet-a"]], "Jobs": jobs}]}
         if layout:
             plan["Layout"] = layout
         class Terminal(io.StringIO):
@@ -1187,16 +1190,96 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(calls, [["tmux", "new-session", "-d", "-s", "fleet-a"], ["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-1,job-3"]])
         self.assertNotIn("already running", out)
 
-    def test_a_running_session_without_a_selected_job_says_how_to_open_it(self) -> None:
-        calls, out = self.run_launch_tmux(True, "job-1", code=1)
-        self.assertEqual(out.splitlines()[0], fleet_message("N6", session="fleet-a", ids="job-3"))
-        self.assertIn("tmux session fleet-a is already running without job-3. Close it (tmux kill-session -t fleet-a) and run agent-fleet again to open them.", out)
-        self.assertFalse([c for c in calls if c[1] in ("new-session", "set-option")])
-        _, out = self.run_launch_tmux(True, "job-3,job-1")
-        self.assertNotIn("already running without", out)
+    def opening_steps(self, calls: list) -> list:
+        return [c[1] for c in calls if c[1] in ("new-session", "new-window", "split-window", "select-layout")]
+
+    def run_adding(self, gone: set, recorded: str, sessions: list, tty: bool = False, before_attach: object = None, code: int = 1) -> tuple:
+        """A launch of job-1 to job-3 that finds the session running with the jobs of recorded, with plan_run as tmux."""
+        calls, plan_fake = self.plan_run(gone)
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            if cmd[1] == "show-options":
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, recorded + "\n", "")
+            return plan_fake(cmd, **kwargs)
+
+        class Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return tty
+
+        jobs = af.build_launch_plan(self.manifest(), self.install)["Sessions"][0]["Jobs"]
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [], "Jobs": jobs}]}
+        out = Terminal()
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af.sys, "stdin", Terminal()), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", side_effect=sessions), \
+                mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
+                mock.patch.dict(af.os.environ, {"TMUX": ""}), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(af.launch_tmux(self.manifest(), self.install, before_attach=before_attach), code)
+        return calls, out.getvalue()
+
+    def test_a_running_session_without_a_selected_job_opens_it_in_a_new_window(self) -> None:
+        # Pass 12: this said "already running without job-3. Close it ..." and exited 1.
+        calls, out = self.run_launch_tmux(True, "job-1")
+        self.assertEqual(self.opening_steps(calls), ["new-window"])
+        new_window = [c for c in calls if c[1] == "new-window"][0]
+        self.assertEqual((new_window[new_window.index("-t") + 1], new_window[new_window.index("-n") + 1]), ("=fleet-a:", "fleet"))
+        self.assertEqual(calls[-1], ["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-1,job-3"])
+        self.assertEqual(out, "tmux session ready: fleet-a (attach with: tmux attach -t fleet-a)\n")
+        # a session that holds every selected job is not changed
+        calls, out = self.run_launch_tmux(True, "job-3,job-1")
+        self.assertEqual(self.opening_steps(calls), [])
+        self.assertFalse([c for c in calls if c[1] == "set-option"])
         # a session that cannot be inspected is not guessed about
-        _, out = self.run_launch_tmux(True, None, code=1)
+        calls, out = self.run_launch_tmux(True, None, code=1)
+        self.assertEqual(self.opening_steps(calls), [])
         self.assertNotIn("already running without", out)
+
+    def test_every_missing_job_of_a_tab_opens_in_one_new_window_laid_out_as_in_a_new_session(self) -> None:
+        calls, _ = self.run_adding(set(), "job-2", [True], code=0)
+        self.assertEqual(self.opening_steps(calls), ["new-window", "split-window", "select-layout"])
+        self.assertEqual(calls[-1], ["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-2,job-1,job-3"])
+        # held jobs that the selection does not name stay in the record
+        calls, _ = self.run_adding(set(), "job-9", [True], code=0)
+        self.assertEqual(calls[-1][-1], "job-9,job-1,job-2,job-3")
+
+    def test_a_missing_job_that_does_not_open_is_named_and_the_others_are_recorded(self) -> None:
+        # job-2 opens the new window and exits at once, so job-3 cannot split it
+        calls, out = self.run_adding({"%1"}, "job-1", [True, True])
+        self.assertEqual(out, "job-3 did not open in tmux session fleet-a, because job-2 exited as soon as it started.\ntmux session ready: fleet-a (attach with: tmux attach -t fleet-a)\n")
+        self.assertEqual([c for c in calls if c[1] == "set-option"], [["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-1,job-2"]])
+        # the line shows inside tmux too, as the notice of an attach
+        calls, _ = self.run_adding({"%1"}, "job-1", [True, True], tty=True, before_attach=lambda: "note")
+        line = "job-3 did not open in tmux session fleet-a, because job-2 exited as soon as it started."
+        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", "--", f"{line} note"])
+
+    def test_a_session_that_ends_while_jobs_are_added_is_named_and_is_not_attached(self) -> None:
+        # the new window cannot be made, and the session is gone
+        calls, out = self.run_adding({""}, "job-1", [True, False])
+        self.assertEqual(out, "tmux session fleet-a ended before Fleet could add job-2, job-3 to it.\n")
+        self.assertFalse([c for c in calls if c[1] in ("set-option", "attach-session")])
+        # the session ends before the record is made
+        calls, fake_run = self.plan_run(set())
+
+        def run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            if cmd[1] == "show-options":
+                return subprocess.CompletedProcess(cmd, 0, "job-1\n", "")
+            if cmd[1] == "set-option":
+                return subprocess.CompletedProcess(cmd, 1, "", "can't find session")
+            return fake_run(cmd, **kwargs)
+
+        jobs = af.build_launch_plan(self.manifest(), self.install)["Sessions"][0]["Jobs"]
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": [], "Jobs": jobs}]}
+        out = io.StringIO()
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", side_effect=[True, False]), \
+                mock.patch.object(af.subprocess, "run", side_effect=run), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(af.launch_tmux(self.manifest(), self.install), 1)
+        self.assertEqual(out.getvalue(), "tmux session fleet-a ended before Fleet could add job-2, job-3 to it.\n")
 
     def test_an_unavailable_ollama_shows_inside_tmux_when_attaching(self) -> None:
         calls, _ = self.run_launch_tmux(True, "job-1,job-3", before_attach=lambda: "ollama serve unavailable: no #1", tty=True)
@@ -1494,6 +1577,22 @@ class LaunchSelectorTests(unittest.TestCase):
                 self.assertIn(reason, err)
                 self.assertNotIn("Traceback", err)
 
+    def test_every_mode_that_reads_the_manifest_gives_one_line_when_it_is_missing_or_broken(self) -> None:
+        # Pass 12: only --status and --print-plan said so. A launch and the other modes ended in a Python traceback.
+        broken = self.work / "broken.json"
+        broken.write_text("{ not json", encoding="utf-8")
+        missing = self.work / "missing.json"
+        cases = [
+            (missing, f"The Fleet manifest is missing: {missing}"),
+            (broken, f"The Fleet manifest cannot be read: {broken} (Expecting property name enclosed in double quotes: line 1 column 3 (char 2))"),
+        ]
+        modes = [(), ("--select",), ("--job", "job-1"), ("--open-tab", "--client", "Claude"), ("--update",), ("--dispatch", "--client", "Claude", "--prompt", "x"), ("--queue", "--thread", "t", "--message", "m")]
+        for path, message in cases:
+            for extra in modes:
+                with self.subTest(path=path.name, extra=extra):
+                    code, out, err = self.run_main(["--manifest", str(path), "--install-root", str(self.install), *extra])
+                    self.assertEqual((code, out, err), (1, "", message + "\n"))
+
     def test_a_launch_without_stdin_does_not_look_for_a_terminal(self) -> None:
         # D-2: sys.stdin is None when file descriptor 0 is closed.
         with mock.patch.object(af.sys, "stdin", None):
@@ -1585,10 +1684,12 @@ class LaunchSelectorTests(unittest.TestCase):
             attach.assert_not_called()
             self.assertIn("tmux session ready: fleet-a (attach with: tmux attach -t fleet-a)", out.getvalue())
 
-    def test_a_missing_job_shows_inside_tmux_when_attaching(self) -> None:
-        calls, out = self.run_launch_tmux(True, "job-1", before_attach=lambda: "ollama serve unavailable: x", tty=True, code=1)
+    def test_a_job_that_is_missing_from_a_job_windows_session_says_how_to_open_it_inside_tmux(self) -> None:
+        # Only a JobWindows session can lack its own job, and it keeps the older message and exit code.
+        calls, out = self.run_launch_tmux(True, "job-1", before_attach=lambda: "ollama serve unavailable: x", tty=True, layout="JobWindows", code=1)
         line = fleet_message("N6", session="fleet-a", ids="job-3")
         self.assertIn(line, out)
+        self.assertEqual(self.opening_steps(calls), [])
         self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", "--", f"{line} ollama serve unavailable: x"])
 
     def test_ollama_host_falls_back_to_the_environment(self) -> None:
@@ -2090,9 +2191,11 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(af.FLEET_JOBS_OPTION, "@agent_fleet_jobs")
         with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "-\n", "")):
             self.assertEqual(af.tmux_session_jobs("fleet-a"), [])
-        calls, out = self.run_launch_tmux(True, "-", code=1)
-        self.assertEqual(out.splitlines()[0], fleet_message("N6", session="fleet-a", ids="job-1, job-3"))
-        self.assertIn("already running without job-1, job-3", out)
+        # a later launch opens every selected job in it, and records them
+        calls, out = self.run_launch_tmux(True, "-")
+        self.assertEqual(self.opening_steps(calls), ["new-window", "split-window", "select-layout"])
+        self.assertEqual(calls[-1][-1], "job-1,job-3")
+        self.assertNotIn("already running without", out)
         self.assertNotIn("older Fleet", out)
         # a session of Fleet's own records its jobs
         calls, _ = self.run_launch_tmux(False, None)

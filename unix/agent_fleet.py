@@ -1582,7 +1582,7 @@ def open_tab(
             raise RuntimeError("Agent Fleet on macOS/Linux requires tmux on PATH.")
         subprocess.run(["tmux", *tmux_cmd], check=True)
         if target == "new":
-            # A session that only a tab opened holds no job, so a later full launch names every selected job as missing.
+            # A session that only a tab opened holds no job, so a later full launch opens every selected job in it.
             # A client that exits at once ends the session, and then there is nothing to record.
             tmux_record_jobs(session, NO_JOBS_RECORDED)
     return {
@@ -1760,8 +1760,8 @@ def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, A
 def tmux_record_jobs(session: str, recorded: str) -> bool:
     """Record the job IDs of a session that Fleet created. False when the session is already gone.
 
-    Limit: this is the list from the start. A pane that closes later stays in it, so Fleet does not name that job
-    as missing, and -Status still shows it as observed, until the session is killed.
+    Limit: this is the list of the jobs that Fleet opened, with the jobs that a later launch added. A pane that closes
+    later stays in it, so Fleet does not open that job again, and -Status still shows it as observed, until the session is killed.
     """
     proc = subprocess.run(["tmux", "set-option", "-t", tmux_window_target(session), FLEET_JOBS_OPTION, recorded], capture_output=True, text=True)
     if proc.returncode == 0:
@@ -1801,8 +1801,8 @@ def tmux_target_exists(target: str) -> bool:
     return subprocess.run(["tmux", "list-panes", "-t", target], capture_output=True, text=True).returncode == 0
 
 
-def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[str | None] | None = None) -> dict[str, str] | None:
-    """Run the commands that open a session.
+def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[str | None] | None = None, adding: bool = False) -> dict[str, str] | None:
+    """Run the commands that open a session, or with adding the commands that add windows to a session that runs.
 
     Each step that opens a pane prints the IDs of its window and pane (-P -F), and a later step names its target by them:
     {pane:JOB} and {window:JOB} in the plan stand for the pane that the step of JOB created and the window that holds it.
@@ -1842,10 +1842,10 @@ def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[st
                 made[pane_placeholder(job)] = f"{tmux_window_target(session)}{window_id}.{pane_id}"
                 made[window_placeholder(job)] = f"{tmux_window_target(session)}{window_id}"
             continue
-        if index == 0:
+        if index == 0 and not adding:
             raise TmuxStepError(proc.returncode, proc.args, proc.stdout, proc.stderr)
         if not tmux_has_session(session):
-            return None  # the first client exited at once, so there is no session to add a window or pane to
+            return None  # the first client exited at once, or the session ended: there is no session to add a window or pane to
         if target_at is None or tmux_target_exists(argv[target_at]):  # the target is there, so this is a real failure
             raise TmuxStepError(proc.returncode, proc.args, proc.stdout, proc.stderr)
         if job and owner:
@@ -1863,6 +1863,20 @@ def tmux_session_jobs(session: str) -> list[str] | None:
     if proc.returncode != 0 or not recorded:
         return None
     return [] if recorded == NO_JOBS_RECORDED else recorded.split(",")
+
+
+def open_missing_jobs(session: str, missing: list[dict[str, Any]]) -> dict[str, str] | None:
+    """Open the jobs that a running session lacks: one new window for each of their tabs, laid out as in a new session.
+
+    The result is that of run_session_plan, which names the jobs that did not open, or None when the session ended.
+    """
+    tabs: dict[str, list[dict[str, Any]]] = {}
+    for job in missing:
+        tabs.setdefault(job["Tab"], []).append(job)
+    steps: list[tuple[list[str], str | None]] = []
+    for tab_name, jobs in tabs.items():
+        steps.extend(_build_tab_split_commands(session, tab_name, jobs, create_session=False))
+    return run_session_plan(session, [command for command, _ in steps], [job_id for _, job_id in steps], adding=True)
 
 
 def print_session_ready(session: str) -> None:
@@ -1920,35 +1934,50 @@ def launch_tmux(
     notices: list[str] = []
     blocked = False
     ended: set[str] = set()
+
+    def say(line: str) -> None:
+        nonlocal blocked
+        print(line)
+        notices.append(line)
+        blocked = True  # as on Windows, a selected job that did not open is a blocked launch, so the exit code says so
+
+    def say_unopened(session: str, attempted: list[str], unopened: dict[str, str]) -> None:
+        for exited in dict.fromkeys(unopened.values()):
+            ids = ", ".join(name for name in attempted if unopened.get(name) == exited)
+            say(f"{ids} did not open in tmux session {session}, because {exited} exited as soon as it started.")
+
     for session_plan in plan["Sessions"]:
         session = session_plan["SessionName"]
         planned = [job["Id"] for job in session_plan.get("Jobs", [])]
         if not tmux_has_session(session):
             unopened = run_session_plan(session, session_plan["TmuxCommands"], session_plan.get("StepJobs"))
             held = [name for name in planned if name not in (unopened or {})]
-            # The record holds the jobs that opened, so a later launch names the others as missing.
+            # The record holds the jobs that opened, so a later launch opens the others.
             if unopened is not None and (not planned or tmux_record_jobs(session, ",".join(held) or NO_JOBS_RECORDED)):
-                for exited in dict.fromkeys(unopened.values()):
-                    ids = ", ".join(name for name in planned if unopened.get(name) == exited)
-                    line = f"{ids} did not open in tmux session {session}, because {exited} exited as soon as it started."
-                    print(line)
-                    notices.append(line)
-                    blocked = True
+                say_unopened(session, planned, unopened)
                 continue
             # The launch goes on with the other sessions. As for a job that was never opened, the exit code says it.
-            line = f"tmux session {session} ended as soon as it started, so {', '.join(planned)} did not stay open."
-            print(line)
-            notices.append(line)
-            blocked = True
+            say(f"tmux session {session} ended as soon as it started, so {', '.join(planned)} did not stay open.")
             ended.add(session)
             continue
-        # A session that is still running keeps its panes, so a job that was selected since then did not open.
+        # A session that is still running keeps its panes. A job that was selected since then opens in a new window of it.
         held = tmux_session_jobs(session)
-        missing = [name for name in planned if held is not None and name not in held]
+        missing = [job for job in session_plan.get("Jobs", []) if held is not None and job["Id"] not in held]
+        if missing and plan.get("Layout") != "JobWindows":
+            missing_ids = [job["Id"] for job in missing]
+            unopened = open_missing_jobs(session, missing)
+            opened = [name for name in missing_ids if name not in (unopened or {})]
+            # The record gains the jobs that opened, as for a new session.
+            if unopened is not None and tmux_record_jobs(session, ",".join([*(held or []), *opened]) or NO_JOBS_RECORDED):
+                say_unopened(session, missing_ids, unopened)
+                continue
+            say(f"tmux session {session} ended before Fleet could add {', '.join(missing_ids)} to it.")
+            ended.add(session)
+            continue
         line = ""
-        if missing:
+        if missing:  # a JobWindows session holds the one job that its name says
             line = (
-                f"tmux session {session} is already running without {', '.join(missing)}. "
+                f"tmux session {session} is already running without {', '.join(job['Id'] for job in missing)}. "
                 f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open them."
             )
         elif held is None and planned and plan.get("Layout") != "JobWindows":
@@ -1958,9 +1987,7 @@ def launch_tmux(
                 f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open them."
             )
         if line:
-            print(line)
-            notices.append(line)
-            blocked = True
+            say(line)
     # Attaching blocks until the person detaches, so work that must follow the sessions runs here.
     notice = before_attach() if before_attach is not None else None
     if notice:
@@ -1976,8 +2003,7 @@ def launch_tmux(
             print_session_ready(open_sessions[0])
     elif open_sessions:
         print(f"tmux sessions ready: {', '.join(open_sessions)}")
-    # As on Windows, a selected job that did not open is a blocked launch, so the exit code says so after the attach.
-    return 1 if blocked else 0
+    return 1 if blocked else 0  # the exit code says so after the attach
 
 
 def format_ollama_line(launch: dict[str, Any]) -> str:
@@ -2239,13 +2265,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         manifest = load_manifest(manifest_path)
     except ValueError as exc:
-        # A manifest that is missing or cannot be read is a user fault for these two: one line, no traceback.
+        # A manifest that is missing or cannot be read is a user fault in every mode: one line, no traceback.
         if args.status:
             return report_status_unavailable(str(exc), install_root, status_started, args.json)
-        if args.print_plan:
-            print(str(exc), file=sys.stderr)
-            return 1
-        raise
+        print(str(exc), file=sys.stderr)
+        return 1
     if args.open_tab:
         try:
             opened = open_tab(manifest, install_root, args.client, directory=args.directory, repository=args.repository, branch=args.branch, base_ref=args.base_ref, tab_title=args.tab_title, lock=args.lock, allow_worktree_include=args.allow_worktree_include, profile=profile, manifest_path=manifest_path)

@@ -123,10 +123,10 @@ class RealTmuxTests(unittest.TestCase):
 
         return mock.patch.object(af.subprocess, "run", side_effect=run)
 
-    def launch(self, manifest: dict, job_ids: list | None = None) -> tuple:
+    def launch(self, manifest: dict, job_ids: list | None = None, job_id: str = "") -> tuple:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = af.launch_tmux(manifest, self.install, job_ids=job_ids)
+            code = af.launch_tmux(manifest, self.install, job_id=job_id, job_ids=job_ids)
         self.attach.assert_not_called()
         return code, out.getvalue()
 
@@ -150,16 +150,124 @@ class RealTmuxTests(unittest.TestCase):
         self.assertNotIn("older Fleet", out)
         self.assertEqual(self.pane_count(session), 3)
 
-    def test_a_running_session_without_a_selected_job_is_named(self) -> None:
+    def window_panes(self, name: str) -> list:
+        """The number of panes of each window of a session, in the order of the windows."""
+        rows = self.tmux("list-panes", "-s", "-t", "=" + name + ":", "-F", "#{window_index} #{pane_id}").stdout.splitlines()
+        counts: dict = {}
+        for row in rows:
+            window = row.split()[0]
+            counts[window] = counts.get(window, 0) + 1
+        return [counts[window] for window in sorted(counts, key=int)]
+
+    def pane_ids(self, name: str) -> dict:
+        """The process of each pane of a session by pane ID: a pane that Fleet restarted would show another process."""
+        rows = self.tmux("list-panes", "-s", "-t", "=" + name + ":", "-F", "#{pane_id} #{pane_pid}").stdout.splitlines()
+        return dict(row.split() for row in rows)
+
+    def test_a_running_session_without_a_selected_job_opens_it_in_a_new_window(self) -> None:
+        # Pass 12: a session that lacked a selected job printed "is already running without ... Close it" and exited 1.
         manifest = self.manifest("SingleWindow", "Claude", "Claude", "Claude")
         session = self.name("single")
         self.assertEqual(self.launch(manifest, ["job-1", "job-2"])[0], 0)
         self.assertEqual(af.tmux_session_jobs(session), ["job-1", "job-2"])
         self.assertEqual(self.states(manifest), ["observed", "observed", "absent"])
+        before = self.pane_ids(session)
         code, out = self.launch(manifest, ["job-1", "job-2", "job-3"])
+        self.assertEqual((code, out), (0, f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"))
+        self.assertEqual(af.tmux_session_jobs(session), ["job-1", "job-2", "job-3"])
+        self.assertEqual(self.states(manifest), ["observed"] * 3)
+        self.assertEqual(self.window_panes(session), [2, 1])
+        # the jobs that were open stay as they were: the same panes, with the same processes
+        self.assertEqual({pane: pid for pane, pid in self.pane_ids(session).items() if pane in before}, before)
+        # a second launch has nothing to add
+        self.assertEqual(self.launch(manifest)[0], 0)
+        self.assertEqual(self.window_panes(session), [2, 1])
+
+    def test_a_job_alone_is_added_to_the_running_shared_session(self) -> None:
+        # Pass 12: --job job-1 against a shared session that lacked job-1 said so and exited 1.
+        manifest = self.manifest("SingleWindow", "Claude", "Claude", "Claude")
+        session = self.name("single")
+        self.assertEqual(self.launch(manifest, job_id="job-2")[0], 0)
+        self.assertEqual(af.tmux_session_jobs(session), ["job-2"])
+        before = self.pane_ids(session)
+        # a plain launch of every job adds job-1 and job-3, and does not restart job-2
+        code, out = self.launch(manifest)
+        self.assertEqual((code, out), (0, f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"))
+        self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-2", "job-3"])
+        self.assertEqual(self.pane_jobs(session), {"fleet": ["job-1", "job-2", "job-3"]})
+        self.assertEqual(self.window_panes(session), [1, 2])
+        self.assertEqual({pane: pid for pane, pid in self.pane_ids(session).items() if pane in before}, before)
+        self.assertEqual(self.states(manifest), ["observed"] * 3)
+        # one job of the same session
+        self.tmux("kill-server")
+        self.assertEqual(self.launch(manifest, job_id="job-1")[0], 0)
+        code, out = self.launch(manifest, job_id="job-3")
+        self.assertEqual((code, out), (0, f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"))
+        self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-3"])
+        self.assertEqual(self.window_panes(session), [1, 1])
+
+    def test_the_missing_jobs_of_a_selection_open_in_one_new_window_for_each_tab(self) -> None:
+        session = self.name("single")
+        shapes = {
+            "the missing jobs share a tab": [2, 2],
+            "the missing jobs are in two tabs": [2, 1, 1],
+            "the missing jobs are in two tabs, one of two": [2, 2, 1],
+        }
+        for label, shape in shapes.items():
+            with self.subTest(label):
+                self.tmux("kill-server")
+                manifest = self.tab_manifest(shape)
+                self.assertEqual(self.launch(manifest, ["job-1", "job-2"])[0], 0)
+                before = self.pane_ids(session)
+                code, out = self.launch(manifest)
+                self.assertEqual((code, out), (0, f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"))
+                expected: dict = {}
+                number = 0
+                for tab, count in enumerate(shape):
+                    expected["fleet" if tab == 0 else f"tab{tab}"] = [f"job-{number + i + 1}" for i in range(count)]
+                    number += count
+                self.assertEqual(self.pane_jobs(session), expected)
+                self.assertEqual(self.window_panes(session), shape)
+                self.assertEqual(sorted(af.tmux_session_jobs(session)), [f"job-{i + 1}" for i in range(sum(shape))])
+                self.assertEqual({pane: pid for pane, pid in self.pane_ids(session).items() if pane in before}, before)
+
+    def test_a_missing_job_that_exits_at_once_is_reported_and_the_others_open(self) -> None:
+        # job-3 opens the new window and exits at once. job-5 should open from its pane, and job-4 opens from the first.
+        manifest = self.tab_manifest([1, 4])
+        manifest["Jobs"][2]["Client"] = "Codex"
+        session = self.name("single")
+        self.assertEqual(self.launch(manifest, ["job-1"])[0], 0)
+        with self.exit_at_once():
+            code, out = self.launch(manifest)
         self.assertEqual(code, 1)
-        self.assertIn(f"tmux session {session} is already running without job-3.", out)
-        self.assertNotIn("older Fleet", out)
+        printed = out.splitlines()
+        self.assertEqual(printed[:-1], [f"job-5 did not open in tmux session {session}, because job-3 exited as soon as it started."])
+        self.assertTrue(printed[-1].startswith("tmux session ready"), out)
+        self.assertEqual(self.pane_jobs(session), {"fleet": ["job-1"], "tab1": ["job-2", "job-4"]})
+        # the record holds the jobs that opened, so a later launch opens only job-5
+        self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-2", "job-3", "job-4"])
+        # the record holds job-3, as it holds a job that exits a moment after it started: the documented limit
+        self.assertEqual(self.states(manifest), ["observed"] * 4 + ["absent"])
+
+    def test_a_session_that_ends_while_a_missing_job_opens_is_reported(self) -> None:
+        manifest = self.manifest("SingleWindow", "Claude", "Claude")
+        session = self.name("single")
+        self.assertEqual(self.launch(manifest, ["job-1"])[0], 0)
+        real_run = subprocess.run
+
+        def run(cmd: list, *args: object, **kwargs: object) -> subprocess.CompletedProcess:
+            result = real_run(cmd, *args, **kwargs)
+            if cmd[:2] == ["tmux", "show-options"]:  # Fleet has read the record, and the session ends before its next step
+                real_run(["tmux", "kill-server"], capture_output=True)
+                while real_run(["tmux", "list-sessions"], capture_output=True).returncode == 0:
+                    time.sleep(0.02)
+            return result
+
+        with mock.patch.object(af.subprocess, "run", side_effect=run):
+            code, out = self.launch(manifest)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, f"tmux session {session} ended before Fleet could add job-2 to it.\n")
+        self.assertFalse(self.session_exists(session))
 
     def test_a_session_from_an_older_fleet_has_no_record(self) -> None:
         manifest = self.manifest("SingleWindow", "Claude", "Claude")
@@ -170,6 +278,9 @@ class RealTmuxTests(unittest.TestCase):
         code, out = self.launch(manifest)
         self.assertEqual(code, 1)
         self.assertIn(f"tmux session {session} was started by an older Fleet", out)
+        # it keeps its panes: Fleet opens nothing in a session whose jobs it cannot tell
+        self.assertEqual(self.window_panes(session), [1])
+        self.assertIsNone(af.tmux_session_jobs(session))
 
     def test_a_session_whose_name_starts_with_the_name_of_another_is_never_mixed_up(self) -> None:
         manifest = self.manifest("SingleWindow", "Claude", "Claude")
@@ -635,10 +746,12 @@ class RealTmuxTests(unittest.TestCase):
         self.assertEqual((result["Result"], result["WindowTarget"]), ("opened", "new"))
         self.assertEqual(af.tmux_session_jobs(session), [])
         self.assertEqual(self.states(manifest), ["absent"] * 2)
+        # a later launch opens every selected job in a window of it, beside the tab
         code, out = self.launch(manifest)
-        self.assertEqual(code, 1)
-        self.assertIn(f"tmux session {session} is already running without job-1, job-2.", out)
-        self.assertNotIn("older Fleet", out)
+        self.assertEqual((code, out), (0, f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"))
+        self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-2"])
+        self.assertEqual(self.window_panes(session), [1, 2])
+        self.assertEqual(self.states(manifest), ["observed"] * 2)
 
     def test_open_tab_adds_a_window_to_its_own_session_only(self) -> None:
         manifest = self.manifest("SingleWindow", "Claude", "Claude")

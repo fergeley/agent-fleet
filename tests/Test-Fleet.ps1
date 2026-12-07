@@ -594,16 +594,37 @@ fi
         }
 
         # P11-1: the command file that the installer wrote starts a new pwsh, so a -NonInteractive of the calling shell is not on the
-        # command line that Fleet reads. The way for a script is to redirect the input of the command, which this test runs from a
-        # shell started with -NonInteractive. A -Select that finds no interactive session is the visible proof that no dialog opens.
+        # command line that Fleet reads. The way for a script is to redirect the input of the command. The redirection only proves
+        # itself when the plain call is not redirected already, and when CI is not set: both make a session non-interactive too, as
+        # they do in a CI run and in an agent's shell. So CI is cleared, and a copy of the command file that points at a probe script
+        # first reads the input of a plain call. If that is redirected or not a user's session, the forms are skipped. Otherwise each
+        # form must read as redirected, and one -Select run shows end to end that no dialog opens.
         $shimPath = Join-Path $cmdDir 'agent-fleet.cmd'
         $shimLine = ([IO.File]::ReadAllText($shimPath) -split '\r?\n')[1]
-        if (-not $shimLine.EndsWith(' -NoLogo -NoProfile -File "%LOCALAPPDATA%\AgentFleet\Start-Fleet.ps1" %*')) { throw "P11-1: the installed command file is not the one that this test documents: $shimLine" }
-        foreach ($shimForm in @('$null | & ''{0}'' -Select', '[string]::Empty | & ''{0}'' -Select', 'cmd /c "`"{0}`" -Select < NUL"')) {
-            $shimText = (& $pwshExe -NoLogo -NoProfile -NonInteractive -Command (($shimForm -f $shimPath) + '; exit $LASTEXITCODE') 2>&1 | Out-String)
-            if ($LASTEXITCODE -ne 2 -or -not $shimText.Contains('-Select needs an interactive desktop session.')) {
-                throw "P11-1: the installed command with redirected input ($shimForm) did not find the session non-interactive: exit $LASTEXITCODE, $shimText"
+        $shimWritten = '"' + (Get-Content -LiteralPath $initManifestFile -Raw | ConvertFrom-Json).PowerShell + '" -NoLogo -NoProfile -File "%LOCALAPPDATA%\AgentFleet\Start-Fleet.ps1" %*'
+        if ($shimLine -cne $shimWritten) { throw "P11-1: the installed command file is not the one that this test documents: $shimLine" }
+        $inputProbe = Join-Path $tmpRoot 'input-probe.ps1'
+        [IO.File]::WriteAllText($inputProbe, 'Write-Output "IR=$([Console]::IsInputRedirected) UI=$([Environment]::UserInteractive)"')
+        $inputProbeCmd = Join-Path $tmpRoot 'input-probe.cmd'
+        [IO.File]::WriteAllText($inputProbeCmd, ([IO.File]::ReadAllText($shimPath).Replace('%LOCALAPPDATA%\AgentFleet\Start-Fleet.ps1', $inputProbe)))
+        $shimOldCi = $env:CI
+        try {
+            $env:CI = ''
+            $shimPlain = (& $pwshExe -NoLogo -NoProfile -NonInteractive -Command "& '$inputProbeCmd'" 2>&1 | Out-String).Trim()
+            if ($shimPlain -cne 'IR=False UI=True') {
+                Write-Output "SKIP: P11-1 redirected-input forms: a plain call of the installed command reads '$shimPlain' in this session (expected 'IR=False UI=True'), so the redirection forms are not tested here."
+            } else {
+                foreach ($shimForm in @('$null | & ''{0}''{1}', '[string]::Empty | & ''{0}''{1}', 'cmd /c "`"{0}`"{1} < NUL"')) {
+                    $shimRead = (& $pwshExe -NoLogo -NoProfile -NonInteractive -Command ($shimForm -f $inputProbeCmd, '') 2>&1 | Out-String).Trim()
+                    if ($shimRead -cne 'IR=True UI=True') { throw "P11-1: the installed command with redirected input ($shimForm) did not read as redirected: '$shimRead'" }
+                }
+                $shimText = (& $pwshExe -NoLogo -NoProfile -NonInteractive -Command (('$null | & ''{0}'' -Select' -f $shimPath) + '; exit $LASTEXITCODE') 2>&1 | Out-String)
+                if ($LASTEXITCODE -ne 2 -or -not $shimText.Contains('-Select needs an interactive desktop session.')) {
+                    throw "P11-1: the installed command with redirected input did not find the session non-interactive: exit $LASTEXITCODE, $shimText"
+                }
             }
+        } finally {
+            [Environment]::SetEnvironmentVariable('CI', $(if ($null -eq $shimOldCi) { [NullString]::Value } else { $shimOldCi }), 'Process')
         }
         # The limit: the inner shell never carries the -NonInteractive of the caller, so the command line alone does not say so.
         $shimProbe = Join-Path $tmpRoot 'shim-probe.ps1'

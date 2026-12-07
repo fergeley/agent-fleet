@@ -1,7 +1,7 @@
 {
  "_rules": [
   "Test-only fixture: tests/Test-Fleet.ps1 and unix/test_agent_fleet.py read it; the runtime keeps its own literals.",
-  "Substitute the platform values first, then the item values. N6 and N7 are printed only on macOS and Linux. The -Select / --select message for a session that cannot ask is platform wording and is not here.",
+  "Substitute the platform values first, then the item values. N6 and N7 are printed only on macOS and Linux: N6 for a JobWindows session that lacks its job, N7 for a SingleWindow session of an older Fleet. The -Select / --select message for a session that cannot ask is platform wording and is not here.",
   "status.launch: {remembered} is ', remembered' when DontAskAgain is true, else empty; {selected} is the selected IDs joined by ', ' or 'no jobs'; {skipped} is '; skipped: ' plus the skipped IDs joined by ', ' when any, else empty. status.ollama: {hostSuffix} is ' ({Host})' when Host is not null or empty, else empty."
  ],
  "platform": {
