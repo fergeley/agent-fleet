@@ -246,6 +246,13 @@ class AgentFleetUnixTests(unittest.TestCase):
             self.assertEqual(res["Result"], "dispatched")
             qres = af.queue_message(m, "bugfix", "run tests", resume=True)
             self.assertEqual(qres["Result"], "queued")
+            # Claude reads a leading - in its last argument as an option, so the prompt is refused before it runs.
+            mock_run.reset_mock()
+            for prompt in ("-p fix it", "  --help"):
+                with self.subTest(prompt=prompt):
+                    with self.assertRaisesRegex(ValueError, "cannot start with -"):
+                        af.dispatch_task(m, self.root / "install", "Claude", str(self.wt2), prompt)
+            mock_run.assert_not_called()
 
         watch_out = af.format_status_watch(af.status_snapshot(m, self.root / "install", profile="work"))
         self.assertIn("profile: work", watch_out)

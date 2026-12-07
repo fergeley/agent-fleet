@@ -1599,6 +1599,9 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
         raise ValueError(f"The dispatch directory is unavailable: {dir_abs}")
     exe = ensure_absolute_path(str(manifest.get(client, "")), client)
     if client == "Claude":
+        # The prompt is the last argument, so Claude would read a leading - as an option. Windows refuses it the same way.
+        if prompt.lstrip().startswith("-"):
+            raise ValueError("A Claude dispatch prompt cannot start with -. Start it with a word.")
         cmd = [exe, "--bg"]
         if model:
             cmd.extend(["--model", model])
