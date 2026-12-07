@@ -244,6 +244,10 @@ function Parse-FleetJobEnv($Entry, [string]$Id) {
         if ([string]::IsNullOrWhiteSpace($k) -or $v -isnot [string]) {
             throw "The Jobs Env entries must map non-empty keys to strings for $Id."
         }
+        if ($k.Contains('=')) {
+            # SetEnvironmentVariable refuses a name with '=', so the pane would fail later.
+            throw "The Jobs Env key $k for $Id cannot contain '='."
+        }
         if ($blocked -contains $k.ToUpperInvariant()) {
             throw "The Jobs Env cannot override Git source variables: $k"
         }

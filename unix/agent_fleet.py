@@ -133,6 +133,8 @@ def parse_job_env(job: dict[str, Any], job_id: str) -> dict[str, str] | None:
     for k, v in raw.items():
         if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
             raise ValueError(f"The Jobs Env entries must map non-empty keys to strings for {job_id}.")
+        if "=" in k:  # env reads NAME=value at the first '=', and a name cannot hold one
+            raise ValueError(f"The Jobs Env key {k} for {job_id} cannot contain '='.")
         if k.upper() in GIT_OVERRIDE_ENV:
             raise ValueError(f"The Jobs Env cannot override Git source variables: {k}")
         if v.endswith(";"):  # the argument that reaches tmux is NAME=value

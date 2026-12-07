@@ -129,6 +129,15 @@ class AgentFleetUnixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Git source"):
             af.validate_manifest(bad)
 
+    def test_rejects_an_equals_sign_in_a_job_env_key(self) -> None:
+        # With an empty value the key reaches `env -u`, which fails on a name with '='.
+        for value in ("", "x"):
+            with self.subTest(value=value):
+                bad = self.base_manifest()
+                bad["Jobs"][0]["Env"] = {"A=B": value}
+                with self.assertRaisesRegex(ValueError, "cannot contain '='"):
+                    af.validate_manifest(bad)
+
     def test_job_windows_layout(self) -> None:
         m = self.base_manifest()
         m["JobsLayout"] = "JobWindows"

@@ -205,6 +205,12 @@ static class StubWindow {
     $rejected = $false
     try { [void](Get-FleetJobDefinitions $badEnvManifest) } catch { if ($_.Exception.Message -match 'Git source') { $rejected = $true } }
     if (-not $rejected) { throw 'Jobs Env failed to reject GIT_DIR override.' }
+    foreach ($eqValue in @('', 'x')) {
+        $badEnvManifest.Jobs = @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0]; Env = @{ 'A=B' = $eqValue } })
+        $rejected = $false
+        try { [void](Get-FleetJobDefinitions $badEnvManifest) } catch { if ($_.Exception.Message -match "cannot contain '='") { $rejected = $true } }
+        if (-not $rejected) { throw "Jobs Env failed to reject a key with '=' (value '$eqValue')." }
+    }
     # A JobWindows job is otherwise valid here, so only the semicolon check can refuse it before launch.
     $semiDir = Join-Path $tmpRoot 'wt;semi'
     & git -C $gitRepo worktree add -q --detach $semiDir
