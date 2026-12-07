@@ -119,16 +119,20 @@ $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
 $manifestForOps = if (-not $SelectLaunch -and (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $manifestPath -Raw) } else { $null }
 
 # Start-Fleet runs this before it takes the launch lock. It prints one JSON line: Result is launch, cancel or error. Without
-# -Select, a manifest that cannot be read lets the launch go on, so that the launch reports the real error.
+# -Select, a manifest that cannot be read, or whose job list cannot launch, lets the launch go on with Reason 'manifest', so that
+# the launch reports the real error once. Start-Fleet says nothing about it. Any other failure of the selector has Reason 'unavailable'.
 if ($SelectLaunch) {
+    $selectStage = 'manifest'
     try {
         if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "The Fleet manifest is missing: $manifestPath" }
         $selectManifest = ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $manifestPath -Raw)
+        [void](Get-FleetJobIds $selectManifest)
+        $selectStage = 'selector'
         $interactive = if ($LaunchSelector) { $true } else { Test-FleetInteractiveSession }
         $decision = Invoke-FleetLaunchSelection $selectManifest $InstallRoot $Profile ([bool]$Select) $interactive $LaunchSelector
     } catch {
         if ($Select) { throw }
-        $decision = [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = 'unavailable'; Message = $_.Exception.Message }
+        $decision = [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = $(if ($selectStage -ceq 'manifest') { 'manifest' } else { 'unavailable' }); Message = $_.Exception.Message }
     }
     $decision | ConvertTo-Json -Compress
     exit 0

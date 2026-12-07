@@ -767,7 +767,8 @@ function Read-FleetLaunchContext([string]$Path, [bool]$AllowCustomArgsAndEnv = $
     $expectedDir = [IO.Path]::GetFullPath((Get-FleetStateDirectory $InstallRoot $Profile)).TrimEnd('\')
     $actualDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)).TrimEnd('\')
     if ($actualDir -ine $expectedDir) { throw "The launch context is outside the install state directory: $Path" }
-    $context = Read-FleetSharedText $Path | ConvertFrom-Json -ErrorAction Stop
+    # As the manifest is read, so that a job Env value or Args entry that looks like a date, and passed the manifest checks, stays a string here.
+    $context = ConvertFrom-FleetManifestJson (Read-FleetSharedText $Path)
     foreach ($field in @('Nonce','InstallationTag','Id','Client','Directory','GitDirectory','ObservedHead','NativeExecutable','WindowName','Title')) {
         if (-not (Test-FleetProperty $context $field) -or $context.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($context.$field)) {
             throw "The launch context field is invalid: $field"

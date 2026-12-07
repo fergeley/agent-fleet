@@ -150,7 +150,8 @@ try {
                 throw $decision.Message
             }
             # The selector threw before anyone chose, for example because WinForms could not load: the launch uses the saved
-            # choice. A session without a desktop does not get here: it answers 'non-interactive'.
+            # choice. A session without a desktop does not get here: it answers 'non-interactive'. A manifest that cannot be read
+            # or launched has Reason 'manifest' and no warning here, because the locked launch below reports that error.
             if ($decision.Reason -ceq 'unavailable' -and $decision.Message -and -not $Quiet) {
                 Write-Warning "The launch selector could not run, so Fleet uses the saved choice: $($decision.Message)"
             }

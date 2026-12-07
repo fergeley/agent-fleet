@@ -248,6 +248,36 @@ static class StubWindow {
     }
     Write-Output 'PASS: Open-Fleet pane execution with custom Args/Env.'
 
+    # P4-3: a job Env value and Args entry that look like a date pass the manifest checks as strings, so the pane reads them as
+    # strings too. Only PowerShell 7.5 or later has ConvertFrom-Json -DateKind; before that the manifest check refuses them first.
+    if (-not (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+        Write-Output 'SKIP: P4-3: this PowerShell has no ConvertFrom-Json -DateKind (7.5 or later), so a date-like Env value or Args entry is read as a date.'
+    } else {
+        $dateText = '2025-01-01T10:00:00'
+        $dkManifest = [ordered]@{} + $manifest
+        $dkManifest.Jobs = @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0]; Args = @($dateText); Env = @{ RELEASE = $dateText } })
+        $dkRead = ConvertFrom-FleetManifestJson ($dkManifest | ConvertTo-Json -Depth 7)
+        $dkPlan = @(Get-FleetJobs $dkRead $installRoot (Join-Path $installRoot 'Open-Fleet.ps1'))[0]
+        $dkContextPath = $dkPlan.ContextPath
+        [IO.File]::WriteAllText($dkContextPath, ([ordered]@{
+            Nonce = $dkPlan.Nonce; InstallationTag = $lockHash; Id = $dkPlan.Id; Client = $dkPlan.Client
+            Directory = $dkPlan.Directory; GitDirectory = $dkPlan.GitDirectory; ObservedHead = $dkPlan.ObservedHead
+            NativeExecutable = $dkPlan.NativeExecutable; NativeArguments = @($dkPlan.NativeArguments); NativeEnv = $dkPlan.NativeEnv
+            WindowName = $dkPlan.WindowName; Title = $dkPlan.Title; TitleMode = 'Console'
+        } | ConvertTo-Json -Depth 6))
+        $dkContext = Read-FleetLaunchContext $dkContextPath $true $installRoot
+        if ($dkContext.NativeEnv.RELEASE -isnot [string] -or $dkContext.NativeEnv.RELEASE -cne $dateText -or
+            @($dkContext.NativeArguments).Count -ne 1 -or @($dkContext.NativeArguments)[0] -isnot [string] -or @($dkContext.NativeArguments)[0] -cne $dateText) {
+            throw "P4-3: the launch context changed a date-like Env value or Args entry: $($dkContext | ConvertTo-Json -Compress -Depth 4)"
+        }
+        Clear-TestStubRun $stubExe
+        & $pwshExe -NoLogo -NoProfile -File (Join-Path $installRoot 'Open-Fleet.ps1') -Job job-1 -Pane Codex -Directory $workers[0] -LaunchContext $dkContextPath -InstallRoot $installRoot
+        if ($LASTEXITCODE -ne 0) { throw 'P4-3: the pane refused a date-like Env value or Args entry.' }
+        $dkRun = Wait-TestStubRun $stubExe
+        if (@($dkRun.Args).Count -ne 1 -or @($dkRun.Args)[0] -cne $dateText) { throw "P4-3: the client got '$(@($dkRun.Args) -join '|')', not the Args entry as written." }
+        Write-Output 'PASS: P4-3 a date-like Env value and Args entry reach the pane as strings.'
+    }
+
     # 3. Get-FleetLifecycleStatus with Git dirty state + Claude JSON stub, plus New-FleetWorktree / Dispatch / Queue.
     [IO.File]::WriteAllText((Join-Path $workers[0] 'dirty.txt'), 'x')
     $status = Get-FleetLifecycleStatus $installRoot $lockHash ''
@@ -397,8 +427,9 @@ fi
         $hasDateKind = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
         $legacyManifest = Join-Path $tmpRoot 'legacy-manifest.json'
         # A29: an OllamaEnv value that looks like a date stays the exact string through the import (PowerShell 7.5 or later).
+        # Before that the import refuses such a value, so there the manifest holds a plain string and only the date check is skipped.
         $legacyContent = [ordered]@{} + $manifest
-        $legacyContent.OllamaEnv = @{ OLLAMA_KEEP_ALIVE = '2025-01-01T10:00:00' }
+        $legacyContent.OllamaEnv = @{ OLLAMA_KEEP_ALIVE = $(if ($hasDateKind) { '2025-01-01T10:00:00' } else { 'plain' }) }
         [IO.File]::WriteAllText($legacyManifest, ($legacyContent | ConvertTo-Json -Depth 7))
         $impOut = & $installer -ImportManifest $legacyManifest -DesktopDirectory $fakeDesktop -StartupDirectory $fakeStartup
         if ($LASTEXITCODE -ne 0) { throw "Install -ImportManifest failed: $impOut" }
@@ -1830,19 +1861,28 @@ public static class FleetTestWindows {
         }
         $ajRunPrefs = [IO.File]::ReadAllText($lrPrefs)
         $ajServes = @(Get-TestServeRuns $stubExe).Count
-        foreach ($ajCase in @($ajBad[0], $ajBad[3], $ajBad[5])) {
-            [IO.File]::WriteAllText($mfPath, (New-TestLaunchManifest $ajCase.Jobs $stubExe $lrPort | ConvertTo-Json -Depth 7))
+        # P4-4: the error comes once, from the launch, and Start-Fleet does not also say that the selector could not run. A manifest that is
+        # missing or not JSON is the same case. A8 adds the first three cases, P4-4 the last two.
+        $ajUnreadable = @(
+            @{ Name = 'missing manifest'; Write = $null; Expected = 'The Fleet manifest is missing' },
+            @{ Name = 'manifest that is not JSON'; Write = '{ not json'; Expected = '' })
+        $ajCases = @(@($ajBad[0], $ajBad[3], $ajBad[5]) | ForEach-Object { @{ Name = $_.Name; Write = (New-TestLaunchManifest $_.Jobs $stubExe $lrPort | ConvertTo-Json -Depth 7); Expected = $_.Expected } }) + $ajUnreadable
+        foreach ($ajCase in $ajCases) {
+            if ($null -eq $ajCase.Write) { Remove-Item -LiteralPath $mfPath } else { [IO.File]::WriteAllText($mfPath, $ajCase.Write) }
             foreach ($ajSelect in @($false, $true)) {
                 Set-TestSelector (New-TestAnswer @{ 'job-1' = $true } $false $true)
                 $ajArguments = @{ LaunchSelector = $testSelector; NoUpdate = $true }
                 if ($ajSelect) { $ajArguments.Select = $true }
                 $ajMessage = ''
-                try { [void](Invoke-TestStartFleet $lrStart $ajArguments) } catch { $ajMessage = $_.Exception.Message }
-                if (-not $ajMessage.Contains($ajCase.Expected) -or $global:FleetTestSelector.Calls -ne 0 -or [IO.File]::ReadAllText($lrPrefs) -cne $ajRunPrefs -or @(Get-TestServeRuns $stubExe).Count -ne $ajServes) {
+                $ajWarnings = [Collections.Generic.List[string]]::new()
+                try { & $lrStart @ajArguments 3>&1 | ForEach-Object { $ajWarnings.Add([string]$_) } } catch { $ajMessage = $_.Exception.Message }
+                if (-not $ajMessage -or -not $ajMessage.Contains($ajCase.Expected) -or $global:FleetTestSelector.Calls -ne 0 -or [IO.File]::ReadAllText($lrPrefs) -cne $ajRunPrefs -or @(Get-TestServeRuns $stubExe).Count -ne $ajServes) {
                     throw "A8: Start-Fleet with $($ajCase.Name) (select $ajSelect) did not fail with '$($ajCase.Expected)' before any prompt: '$ajMessage'"
                 }
+                if ($ajWarnings -match 'selector could not run') { throw "P4-4: Start-Fleet with $($ajCase.Name) (select $ajSelect) said that the selector could not run: $($ajWarnings -join ' / ')" }
             }
         }
+        [IO.File]::WriteAllText($mfPath, $mfValid)
 
         # A job that cannot launch, even with an exception, does not stop ollama.
         $fsManifest = New-TestLaunchManifest @(
@@ -1884,6 +1924,7 @@ public static class FleetTestWindows {
         }
 
         # -SelectLaunch without -Select goes on when the manifest cannot be read, so that the locked launch reports the real error.
+        # Its Reason is 'manifest', so that Start-Fleet does not say that the selector could not run.
         $mbRoot = Join-Path $tmpRoot 'bad-manifest'
         [void][IO.Directory]::CreateDirectory($mbRoot)
         [IO.File]::WriteAllText((Join-Path $mbRoot 'manifest.json'), '{ not json')
@@ -1891,7 +1932,7 @@ public static class FleetTestWindows {
         $mbOut = & $pwshExe -NoLogo -NoProfile -NonInteractive -File $mbFleet -InstallRoot $mbRoot -SelectLaunch 2>&1 | Out-String
         $mbCode = $LASTEXITCODE
         $mbDecision = ConvertFrom-TestJsonOutput $mbOut
-        if ($mbCode -ne 0 -or $mbDecision.Result -cne 'launch' -or $mbDecision.Reason -cne 'unavailable' -or -not $mbDecision.Message) {
+        if ($mbCode -ne 0 -or $mbDecision.Result -cne 'launch' -or $mbDecision.Reason -cne 'manifest' -or -not $mbDecision.Message) {
             throw "-SelectLaunch with a manifest that cannot be read did not let the launch go on: exit $mbCode, $mbOut"
         }
         $null = & $pwshExe -NoLogo -NoProfile -NonInteractive -File $mbFleet -InstallRoot $mbRoot -SelectLaunch -Select 2>&1
@@ -1914,6 +1955,14 @@ public static class FleetTestWindows {
         }
         $nsQuiet = Invoke-TestQuietStart $lrStart
         if ($nsQuiet.ExitCode -ne 0 -or $nsQuiet.Notice -cne (Get-TestMessage 'N2')) { throw "A quiet launch that selects nothing did not show N2 and exit 0: exit $($nsQuiet.ExitCode), '$($nsQuiet.Notice)', $($nsQuiet.Output)" }
+        # P4-4 pin: a selector that really fails keeps the fall-through. The launch uses the saved choice, and Start-Fleet says so.
+        Write-FleetLaunchPreferences $lrPrefs ([pscustomobject]@{ DontAskAgain = $false; Jobs = [ordered]@{ 'job-1' = $false; 'job-2' = $false; 'job-3' = $false }; Ollama = $false })
+        Set-TestSelector $null 'selector boom'
+        $rsRun = Invoke-TestStartFleet $lrStart @{ LaunchSelector = $testSelector; NoUpdate = $true }
+        $rsText = ($rsRun.Text + $rsRun.Other) -replace '\s+', ' '
+        if ($global:FleetTestSelector.Calls -ne 1 -or $rsRun.ExitCode -ne 0 -or -not $rsText.Contains('The launch selector could not run, so Fleet uses the saved choice: selector boom') -or -not $rsText.Contains((Get-TestMessage 'N2'))) {
+            throw "A selector that failed did not warn and let the launch use the saved choice: calls $($global:FleetTestSelector.Calls), exit $($rsRun.ExitCode), $rsText"
+        }
         Write-Output 'PASS: Two jobs in one worktree are refused for any selection, a failing job does not stop ollama, an unreadable manifest does not stop -SelectLaunch, and an empty remembered choice asks or warns.'
 
         # 10i. Parity with the Unix launcher. The cases and messages come from tests/launch-preferences-cases.json and
