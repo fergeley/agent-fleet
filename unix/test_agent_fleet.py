@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -257,6 +259,51 @@ class AgentFleetUnixTests(unittest.TestCase):
         watch_out = af.format_status_watch(af.status_snapshot(m, self.root / "install", profile="work"))
         self.assertIn("profile: work", watch_out)
         self.assertIn("job-1", watch_out)
+
+    CODEX_PROMPTS = ("--help", "review", "resume", 'say "hi"\nsecond line', "-m other", "r\u00e9sum\u00e9 \u2713")
+
+    def test_a_codex_dispatch_sends_the_prompt_on_standard_input_and_never_in_the_arguments(self) -> None:
+        m = self.base_manifest()
+        install = self.root / "install"
+        for model in ("", "gpt-5"):
+            for prompt in self.CODEX_PROMPTS:
+                with self.subTest(model=model, prompt=prompt):
+                    seen: dict = {}
+
+                    def fake_popen(cmd, **kwargs):
+                        seen["cmd"] = list(cmd)
+                        seen["stdin_text"] = kwargs["stdin"].read()
+                        seen["stdin"] = kwargs["stdin"]
+                        return mock.Mock(pid=4321)
+
+                    with mock.patch.object(af.subprocess, "Popen", side_effect=fake_popen):
+                        res = af.dispatch_task(m, install, "Codex", str(self.wt2), prompt, model=model)
+                    # the same order as Windows: exec -C <dir> --json [-m model] -
+                    expected = [str(self.cli), "exec", "-C", str(self.wt2), "--json"] + (["-m", model] if model else []) + ["-"]
+                    self.assertEqual(seen["cmd"], expected)
+                    self.assertNotIn(prompt, seen["cmd"])
+                    self.assertEqual(seen["stdin_text"], prompt.encode("utf-8"))
+                    self.assertTrue(seen["stdin"].closed, "the parent keeps no handle of the prompt file")
+                    self.assertEqual((res["Result"], res["Pid"]), ("dispatched", 4321))
+                    self.assertEqual(Path(res["LogPath"] + ".prompt.txt").read_bytes(), prompt.encode("utf-8"))
+
+    @unittest.skipIf(os.name == "nt", "the stub client is a script that starts through its shebang line")
+    def test_a_detached_codex_child_reads_the_prompt_file(self) -> None:
+        stub = self.bin_dir / "codex-stub"
+        stub.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.buffer.read().decode('utf-8')}}))\n", encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        m = self.base_manifest()
+        m["Codex"] = str(stub)
+        for prompt in self.CODEX_PROMPTS:
+            with self.subTest(prompt=prompt):
+                with warnings.catch_warnings():
+                    # dispatch_task lets go of the Popen object of the detached child, which Python reports when it collects it
+                    warnings.simplefilter("ignore", ResourceWarning)
+                    res = af.dispatch_task(m, self.root / "install", "Codex", str(self.wt2), prompt)
+                    gc.collect()
+                os.waitpid(res["Pid"], 0)
+                seen = json.loads(Path(res["LogPath"]).read_text(encoding="utf-8"))
+                self.assertEqual(seen, {"argv": ["exec", "-C", str(self.wt2), "--json", "-"], "stdin": prompt})
 
     def test_update_source_routing(self) -> None:
         repo, transport, prefix = af.update_source({})
@@ -1966,6 +2013,61 @@ class LaunchSelectorTests(unittest.TestCase):
         # distinct directories pass
         _, definitions = af.validate_manifest(self.manifest(), job_ids=["job-1"])
         self.assertEqual([d["Id"] for d in definitions], ["job-1"])
+
+    def test_a_directory_with_a_nul_blocks_nothing_when_its_job_is_skipped_and_is_refused_when_selected(self) -> None:
+        # Two skipped jobs that name one directory with a NUL are not compared, as on Windows, where GetFullPath refuses the NUL.
+        manifest = self.manifest()
+        nul_directory = str(self.root / "a") + "\x00b"
+        manifest["Jobs"][1]["Directory"] = nul_directory
+        manifest["Jobs"][2]["Directory"] = nul_directory
+        _, definitions = af.validate_manifest(manifest, job_ids=["job-1"])
+        self.assertEqual([d["Id"] for d in definitions], ["job-1"])
+        for selected in (["job-2"], ["job-1", "job-3"]):
+            with self.assertRaises(ValueError, msg=selected) as caught:
+                af.validate_manifest(manifest, job_ids=selected)
+            self.assertEqual(str(caught.exception), f"The Jobs directory for {selected[-1]} cannot contain a NUL character.")
+
+    # the Unix updater and the protocols of release.json
+
+    def run_update(self, release_text: str, installed: str = "1.0.0") -> tuple[dict, Path]:
+        """run_self_update against a mocked source: the commit, the release text, and a script. Returns the result and the install root."""
+        install = Path(tempfile.mkdtemp(dir=self.root))
+        (install / "installation.json").write_text(json.dumps({"ReleaseVersion": installed}), encoding="utf-8")
+        head = "a" * 40
+
+        def fetch(url: str, accept: str = "") -> str:
+            if url.endswith("/commits/main"):
+                return json.dumps({"sha": head})
+            if "/release.json?" in url:
+                return release_text
+            if "/unix/agent_fleet.py?" in url:
+                return "# the new script\n"
+            raise AssertionError(url)
+
+        with mock.patch.object(af, "fetch_text", side_effect=fetch):
+            return af.run_self_update(install, {"UpdateRepo": "owner/repo"}), install
+
+    def test_the_unix_updater_takes_the_release_json_of_this_repository(self) -> None:
+        release_path = Path(__file__).resolve().parent.parent / "release.json"
+        release_text = release_path.read_text(encoding="utf-8")
+        release = json.loads(release_text)
+        self.assertIn(release["Protocol"], (2, 3))
+        result, install = self.run_update(release_text)
+        self.assertEqual(result, {"Result": "updated", "Version": release["Version"], "SourceCommit": "a" * 40})
+        self.assertEqual((install / "agent_fleet.py").read_text(encoding="utf-8"), "# the new script\n")
+        self.assertEqual(json.loads((install / "installation.json").read_text(encoding="utf-8"))["ReleaseVersion"], release["Version"])
+        # the version that is installed, in the current form of VERSION_RE, is current
+        self.assertEqual(self.run_update(release_text, installed=release["Version"])[0], {"Result": "current", "Version": release["Version"]})
+
+    def test_the_unix_updater_takes_protocols_2_and_3_only(self) -> None:
+        for protocol, accepted in ((2, True), (3, True), (1, False), (4, False), (2.0, False), (True, False), ("3", False), (None, False)):
+            with self.subTest(protocol=protocol):
+                text = json.dumps({"Protocol": protocol, "Version": "9.0.0", "Files": {}})
+                if accepted:
+                    self.assertEqual(self.run_update(text)[0]["Result"], "updated")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "The Fleet release metadata is invalid."):
+                        self.run_update(text)
 
     # parity batch: tmux sessions
 

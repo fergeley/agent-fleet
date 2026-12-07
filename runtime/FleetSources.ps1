@@ -310,6 +310,10 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
         if ($entry.Directory.Contains(';')) {
             throw "The Jobs directory for $($entry.Id) cannot contain a semicolon: $($entry.Directory)"
         }
+        # A file system call refuses a NUL, with a different message on each platform, so the job is refused here, in one line.
+        if ($entry.Directory.Contains([char]0)) {
+            throw "The Jobs directory for $($entry.Id) cannot contain a NUL character."
+        }
         $tabName = Parse-FleetJobTab $entry $entry.Id
         $customArgs = Parse-FleetJobArgs $entry $entry.Id
         $customEnv = Parse-FleetJobEnv $entry $entry.Id
@@ -326,11 +330,11 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
     if ($null -ne $SelectedIds) {
         # A job that the launch selection skips shares no directory with another job either, or two agents could work in one
         # worktree after the next selection. The directories are compared as text, so a skipped job whose directory is missing
-        # or hangs blocks nothing. Limit: two spellings of one worktree (a symlink, a subfolder) are caught only when both jobs
-        # are selected, by the Git check below.
+        # or hangs blocks nothing, and neither does one that holds a NUL, which GetFullPath refuses. Limit: two spellings of one
+        # worktree (a symlink, a subfolder) are caught only when both jobs are selected, by the Git check below.
         $normalized = @{}
         foreach ($entry in $entries) {
-            if ($entry.Directory -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($entry.Directory)) { continue }
+            if ($entry.Directory -isnot [string] -or $entry.Directory.Contains([char]0) -or -not [IO.Path]::IsPathFullyQualified($entry.Directory)) { continue }
             $normalized[$entry.Id] = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($entry.Directory))
         }
         for ($first = 0; $first -lt $entries.Count; $first++) {

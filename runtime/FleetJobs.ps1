@@ -1018,11 +1018,14 @@ function Test-FleetCiRun([string]$Value) {
 
 # True when -NonInteractive is among the parameters of pwsh itself. Both pwsh 7 and Windows PowerShell 5.1 trim each
 # argument of white space (a line break, a tab, a no-break space) before they read it, so "-NonInteractive`n" is
-# -NonInteractive and "-File`n" is -File. They read a parameter with one dash or a slash, in any case, and by an unambiguous
+# -NonInteractive and "-File`n" is -File. They read a parameter that starts with a dash or a slash, in any case, and by an unambiguous
 # prefix of its name: -noni is the shortest for this one, and -non is refused. pwsh 7 also takes two dashes. -Command,
 # -CommandWithArgs, -EncodedCommand and -File in every spelling, prefixes included, end the parameters of pwsh: what follows
 # belongs to the command or the script.
-# Limit: a script path with no -File, which pwsh 7 also reads as the end of its parameters, is not looked for, so
+# Limit: this reads the plain dash (U+002D) and the slash only. pwsh reads three more dashes as a dash (U+2013 en dash,
+# U+2014 em dash and U+2015 horizontal bar, in CharExtensions.IsDash), so a parameter that starts with one of them is not
+# recognized here: -NonInteractive written so counts as interactive, and a -File written so does not end the search.
+# Also, a script path with no -File, which pwsh 7 also reads as the end of its parameters, is not looked for, so
 # `pwsh script.ps1 -NonInteractive` counts as non-interactive. The session then uses the saved choice and shows no window.
 function Test-FleetNonInteractiveArguments([string[]]$Arguments) {
     foreach ($argument in @($Arguments)) {

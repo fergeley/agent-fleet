@@ -45,6 +45,7 @@ PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")  # [0-9]: \d also accepts digits of other scripts
 COMMIT40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+UPDATE_PROTOCOLS = (2, 3)  # the release.json protocols that run_self_update accepts, the set of Get-FleetUpdateFiles
 DEFAULT_UPDATE_REPO = "fergeley/agent-fleet"
 MAX_COPY_FILE_BYTES = 10 * 1024 * 1024
 MAX_COPY_FILES = 64
@@ -199,7 +200,8 @@ def assert_distinct_directories(raw_jobs: list[dict[str, Any]], job_ids: list[st
             if first["Id"] in job_ids and second["Id"] in job_ids:
                 continue
             dirs = (first.get("Directory"), second.get("Directory"))
-            if all(isinstance(d, str) and os.path.isabs(d) for d in dirs) and os.path.normpath(dirs[0]) == os.path.normpath(dirs[1]):
+            # As on Windows, a directory that is missing, relative or holds a NUL is not compared, so it blocks nothing.
+            if all(isinstance(d, str) and "\x00" not in d and os.path.isabs(d) for d in dirs) and os.path.normpath(dirs[0]) == os.path.normpath(dirs[1]):
                 raise ValueError(f"Jobs {first['Id']} and {second['Id']} use the same worktree: {os.path.normpath(dirs[0])}")
 
 
@@ -232,6 +234,8 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
         if client not in SUPPORTED_CLIENTS:
             raise ValueError(f"The Jobs client is unsupported: {client}")
         directory = ensure_absolute_path(str(entry.get("Directory", "")), "Job Directory")
+        if "\x00" in directory:
+            raise ValueError(f"The Jobs directory for {jid} cannot contain a NUL character.")
         # As on Windows, where Windows Terminal reads a semicolon in the directory as a command separator.
         if ";" in directory:
             raise ValueError(f"The Jobs directory for {jid} cannot contain a semicolon: {directory}")
@@ -1619,9 +1623,14 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
     cmd = [exe, "exec", "-C", dir_abs, "--json"]
     if model:
         cmd.extend(["-m", model])
-    cmd.append(prompt)
-    with log_path.open("w", encoding="utf-8") as log_handle:
-        proc = subprocess.Popen(cmd, cwd=dir_abs, stdout=log_handle, stderr=subprocess.STDOUT, start_new_session=True)
+    # codex exec reads its prompt from standard input when the prompt argument is -, as on Windows. A prompt in the
+    # arguments would be read as an option or as a subcommand such as review. surrogateescape gives back the bytes of an
+    # argument that is not valid UTF-8.
+    cmd.append("-")
+    prompt_path = Path(f"{log_path}.prompt.txt")
+    prompt_path.write_bytes(prompt.encode("utf-8", "surrogateescape"))
+    with log_path.open("w", encoding="utf-8") as log_handle, prompt_path.open("rb") as prompt_handle:
+        proc = subprocess.Popen(cmd, cwd=dir_abs, stdin=prompt_handle, stdout=log_handle, stderr=subprocess.STDOUT, start_new_session=True)
     return {"Result": "dispatched", "Client": "Codex", "Directory": dir_abs, "Pid": proc.pid, "LogPath": str(log_path)}
 
 
@@ -1717,7 +1726,9 @@ def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, A
     if not COMMIT40_RE.match(head):
         raise RuntimeError("The Fleet source commit is invalid.")
     rel = json.loads(rel_text)
-    if rel.get("Protocol") != 2 or not VERSION_RE.match(str(rel.get("Version", ""))):
+    # Protocol 3 added Windows files to the list that the Windows updater downloads. This updater takes agent_fleet.py only,
+    # so it accepts both, as Get-FleetUpdateFiles does. type() is int refuses 2.0 and true, which == and in would take.
+    if type(rel.get("Protocol")) is not int or rel["Protocol"] not in UPDATE_PROTOCOLS or not VERSION_RE.match(str(rel.get("Version", ""))):
         raise RuntimeError("The Fleet release metadata is invalid.")
     cur_tuple = tuple(int(x) for x in str(receipt.get("ReleaseVersion", "0.0.0")).split("."))
     cand_tuple = tuple(int(x) for x in rel["Version"].split("."))

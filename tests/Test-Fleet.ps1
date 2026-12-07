@@ -1768,11 +1768,18 @@ public static class FleetTestWindows {
         $niWindowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if ($env:SystemRoot -and (Test-Path -LiteralPath $niWindowsPowerShell -PathType Leaf)) { $niShells += $niWindowsPowerShell }
         foreach ($niShell in $niShells) {
-            foreach ($niCase in @(@('-NonInteractive', $true), @('-noni', $true), @('/NonInteractive', $true), @('-NoLogo', $false))) {
+            foreach ($niCase in @(@('-NonInteractive', $true), @('-noni', $true), @('/NonInteractive', $true), @("-NonInteractive`n", $true), @('-NoLogo', $false))) {
                 $niCommand = ". '$(Join-Path $runtimeRoot 'FleetJobs.ps1')'; Test-FleetNonInteractiveArguments @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)"
                 # Bypass: a Windows PowerShell 5.1 whose policy is Restricted would refuse to dot-source FleetJobs.ps1.
                 $niText = (& $niShell -NoProfile -ExecutionPolicy Bypass $niCase[0] -Command $niCommand 2>&1 | Out-String).Trim()
                 if ($niText -cne [string]$niCase[1]) { throw "P5-3: $(Split-Path -Leaf $niShell) $($niCase[0]) read as '$niText', not $($niCase[1])." }
+            }
+            # -File, also with a line break after it, ends the parameters of the shell: the -NonInteractive after the script is the script's.
+            $niScript = Join-Path $tmpRoot 'ni-file-case.ps1'
+            [IO.File]::WriteAllText($niScript, ". '$(Join-Path $runtimeRoot 'FleetJobs.ps1')'; Test-FleetNonInteractiveArguments @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)")
+            foreach ($niFileArgument in @('-File', "-File`n")) {
+                $niText = (& $niShell -NoProfile -ExecutionPolicy Bypass $niFileArgument $niScript -NonInteractive 2>&1 | Out-String).Trim()
+                if ($niText -cne 'False') { throw "P5-3: $(Split-Path -Leaf $niShell) $niFileArgument script -NonInteractive read as '$niText', not False." }
             }
         }
         Write-Output 'PASS: P5-3 -NonInteractive is read in every spelling that pwsh accepts, and -Command, -File and -EncodedCommand end its parameters.'
@@ -2205,6 +2212,20 @@ try {
             @{ Id = 'job-2'; Client = 'Claude'; Directory = (Join-Path $tmpRoot 'no-such-worktree') },
             @{ Id = 'job-3'; Client = 'OpenCode'; Directory = $workers[2] }) '' 0
         if (@(Get-FleetJobs $dwGone $olRoot $swOpenFleet '' '' ([string[]]@('job-1'))).Count -ne 1) { throw 'A skipped job with a missing directory blocked the selected job.' }
+        # A directory with a NUL blocks nothing when its job is skipped (GetFullPath refuses a NUL), and a selected job with one is
+        # refused in one line, the same line as the Unix launcher gives.
+        $dwNulDir = "$(Join-Path $tmpRoot 'nul-worktree')$([char]0)x"
+        $dwNul = New-TestLaunchManifest @(
+            @{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] },
+            @{ Id = 'job-2'; Client = 'Claude'; Directory = $dwNulDir },
+            @{ Id = 'job-3'; Client = 'OpenCode'; Directory = $dwNulDir }) '' 0
+        if (@(Get-FleetJobs $dwNul $olRoot $swOpenFleet '' '' ([string[]]@('job-1'))).Count -ne 1) { throw 'A skipped job with a NUL in its directory blocked the selected job.' }
+        foreach ($nulCase in @(@{ Ids = [string[]]@('job-2'); Id = 'job-2' }, @{ Ids = [string[]]@('job-1', 'job-3'); Id = 'job-3' }, @{ Ids = $null; Id = 'job-2' })) {
+            $nulMessage = ''
+            try { [void](Get-FleetJobs $dwNul $olRoot $swOpenFleet '' '' $nulCase.Ids) } catch { $nulMessage = $_.Exception.Message }
+            if ($nulMessage -cne "The Jobs directory for $($nulCase.Id) cannot contain a NUL character.") { throw "A selected job with a NUL in its directory gave '$nulMessage' for the selection '$($nulCase.Ids -join ',')'." }
+        }
+        Write-Output 'PASS: A NUL in a job directory blocks nothing when the job is skipped and is refused in one line when it is selected.'
         [IO.File]::WriteAllText($mfPath, ($dwManifest | ConvertTo-Json -Depth 7))
         Set-TestSelector (New-TestAnswer @{ 'job-1' = $true; 'job-2' = $false; 'job-3' = $true } $false $true)
         [void](Invoke-FleetLaunchSelection $dwManifest $lrRoot '' $true $true $testSelector)
