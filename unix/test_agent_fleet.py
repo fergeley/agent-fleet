@@ -2008,6 +2008,15 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out.count("git unavailable"), 3)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot name a branch with bytes that are not UTF-8")
+    def test_a_branch_name_that_is_not_utf8_is_shown_and_does_not_stop_the_status(self) -> None:
+        # A non-UTF-8 branch raised UnicodeDecodeError, so the whole -Status was unavailable instead of one job's name.
+        wt = str(self.worktrees[0])
+        subprocess.run([b"git", b"-C", os.fsencode(wt), b"checkout", b"-q", b"-b", b"caf\xe9"], check=True)
+        state = af.git_status(wt)
+        self.assertEqual(state["State"], "observed")
+        self.assertEqual(state["Branch"], "caf�")
+
     def test_a_status_that_cannot_be_collected_is_unavailable_in_every_view(self) -> None:
         # Diogenes F1: the README says -Status exits 2 with one line, or one failure document with --json. Only a ValueError did.
         manifest = self.manifest()

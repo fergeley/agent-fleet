@@ -1109,7 +1109,9 @@ def git_status(directory: str) -> dict[str, Any]:
         proc = subprocess.run(
             ["git", "-C", directory, "status", "--porcelain=v2", "--branch"],
             capture_output=True,
-            text=True,
+            # A branch or path name that is not UTF-8 is shown with replacement characters, not raised out of -Status.
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
         )
     except (OSError, subprocess.SubprocessError):  # as on Windows, a Git that is missing or too slow leaves the Git state unavailable
