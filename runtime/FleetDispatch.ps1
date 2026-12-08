@@ -697,7 +697,8 @@ function Invoke-FleetDispatch($Manifest, [string]$Client, [string]$Directory, [s
     Assert-FleetDirectExecutable $executable $Client
     if ($Client -ceq 'Claude') {
         # Claude reads an argument that starts with - as an option, so such a prompt would not reach the session.
-        if ($Prompt.TrimStart().StartsWith('-')) { throw 'A Claude dispatch prompt cannot start with -. Start it with a word.' }
+        # Ordinal, as Python reads it: StartsWith(string) follows culture rules, which skip a leading U+00AD or U+001C.
+        if ($Prompt.TrimStart().StartsWith('-', [StringComparison]::Ordinal)) { throw 'A Claude dispatch prompt cannot start with -. Start it with a word.' }
         $argsList = [Collections.Generic.List[string]]::new()
         $argsList.Add('--bg')
         if (-not [string]::IsNullOrWhiteSpace($Model)) {

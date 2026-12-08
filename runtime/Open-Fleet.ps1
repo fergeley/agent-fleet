@@ -58,8 +58,9 @@ if ($Pane -ne 'None') {
                 if ($null -eq $existing) { $addedEnv.Add($prop.Name) } else { $savedEnv[$prop.Name] = $existing }
                 # An empty value removes the variable on every platform and PowerShell version. SetEnvironmentVariable with ''
                 # deletes it on .NET 8 and earlier but sets it empty on .NET 9 and later, so the removal is asked for by [NullString].
+                # Length, not -ceq '': culture rules would also remove a value that holds only U+00AD or U+200B.
                 $envValue = [string]$prop.Value
-                [Environment]::SetEnvironmentVariable($prop.Name, $(if ($envValue -ceq '') { [NullString]::Value } else { $envValue }), 'Process')
+                [Environment]::SetEnvironmentVariable($prop.Name, $(if ($envValue.Length -eq 0) { [NullString]::Value } else { $envValue }), 'Process')
             }
         }
         $global:LASTEXITCODE = 0

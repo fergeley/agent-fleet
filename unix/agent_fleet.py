@@ -158,9 +158,9 @@ def parse_job_tab(job: dict[str, Any], job_id: str) -> str:
     raw = job.get("Tab")
     if raw is None:
         return "fleet"
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str) or not raw.strip(GO_SPACE):
         raise ValueError(f"The Jobs Tab field must be a non-empty string for {job_id}.")
-    tab = raw.strip()
+    tab = raw.strip(GO_SPACE)
     if not TAB_NAME_RE.match(tab):
         raise ValueError(f"The Jobs Tab name is invalid for {job_id}: {tab}")
     return tab
@@ -642,7 +642,7 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
         write(str(model.get("Title") or "Agent Fleet"))
         write("Choose what Agent Fleet starts.")
         for idx, job in enumerate(jobs, start=1):
-            tab = str(job.get("Tab") or "fleet").strip()
+            tab = str(job.get("Tab") or "fleet").strip(GO_SPACE)
             suffix = "" if tab == "fleet" else f", tab {tab}"
             write(f"  {idx}. {mark(job_checked[job['Id']])} {job['Id']} ({job['Client']}){suffix}")
         note = ollama.get("Note") or "not found"
@@ -724,7 +724,7 @@ def run_launch_selection(
             {
                 "Id": entry["Id"],
                 "Client": entry.get("Client", ""),
-                "Tab": entry["Tab"].strip() if isinstance(entry.get("Tab"), str) and entry["Tab"].strip() else "fleet",
+                "Tab": entry["Tab"].strip(GO_SPACE) if isinstance(entry.get("Tab"), str) and entry["Tab"].strip(GO_SPACE) else "fleet",
                 "Checked": entry["Id"] in current["SelectedJobs"],
             }
             for entry in configured_jobs(manifest)
@@ -843,7 +843,8 @@ def _parse_ip(text: str) -> str | None:
     return str(ip)
 
 
-# Go unicode.IsSpace. Python str.strip() also removes U+001C..U+001F, which Go keeps.
+# Go unicode.IsSpace, which is also the white space of .NET Trim, TrimStart and IsNullOrWhiteSpace. Python str.strip() also
+# removes U+001C..U+001F, which they keep, so every text that Windows trims is stripped with this set.
 GO_SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
@@ -1214,7 +1215,7 @@ def status_snapshot(manifest: dict[str, Any], install_root: Path, job_id: str = 
         # (0 and false included). A launch refuses a tab that is not a non-empty string.
         tab = entry.get("Tab")
         if isinstance(tab, str):
-            tab = tab.strip()
+            tab = tab.strip(GO_SPACE)
         rows.append(
             {
                 "Id": jid,
@@ -1653,8 +1654,8 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
         raise ValueError(f"The dispatch directory is unavailable: {dir_abs}")
     exe = ensure_absolute_path(str(manifest.get(client, "")), client)
     if client == "Claude":
-        # The prompt is the last argument, so Claude would read a leading - as an option. Windows refuses it the same way.
-        if prompt.lstrip().startswith("-"):
+        # The prompt is the last argument, so Claude would read a leading - as an option. Windows refuses it the same way, after the same trim.
+        if prompt.lstrip(GO_SPACE).startswith("-"):
             raise ValueError("A Claude dispatch prompt cannot start with -. Start it with a word.")
         cmd = [exe, "--bg"]
         if model:

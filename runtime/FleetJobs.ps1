@@ -1219,6 +1219,14 @@ function Get-FleetChosenLaunchSelection($Manifest, [string]$ChoiceJson) {
     $selection
 }
 
+# The text of a job in the selector, as the Unix prompt writes it: the tab shows unless it is exactly "fleet". Ordinal, because
+# -cne follows culture rules, which ignore control and format characters such as U+00AD, and Python compares exactly.
+function Get-FleetLaunchSelectorJobText($Job) {
+    $text = "$($Job.Id) ($($Job.Client))"
+    if (-not [string]::Equals([string]$Job.Tab, 'fleet', [StringComparison]::Ordinal)) { $text += ", tab $($Job.Tab)" }
+    $text
+}
+
 # The launch selector window. Returns $null when the person cancels.
 function Show-FleetLaunchSelector($Model) {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -1247,9 +1255,7 @@ function Show-FleetLaunchSelector($Model) {
         $jobsPanel = [Windows.Forms.FlowLayoutPanel]@{ FlowDirection = 'TopDown'; WrapContents = $false; AutoSize = $true; AutoSizeMode = $grow; Dock = 'Fill' }
         $jobBoxes = [Collections.Generic.List[Windows.Forms.CheckBox]]::new()
         foreach ($job in $Model.Jobs) {
-            $text = "$($job.Id) ($($job.Client))"
-            if ($job.Tab -cne 'fleet') { $text += ", tab $($job.Tab)" }
-            $box = [Windows.Forms.CheckBox]@{ Text = $text; AutoSize = $true; Checked = [bool]$job.Checked; Tag = $job.Id }
+            $box = [Windows.Forms.CheckBox]@{ Text = (Get-FleetLaunchSelectorJobText $job); AutoSize = $true; Checked = [bool]$job.Checked; Tag = $job.Id }
             $jobsPanel.Controls.Add($box)
             $jobBoxes.Add($box)
         }
@@ -1413,7 +1419,8 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
                 $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
                 # An empty value removes the variable. .NET 8 and earlier (Windows PowerShell 5.1, pwsh 7.0 to 7.4) delete it for '',
                 # but .NET 9 and later (pwsh 7.5 and later) set it to an empty string. [NullString]::Value deletes it on all of them.
-                $setValue = if ($plan.Env[$name] -ceq '') { [NullString]::Value } else { $plan.Env[$name] }
+                # Only a value with no characters removes it: -ceq '' follows culture rules, so it would also remove a value of U+00AD or U+200B.
+                $setValue = if ($plan.Env[$name].Length -eq 0) { [NullString]::Value } else { $plan.Env[$name] }
                 [Environment]::SetEnvironmentVariable($name, $setValue, 'Process')
             }
             # ShellExecute without redirection: the server gets its own hidden console, holds none of the handles of this

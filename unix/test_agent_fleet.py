@@ -260,6 +260,24 @@ class AgentFleetUnixTests(unittest.TestCase):
         self.assertIn("profile: work", watch_out)
         self.assertIn("job-1", watch_out)
 
+    def test_a_claude_prompt_is_trimmed_by_the_white_space_of_windows_before_the_dash_check(self) -> None:
+        # Pass 21: lstrip() removed U+001C to U+001F, so "<U+001C>-p" was refused here. Windows TrimStart keeps it, and the
+        # prompt then starts with a character that is not a dash, so Claude reads no option.
+        m = self.base_manifest()
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.return_value = mock.Mock(returncode=0, stdout="bg-1\n", stderr="")
+            for prompt in (chr(0x1C) + "-p fix it", chr(0x1F) + "--help", chr(0xAD) + "-p fix it"):
+                with self.subTest(prompt=ascii(prompt)):
+                    res = af.dispatch_task(m, self.root / "install", "Claude", str(self.wt2), prompt)
+                    self.assertEqual(res["Result"], "dispatched")
+                    self.assertEqual(mock_run.call_args.args[0][-1], prompt)
+            mock_run.reset_mock()
+            for prompt in (chr(0xA0) + "-p fix it", chr(0x3000) + chr(0x2003) + "--help"):
+                with self.subTest(prompt=ascii(prompt)):
+                    with self.assertRaisesRegex(ValueError, "cannot start with -"):
+                        af.dispatch_task(m, self.root / "install", "Claude", str(self.wt2), prompt)
+            mock_run.assert_not_called()
+
     CODEX_PROMPTS = ("--help", "review", "resume", 'say "hi"\nsecond line', "-m other", "r\u00e9sum\u00e9 \u2713")
 
     def test_a_codex_dispatch_sends_the_prompt_on_standard_input_and_never_in_the_arguments(self) -> None:
@@ -644,6 +662,38 @@ class LaunchSelectorTests(unittest.TestCase):
             with self.subTest(blank=hex(ord(blank[0]))):
                 with self.assertRaisesRegex(ValueError, "non-empty keys"):
                     af.parse_job_env({"Env": {blank: "x"}}, "job-1")
+
+    def test_go_space_is_the_white_space_of_net_trim(self) -> None:
+        # Pass 21: every text that Windows trims is stripped with GO_SPACE here, so the set must stay Python's white space less
+        # U+001C to U+001F, which .NET Trim, Char.IsWhiteSpace and Go keep.
+        python_space = {c for c in map(chr, range(0x110000)) if c.isspace()}
+        self.assertEqual(set(af.GO_SPACE), python_space - set(map(chr, range(0x1C, 0x20))))
+
+    def test_a_job_tab_is_trimmed_by_the_white_space_of_windows(self) -> None:
+        # Pass 21: strip() removed U+001C to U+001F, so a tab of them was blank here, and "<U+001C>fleet" was the tab fleet,
+        # where Windows keeps them and refuses the name.
+        for tab in (chr(0x1C), chr(0x1C) + "fleet", "fleet" + chr(0x1F), " " + chr(0x1D) + " "):
+            with self.subTest(tab=ascii(tab)):
+                with self.assertRaisesRegex(ValueError, "Tab name is invalid"):
+                    af.parse_job_tab({"Tab": tab}, "job-1")
+        for blank in (" ", chr(0xA0), chr(0x3000)):
+            with self.subTest(blank=hex(ord(blank))):
+                with self.assertRaisesRegex(ValueError, "non-empty string"):
+                    af.parse_job_tab({"Tab": blank}, "job-1")
+        self.assertEqual(af.parse_job_tab({"Tab": chr(0xA0) + " agy " + chr(0x3000)}, "job-1"), "agy")
+
+    def test_the_selector_shows_a_tab_trimmed_by_the_white_space_of_windows(self) -> None:
+        # Pass 21: the model and the prompt stripped U+001C to U+001F, which the Windows model and window keep.
+        manifest = self.manifest()
+        manifest["Jobs"][1]["Tab"] = chr(0x1C)
+        manifest["Jobs"][2]["Tab"] = chr(0x1C) + "agy" + chr(0xA0)
+        seen: list = []
+        af.run_launch_selection(manifest, self.install, interactive=True, selector=lambda model: seen.append(model) or None)
+        self.assertEqual([j["Tab"] for j in seen[0]["Jobs"]], ["fleet", chr(0x1C), chr(0x1C) + "agy"])
+        _, shown = self.prompt(["q"], seen[0])
+        lines = shown.split(chr(10))  # not splitlines(): it also breaks a line at U+001C
+        self.assertIn("  2. [x] job-2 (Claude), tab " + chr(0x1C), lines)
+        self.assertIn("  3. [x] job-3 (Antigravity), tab " + chr(0x1C) + "agy", lines)
 
     # prompt_launch_selection
 
@@ -2063,6 +2113,15 @@ class LaunchSelectorTests(unittest.TestCase):
         manifest["Jobs"][2].pop("Tab", None)
         tabs = [row["Configured"]["Tab"] for row in af.status_snapshot(manifest, self.install)["Jobs"]]
         self.assertEqual(tabs, [0, False, "fleet"])
+
+    def test_the_status_keeps_a_tab_that_only_bare_strip_would_empty(self) -> None:
+        # Pass 21: strip() removed U+001C, so the status showed fleet for a tab that Windows shows as it is.
+        manifest = self.manifest()
+        manifest["Jobs"][0]["Tab"] = chr(0x1C)
+        manifest["Jobs"][1]["Tab"] = chr(0x1D) + "agy" + chr(0xA0)
+        manifest["Jobs"][2]["Tab"] = chr(0xA0) + chr(0x3000)
+        tabs = [row["Configured"]["Tab"] for row in af.status_snapshot(manifest, self.install)["Jobs"]]
+        self.assertEqual(tabs, [chr(0x1C), chr(0x1D) + "agy", "fleet"])
 
     def test_a_status_that_cannot_be_collected_is_unavailable_in_every_view(self) -> None:
         # Diogenes F1: the README says -Status exits 2 with one line, or one failure document with --json. Only a ValueError did.

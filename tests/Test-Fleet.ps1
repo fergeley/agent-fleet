@@ -304,7 +304,10 @@ static class StubWindow {
     # exits, a variable that the pane shell had keeps its value and the added names are gone, not empty. Each variable is read as
     # one value: the process environment is never printed.
     $d1Ctx = [ordered]@{} + $ctx
-    $d1Ctx.NativeEnv = @{ STUB_KEEP = ''; STUB_NEW = ''; STUB_ADDED = 'added' }
+    # Pass 21: STUB_ADDED holds one zero width space (U+200B). -ceq '' follows culture rules, which ignore it, so Open-Fleet.ps1
+    # removed a value like that as if it were empty, where the Unix launcher sets it.
+    $d1Zw = [string][char]0x200B
+    $d1Ctx.NativeEnv = @{ STUB_KEEP = ''; STUB_NEW = ''; STUB_ADDED = $d1Zw }
     [IO.File]::WriteAllText($contextPath, ($d1Ctx | ConvertTo-Json -Depth 6))
     $d1After = Join-Path $tmpRoot 'pane-after.ps1'
     [IO.File]::WriteAllText($d1After, @'
@@ -323,8 +326,8 @@ foreach ($name in 'STUB_KEEP', 'STUB_NEW', 'STUB_ADDED') {
         $d1Lines = @(& $pwshExe -NoLogo -NoProfile -File $d1After -OpenFleet (Join-Path $installRoot 'Open-Fleet.ps1') -Directory $workers[0] -Context $contextPath -Root $installRoot)
         if ($LASTEXITCODE -ne 0) { throw 'D-1: the pane with an empty Env value failed.' }
         $d1Run = Wait-TestStubRun $stubExe
-        if ($null -ne $d1Run.StubKeep -or $null -ne $d1Run.StubNew -or $d1Run.StubAdded -cne 'added') {
-            throw "D-1: the client saw STUB_KEEP '$($d1Run.StubKeep)', STUB_NEW '$($d1Run.StubNew)' and STUB_ADDED '$($d1Run.StubAdded)', not unset, unset and added."
+        if ($null -ne $d1Run.StubKeep -or $null -ne $d1Run.StubNew -or -not [string]::Equals([string]$d1Run.StubAdded, $d1Zw, [StringComparison]::Ordinal)) {
+            throw "D-1: the client saw STUB_KEEP '$($d1Run.StubKeep)', STUB_NEW '$($d1Run.StubNew)' and STUB_ADDED of $([string]$d1Run.StubAdded.Length) characters, not unset, unset and one zero width space."
         }
         $d1Shell = (@($d1Lines | Where-Object { $_ -match '^STUB_' }) -join ' ')
         if ($d1Shell -cne 'STUB_KEEP=set:from the shell STUB_NEW=unset STUB_ADDED=unset') { throw "D-1: after the client exited the pane shell holds: $d1Shell" }
@@ -1804,12 +1807,14 @@ public static class FleetTestWindows {
         $oldStubProbe = [Environment]::GetEnvironmentVariable('STUB_PROBE', 'Process')
         [Environment]::SetEnvironmentVariable('STUB_PROBE', 'from the shell', 'Process')
         try {
-            foreach ($probeCase in @(@{ Env = $null; Expected = 'set:from the shell' }, @{ Env = ''; Expected = 'unset' })) {
+            # Pass 21: one zero width space is a value, not an empty one: -ceq '' follows culture rules, which ignore it.
+            $probeZw = [string][char]0x200B
+            foreach ($probeCase in @(@{ Env = $null; Expected = 'set:from the shell' }, @{ Env = ''; Expected = 'unset' }, @{ Env = $probeZw; Expected = "set:$probeZw" })) {
                 $probeManifest = New-TestLaunchManifest $olJobs $stubExe (Get-TestFreePort)
                 if ($null -ne $probeCase.Env) { $probeManifest.OllamaEnv.STUB_PROBE = $probeCase.Env }
                 $probeResult = Start-FleetOllamaServer $probeManifest 15000
                 $probeSeen = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $stubExe) 'serve-env.txt'))
-                if ($probeResult.State -cne 'started' -or $probeSeen -cne $probeCase.Expected) {
+                if ($probeResult.State -cne 'started' -or -not [string]::Equals($probeSeen, $probeCase.Expected, [StringComparison]::Ordinal)) {
                     throw "P7-2: OllamaEnv STUB_PROBE '$($probeCase.Env)' gave '$probeSeen', not '$($probeCase.Expected)': $($probeResult | ConvertTo-Json -Compress)"
                 }
                 Stop-TestServeRuns $stubExe
@@ -2683,6 +2688,50 @@ function Start-FleetOllamaServer(`$Manifest) {
             $tabModel = New-FleetLaunchSelectorModel $tabManifest $tabSelection 'work'
             if ($tabModel.Title -cne 'Agent Fleet (work)' -or (@($tabModel.Jobs | ForEach-Object Tab) -join ',') -cne 'agy,fleet' -or (New-FleetLaunchSelectorModel $tabManifest $tabSelection '').Title -cne 'Agent Fleet') {
                 throw "The model has the wrong title or tab: $($tabModel | ConvertTo-Json -Compress -Depth 4)"
+            }
+        }
+        Test-Parity 'A31 the selector shows a tab unless it is exactly fleet, compared ordinal' {
+            $shy = [string][char]0xAD
+            foreach ($jobTextCase in @(
+                @('fleet', 'job-1 (Codex)'), @('agy', 'job-1 (Codex), tab agy'),
+                # Pass 21: -cne followed culture rules, which ignore U+00AD, U+200B and U+001C, so these tabs showed as fleet.
+                @("fle${shy}et", "job-1 (Codex), tab fle${shy}et"), @("fleet$([char]0x200B)", "job-1 (Codex), tab fleet$([char]0x200B)"),
+                @("$([char]0x1C)fleet", "job-1 (Codex), tab $([char]0x1C)fleet"))) {
+                $jobText = Get-FleetLaunchSelectorJobText ([pscustomobject]@{ Id = 'job-1'; Client = 'Codex'; Tab = $jobTextCase[0] })
+                if (-not [string]::Equals($jobText, $jobTextCase[1], [StringComparison]::Ordinal)) { throw "The selector text of the tab '$($jobTextCase[0])' was '$jobText'." }
+            }
+            # The model keeps the characters that .NET Trim keeps, as the Unix model does with GO_SPACE.
+            $fsManifest = New-TestLaunchManifest @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0]; Tab = "$([char]0x1C)agy$([char]0xA0)" }) $stubExe $lrPort
+            $fsModel = New-FleetLaunchSelectorModel $fsManifest (Get-FleetLaunchSelection $fsManifest $null) ''
+            if (-not [string]::Equals([string]$fsModel.Jobs[0].Tab, "$([char]0x1C)agy", [StringComparison]::Ordinal)) { throw "The model tab was '$($fsModel.Jobs[0].Tab)'." }
+        }
+        Test-Parity 'A32 a Claude dispatch prompt is trimmed, then read for a dash by ordinal rules' {
+            $dashManifest = New-TestLaunchManifest $olJobs $stubExe $lrPort
+            # Pass 21: StartsWith('-') followed culture rules, which skip a leading U+00AD or U+001C, so these prompts were refused here
+            # and accepted by the Unix launcher. Python lstrip(GO_SPACE) keeps both, so the prompt does not start with a dash.
+            foreach ($dashPrompt in @("$([char]0xAD)-p fix", "$([char]0x1C)-p fix", "$([char]0x200B)--help", 'fix -p', 'fix tests')) {
+                $dashRes = Invoke-FleetDispatch -Manifest $dashManifest -Client Claude -Directory $workers[1] -Prompt $dashPrompt -InstallRoot $installRoot
+                if ($dashRes.Result -cne 'dispatched') { throw "A prompt that does not start with a dash was not dispatched: $($dashPrompt.Length) characters." }
+            }
+            # White space is trimmed first, with the set of Char.IsWhiteSpace, as in Python.
+            foreach ($dashPrompt in @('-p fix', '  --help', "$([char]0xA0)-p fix", "$([char]0x3000)$([char]0x2003)--help", "`t-x")) {
+                $dashMessage = ''
+                try { [void](Invoke-FleetDispatch -Manifest $dashManifest -Client Claude -Directory $workers[1] -Prompt $dashPrompt -InstallRoot $installRoot) } catch { $dashMessage = $_.Exception.Message }
+                if (-not [string]::Equals($dashMessage, 'A Claude dispatch prompt cannot start with -. Start it with a word.', [StringComparison]::Ordinal)) { throw "A prompt that starts with a dash gave '$dashMessage'." }
+            }
+        }
+        Test-Parity 'A33 two jobs share a worktree only when their directories are the same text, ignoring case' {
+            $sameOpenFleet = Join-Path $runtimeRoot 'Open-Fleet.ps1'
+            # Pass 21: -ieq followed culture rules, which ignore U+200B and U+00AD, so a folder with one in its name was the same worktree.
+            foreach ($sameCase in @(
+                @{ Other = "$($workers[0])$([char]0x200B)"; Same = $false }, @{ Other = "$($workers[0])$([char]0xAD)"; Same = $false },
+                @{ Other = $workers[0].ToUpperInvariant(); Same = $true }, @{ Other = $workers[0].ToLowerInvariant(); Same = $true })) {
+                $sameJobs = @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] }, @{ Id = 'job-2'; Client = 'Claude'; Directory = $sameCase.Other })
+                $sameManifest = New-TestLaunchManifest $sameJobs '' 0
+                $sameMessage = ''
+                try { [void](Get-FleetJobs $sameManifest $olRoot $sameOpenFleet '' '' ([string[]]@('job-1'))) } catch { $sameMessage = $_.Exception.Message }
+                $isSame = $sameMessage -cmatch '^Jobs job-1 and job-2 use the same worktree: '
+                if ($isSame -ne $sameCase.Same -or (-not $sameCase.Same -and $sameMessage)) { throw "Directory '$($sameCase.Other)' gave '$sameMessage', expected same worktree: $($sameCase.Same)." }
             }
         }
         Test-Parity 'A22 an invalid OllamaEnv makes the ollama box unavailable with the OllamaEnv note' {

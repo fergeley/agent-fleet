@@ -338,12 +338,14 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
             if ($entry.Directory -isnot [string] -or $entry.Directory.Contains([char]0) -or -not [IO.Path]::IsPathFullyQualified($entry.Directory)) { continue }
             $normalized[$entry.Id] = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($entry.Directory))
         }
+        # OrdinalIgnoreCase, as a Windows volume ignores case: -ieq follows culture rules and would also join two directories
+        # that differ by a control or format character such as U+200B, which are different folders.
         for ($first = 0; $first -lt $entries.Count; $first++) {
             for ($second = $first + 1; $second -lt $entries.Count; $second++) {
                 $one = $entries[$first].Id
                 $other = $entries[$second].Id
                 if ($one -cin $SelectedIds -and $other -cin $SelectedIds) { continue }
-                if ($normalized.ContainsKey($one) -and $normalized.ContainsKey($other) -and $normalized[$one] -ieq $normalized[$other]) {
+                if ($normalized.ContainsKey($one) -and $normalized.ContainsKey($other) -and [string]::Equals($normalized[$one], $normalized[$other], [StringComparison]::OrdinalIgnoreCase)) {
                     throw "Jobs $one and $other use the same worktree: $($normalized[$one])"
                 }
             }
