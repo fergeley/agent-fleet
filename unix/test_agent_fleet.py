@@ -2525,6 +2525,21 @@ class LaunchSelectorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "The Fleet installation receipt is invalid."):
                 af.run_self_update(install, {"UpdateRepo": "owner/repo"})
 
+    def test_update_json_that_is_not_an_object_is_one_line(self) -> None:
+        # A list or a string has no .get, so the update ended in an AttributeError traceback.
+        install = Path(tempfile.mkdtemp(dir=self.root))
+        (install / "installation.json").write_text(json.dumps({"ReleaseVersion": "1.0.0"}), encoding="utf-8")
+        for text in ("[]", '"sha"', "1", "null"):
+            with self.subTest(text=text):
+                with mock.patch.object(af, "fetch_text", return_value=text):
+                    with self.assertRaisesRegex(RuntimeError, "The Fleet source commit is invalid."):
+                        af.run_self_update(install, {"UpdateRepo": "owner/repo"})
+                with self.assertRaisesRegex(RuntimeError, "The Fleet release metadata is invalid."):
+                    self.run_update(text)
+        (install / "installation.json").write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "The Fleet installation receipt is invalid."):
+            af.run_self_update(install, {"UpdateRepo": "owner/repo"})
+
     # parity batch: tmux sessions
 
     def test_a_session_that_only_open_tab_created_holds_no_job(self) -> None:

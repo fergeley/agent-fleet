@@ -1751,12 +1751,16 @@ def fetch_text(url: str, accept: str = "application/vnd.github+json") -> str:
         return data.decode("utf-8")
 
 
-def update_json(text: str, invalid: str) -> Any:
-    """json.loads, with the one-line error `invalid` for JSON that is nested too deeply, which raises RecursionError."""
+def update_json(text: str, invalid: str) -> dict[str, Any]:
+    """json.loads of a JSON object, with the one-line error `invalid` for JSON that is nested too deeply (RecursionError)
+    or that is not an object (a list or a string has no .get, so it ended in a traceback)."""
     try:
-        return json.loads(text)
+        value = json.loads(text)
     except RecursionError:
         raise RuntimeError(invalid) from None
+    if not isinstance(value, dict):
+        raise RuntimeError(invalid)
+    return value
 
 
 def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, Any]:

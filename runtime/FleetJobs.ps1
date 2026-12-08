@@ -1373,6 +1373,12 @@ function Get-FleetOllamaState($Manifest, [bool]$Selected) {
     [pscustomobject]$result
 }
 
+# The one call that starts ollama serve. A test replaces it, because Windows answers a file that is not a program,
+# started through the shell, with a dialog on the desktop.
+function Start-FleetServeProcess([Diagnostics.ProcessStartInfo]$StartInfo) {
+    [Diagnostics.Process]::Start($StartInfo)
+}
+
 # Starts ollama serve without a window when nothing listens on its address yet, then waits a few seconds for it to
 # listen, and up to $SettleMilliseconds more to see that it stays up. It never throws and never stops a server: the
 # result says what happened.
@@ -1415,7 +1421,7 @@ function Start-FleetOllamaServer($Manifest, [int]$ReadyTimeoutMilliseconds = 500
             $startInfo.UseShellExecute = $true
             $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
             $startInfo.WorkingDirectory = [IO.Path]::GetDirectoryName($plan.Executable.Path)
-            $process = [Diagnostics.Process]::Start($startInfo)
+            $process = Start-FleetServeProcess $startInfo
         } finally {
             # [NullString]::Value removes a variable that was not set; a plain $null would set it to an empty string.
             foreach ($entry in $saved.GetEnumerator()) {

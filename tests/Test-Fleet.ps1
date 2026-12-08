@@ -2020,12 +2020,13 @@ public static class FleetTestWindows {
         if ($lateResult.State -cne 'started' -or $lateResult.Listening -or $lateResult.Message -cne (Get-TestMessage 'O8' @{ addr = "127.0.0.1:$takenPort"; seconds = 1 })) {
             throw "A17: a server that never listened was not started with O8: $($lateResult | ConvertTo-Json -Compress)"
         }
-        # A19: an exception after the executable was found keeps the executable. A file that is not a program cannot be started.
-        $badOllama = Join-Path $tmpRoot 'not-a-program\ollama.exe'
-        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $badOllama))
-        [IO.File]::WriteAllText($badOllama, 'not a program')
-        $throwResult = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $badOllama (Get-TestFreePort)) 1000
-        if ($throwResult.State -cne 'unavailable' -or $throwResult.Executable -cne $badOllama -or -not $throwResult.Message.StartsWith((Get-TestMessage 'O9' @{ error = '' }))) {
+        # A19: an exception after the executable was found keeps the executable. The start is replaced by one that throws:
+        # Windows answers a file that is not a program, started through the shell, with a dialog on the desktop.
+        $serveReal = (Get-Command Start-FleetServeProcess -CommandType Function).ScriptBlock
+        Set-Item -Path Function:Start-FleetServeProcess -Value { throw 'not a program' }
+        try { $throwResult = Start-FleetOllamaServer (New-TestLaunchManifest $olJobs $stubExe (Get-TestFreePort)) 1000 }
+        finally { Set-Item -Path Function:Start-FleetServeProcess -Value $serveReal }
+        if ($throwResult.State -cne 'unavailable' -or $throwResult.Executable -cne $stubExe -or $throwResult.Message -cne (Get-TestMessage 'O9' @{ error = 'not a program' })) {
             throw "A19: an exception while starting was not unavailable with O9 and the executable: $($throwResult | ConvertTo-Json -Compress)"
         }
         Write-Output 'PASS: A plan with a problem is unavailable with its host, ollama.exe in a folder with brackets starts, and an address that another program holds is already-running.'
