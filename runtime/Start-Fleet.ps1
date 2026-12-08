@@ -111,6 +111,8 @@ $fullLaunch = -not $selectConflicts
 $notice = $null
 $noticeExitCode = 1
 $rollbackHint = $true
+# The message of an update that the daily check made after a launch that stopped with an error.
+$updatedNotice = ''
 $launchChoice = $null
 try {
     . (Join-Path $installRoot 'FleetUpdate.ps1')
@@ -300,8 +302,15 @@ try {
         if (-not ($PrintPlan -or $ResetPending -or $Arrange -or $NoUpdate)) {
             try {
                 $result = Invoke-FleetUpdate $installRoot
-                if ($result.Result -eq 'error' -and -not $Quiet) { Write-Warning $result.Message }
-                elseif ($result.Result -eq 'updated' -and -not $Quiet) { Write-Host $result.Message }
+                if ($result.Result -eq 'updated') {
+                    # -Rollback would now select the runtime that ran this launch, so a failed launch asks for another
+                    # launch on the new runtime instead.
+                    $rollbackHint = $false
+                    if ($launchError) { $updatedNotice = "$($result.Message) Run agent-fleet again to use it." }
+                    if (-not $Quiet) { Write-Host $(if ($updatedNotice) { $updatedNotice } else { $result.Message }) }
+                } elseif (($result.Result -eq 'error' -or $result.Result -eq 'deferred') -and -not $Quiet) {
+                    Write-Warning $result.Message
+                }
             } catch {
                 if (-not $Quiet) { Write-Warning 'The automatic Fleet update check could not finish.' }
             }
@@ -315,7 +324,8 @@ try {
 } catch {
     if (-not $Quiet) { throw }
     $notice = "Agent Fleet could not start: $($_.Exception.Message)"
-    if ($rollbackHint) { $notice += "`n`nIf an update damaged this version, run agent-fleet -Rollback." }
+    if ($updatedNotice) { $notice += "`n`n$updatedNotice" }
+    elseif ($rollbackHint) { $notice += "`n`nIf an update damaged this version, run agent-fleet -Rollback." }
 }
 if ($notice) {
     $shell = New-Object -ComObject WScript.Shell

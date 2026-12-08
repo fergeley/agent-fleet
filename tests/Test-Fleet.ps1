@@ -274,6 +274,21 @@ static class StubWindow {
         try { [void](Get-FleetJobs $paneManifest $paneCase.Root $paneCase.OpenFleet) } catch { $paneMessage = $_.Exception.Message }
         if ($paneMessage -notmatch '^A Windows Terminal argument cannot contain a (semicolon|double quote)') { throw "The launch plan accepted a $($paneCase.Name) that Windows Terminal cannot take: '$paneMessage'" }
     }
+    # The whole launch, in both layouts: the refusal comes before any launch context or pending marker is written.
+    foreach ($paneLayout in @('JobWindows', 'SingleWindow')) {
+        $paneRoot = Join-Path $tmpRoot "pane-refused-$paneLayout"
+        $paneState = Join-Path $paneRoot 'state'
+        [void][IO.Directory]::CreateDirectory($paneState)
+        $paneManifest = [ordered]@{} + $manifestWin
+        $paneManifest.JobsLayout = $paneLayout
+        $paneManifest.PowerShell = 'C:\Program Files\Power;Shell\pwsh.exe'
+        $paneMessage = ''
+        try { [void](Invoke-FleetJobBatch $paneManifest '' $false $false $paneState (Get-FleetLaunchLockHash $paneRoot) $paneRoot) } catch { $paneMessage = $_.Exception.Message }
+        $paneLeft = @(Get-ChildItem -LiteralPath $paneState -File -Force | ForEach-Object Name)
+        if ($paneMessage -notmatch '^A Windows Terminal argument cannot contain a semicolon' -or $paneLeft.Count -ne 0) {
+            throw "A $paneLayout launch with a PowerShell path that Windows Terminal cannot take was not refused before it wrote state: '$paneMessage'; left: $($paneLeft -join ', ')"
+        }
+    }
     Write-Output 'PASS: SingleWindow default, JobWindows PrintPlan, per-job Args/Env, GIT_* and semicolon directory rejection.'
 
     # 2. Open-Fleet pane execution with custom Args/Env and 1-arg array splat fallback.
@@ -886,8 +901,15 @@ fi
     $profileState = Join-Path $profileRoot 'profiles\work\state'
     [void][IO.Directory]::CreateDirectory($profileState)
     [IO.File]::WriteAllText((Join-Path $profileState 'job-job-1.pending.json'), (@{ Id = 'job-1' } | ConvertTo-Json))
+    # Without its manifest, -ResetPending -Profile work cannot run, so the message names the file instead.
     $profileUpdate = Invoke-FleetUpdate $profileRoot -Force
     if ($profileUpdate.Result -cne 'deferred') { throw "A pending launch of a profile did not hold back the update: $($profileUpdate | ConvertTo-Json -Compress)" }
+    if (-not $profileUpdate.Message.Contains("delete $(Join-Path $profileState 'job-job-1.pending.json')")) { throw "The deferred update of a profile without a manifest does not name the file: $($profileUpdate.Message)" }
+    [IO.File]::WriteAllText((Join-Path $profileRoot 'profiles\work\manifest.json'), '{}')
+    $profileUpdate = Invoke-FleetUpdate $profileRoot -Force
+    if ($profileUpdate.Result -cne 'deferred' -or -not $profileUpdate.Message.Contains('agent-fleet -Job job-1 -ResetPending -Profile work')) {
+        throw "The deferred update does not name the command that clears it: $($profileUpdate.Message)"
+    }
 
     $dueRoot = New-TestUpdateInstall 'defer-due-install'
     $dueState = Join-Path $dueRoot 'state'
@@ -910,6 +932,78 @@ fi
     $dueAfter = Invoke-FleetUpdate $dueRoot
     if ($dueUpdated.Result -cne 'updated' -or $dueAfter.Result -cne 'not-due') { throw "The daily check after a deferral did not count: $($dueUpdated.Result), then $($dueAfter.Result)." }
     Write-Output 'PASS: An update waits for pending launches of every profile, and a deferred check is not the daily check.'
+
+    # 5b4. What Start-Fleet tells the user after its daily check. The installation runs a stub Fleet.ps1 at 2.1.0. Its
+    # FleetUpdate.ps1 is the real one with the mocked API of section 5 appended, so that the check finds 2.2.0 without a network.
+    function New-TestStartInstall([string]$Name, [string]$FleetScript, [string]$UpdateRepo = 'fergeley/agent-fleet') {
+        $root = Join-Path $tmpRoot $Name
+        $package = Join-Path $tmpRoot "pkg-$Name"
+        [void][IO.Directory]::CreateDirectory($root)
+        [void][IO.Directory]::CreateDirectory($package)
+        [IO.File]::WriteAllText((Join-Path $root 'manifest.json'), (@{ UpdateRepo = $UpdateRepo } | ConvertTo-Json))
+        foreach ($file in Get-FleetUpdateFiles 3) { Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $package $file) -Force }
+        [IO.File]::WriteAllText((Join-Path $package 'Fleet.ps1'), $FleetScript)
+        $hashes = [ordered]@{}; foreach ($f in Get-FleetUpdateFiles 3) { $hashes[$f] = Get-FleetReleaseHash (Join-Path $package $f) }
+        Write-FleetUpdateJson (Join-Path $package 'release.json') @{ Protocol = 3; Version = '2.1.0'; Files = $hashes }
+        $pointer = Publish-FleetGeneration $root $package (Read-FleetRelease (Join-Path $package 'release.json'))
+        Write-FleetUpdateJson (Join-Path $root 'installation.json') @{
+            InstallRoot = $root; UpdateProtocol = 3; ReleaseVersion = '2.1.0'
+            RuntimeDirectory = $pointer; SourceCommit = ''; AutoUpdateEnabled = $true; InstalledAtUtc = [DateTime]::UtcNow.ToString('o')
+        }
+        Copy-Item -LiteralPath (Join-Path $runtimeRoot 'Start-Fleet.ps1') -Destination (Join-Path $root 'Start-Fleet.ps1') -Force
+        $mock = @(
+            'function Invoke-FleetPublicGitHubApi([string]$Endpoint, [string]$Accept, [Diagnostics.Stopwatch]$Clock) {',
+            ("    `$package = '" + $pkg2 + "'"),
+            '    if ($Endpoint -eq ''repos/fergeley/agent-fleet/commits/main'') { return (@{ sha = (''c'' * 40) } | ConvertTo-Json) }',
+            '    if ($Endpoint -like ''repos/fergeley/agent-fleet/contents/release.json?*'') { return Get-Content -LiteralPath (Join-Path $package ''release.json'') -Raw }',
+            '    return Get-Content -LiteralPath (Join-Path $package ([IO.Path]::GetFileName(($Endpoint -split ''\?'')[0]))) -Raw',
+            '}') -join "`r`n"
+        [IO.File]::WriteAllText((Join-Path $root 'FleetUpdate.ps1'), ([IO.File]::ReadAllText((Join-Path $runtimeRoot 'FleetUpdate.ps1')) + "`r`n" + $mock + "`r`n"))
+        $root
+    }
+    # Runs Start-Fleet -Quiet with the popup recorded instead of shown, as the quiet-popup script of the selector tests does, but
+    # with the daily check on.
+    $quietUpdateScript = Join-Path $tmpRoot 'quiet-update-popup.ps1'
+    [IO.File]::WriteAllLines($quietUpdateScript, @(
+        'param([string]$StartCommand, [string]$Record)',
+        '$global:PopupRecord = $Record',
+        'function New-Object {',
+        '    param([string]$ComObject)',
+        '    $popup = [pscustomobject]@{}',
+        '    $popup | Add-Member -MemberType ScriptMethod -Name Popup -Value { param($Text) [IO.File]::WriteAllText($global:PopupRecord, [string]$Text); 0 }',
+        '    $popup',
+        '}',
+        '& $StartCommand -Quiet',
+        'exit $LASTEXITCODE'))
+    $throwingFleet = "throw 'The test launch failed.'`n"
+    foreach ($quietCase in @(
+        @{ Name = 'quiet-updated'; Repo = 'fergeley/agent-fleet'; Updated = $true },
+        @{ Name = 'quiet-not-updated'; Repo = 'not a repository'; Updated = $false })) {
+        $quietRoot = New-TestStartInstall $quietCase.Name $throwingFleet $quietCase.Repo
+        $quietRecord = Join-Path $tmpRoot "$($quietCase.Name).popup.txt"
+        $null | & $pwshExe -NoLogo -NoProfile -NonInteractive -File $quietUpdateScript (Join-Path $quietRoot 'Start-Fleet.ps1') $quietRecord 2>&1 | Out-Null
+        $quietCode = $LASTEXITCODE
+        $quietNotice = if (Test-Path -LiteralPath $quietRecord) { [IO.File]::ReadAllText($quietRecord) } else { '' }
+        $quietVersion = (Get-Content -LiteralPath (Join-Path $quietRoot 'installation.json') -Raw | ConvertFrom-Json).ReleaseVersion
+        if ($quietCode -ne 1 -or -not $quietNotice.StartsWith('Agent Fleet could not start: The test launch failed.', [StringComparison]::Ordinal)) {
+            throw "A quiet launch that failed did not show its error ($($quietCase.Name)): exit $quietCode, '$quietNotice'"
+        }
+        if ($quietCase.Updated) {
+            # -Rollback would now select the runtime that just failed, so the notice asks for another launch instead.
+            if ($quietVersion -cne '2.2.0' -or $quietNotice.Contains('-Rollback') -or -not $quietNotice.Contains('Fleet updated to 2.2.0. Run agent-fleet again to use it.')) {
+                throw "A quiet launch that failed and then updated gave the wrong advice (version $quietVersion): '$quietNotice'"
+            }
+        } elseif ($quietVersion -cne '2.1.0' -or -not $quietNotice.Contains('If an update damaged this version, run agent-fleet -Rollback.')) {
+            throw "A quiet launch that failed without an update lost its rollback advice (version $quietVersion): '$quietNotice'"
+        }
+    }
+    # A launch that is not quiet says why the update waits, and how to clear the launch that holds it.
+    $deferRoot = New-TestStartInstall 'defer-warning' "exit 0`n"
+    [void][IO.Directory]::CreateDirectory((Join-Path $deferRoot 'state'))
+    [IO.File]::WriteAllText((Join-Path $deferRoot 'state\job-job-1.pending.json'), (@{ Id = 'job-1' } | ConvertTo-Json))
+    $deferOut = ($null | & $pwshExe -NoLogo -NoProfile -File (Join-Path $deferRoot 'Start-Fleet.ps1') 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or -not $deferOut.Contains('agent-fleet -Job job-1 -ResetPending')) { throw "A deferred update was not reported: exit $LASTEXITCODE, $deferOut" }
+    Write-Output 'PASS: After a failed quiet launch the notice advises a rollback only when no update ran, and a deferred update is reported.'
 
     # 5c. The Fleet error gate notifies only with a receipt.
     $gateRoot = Join-Path $tmpRoot 'gate-install'
@@ -1186,15 +1280,48 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
         $oldRefused = $oldSaid.Contains('This PowerShell session loaded an older Agent Fleet. Open a new PowerShell window, then run agent-fleet again.')
         if ($oldRefused -ne $oldCase.Refused) { throw "A session with a FleetWindow type $($oldCase.Name) was refused=$oldRefused, expected $($oldCase.Refused): $oldSaid" }
     }
-    # The public surface of FleetWindow.cs at this ApiLevel. A session that loaded an older type lacks what changed, so a change
-    # of this list raises FleetWindow.ApiLevel and the level in Import-FleetWindowType, and then records the new list here.
-    $windowSurface = [string[]]@([FleetWindow].GetMethods([Reflection.BindingFlags]'Public, Static') | ForEach-Object {
-        $_.ReturnType.ToString() + ' ' + $_.Name + '(' + (@($_.GetParameters() | ForEach-Object { $_.ParameterType.ToString() }) -join ',') + ')'
-    })
+    # The public surface of FleetWindow.cs at this ApiLevel: the methods of FleetWindow and the properties of FleetWindowObservation,
+    # which the runtime reads. A session that loaded an older type lacks what changed, so a change of this list raises
+    # FleetWindow.ApiLevel and the level in Import-FleetWindowType, and then records the new list here.
+    $windowSurface = [string[]]@(
+        @([FleetWindow].GetMethods([Reflection.BindingFlags]'Public, Static') | ForEach-Object {
+            'FleetWindow ' + $_.ReturnType.ToString() + ' ' + $_.Name + '(' + (@($_.GetParameters() | ForEach-Object { $_.ParameterType.ToString() }) -join ',') + ')'
+        }) +
+        @([FleetWindowObservation].GetProperties([Reflection.BindingFlags]'Public, Instance') | ForEach-Object {
+            'FleetWindowObservation ' + $_.PropertyType.ToString() + ' ' + $_.Name
+        }))
     [Array]::Sort($windowSurface, [StringComparer]::Ordinal)
-    $windowSurfaceHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($windowSurface -join "`n"))))
-    if ($apiLevel -ne 2 -or $windowSurfaceHash -cne '7FED0E5A0E2921CF5B86B9E8AC0DA556A573E9CFF5A6CDE7C0B9A49A6AC47E3C') {
-        throw "FleetWindow.cs changed its public methods at ApiLevel ${apiLevel}: raise the level and record the new list. Hash $windowSurfaceHash of: $($windowSurface -join '; ')"
+    $recordedSurface = [string[]]@(
+        'FleetWindow FleetWindowObservation[] Observe(System.String,System.String)',
+        'FleetWindow FleetWindowObservation[] Observe(System.String,System.String,System.String)',
+        'FleetWindow System.Boolean Exists(System.Int64)',
+        'FleetWindow System.Boolean Fill(System.Int64,System.String,System.Int32[])',
+        'FleetWindow System.Boolean Focus(System.Int64)',
+        'FleetWindow System.Boolean HasProperty(System.Int64,System.String)',
+        'FleetWindow System.Boolean IsResponsive(System.Int64)',
+        'FleetWindow System.Boolean Place(System.Int64,System.String,System.Int32,System.Int32,System.Int32,System.Int32)',
+        'FleetWindow System.Boolean Register(System.Int64,System.String)',
+        'FleetWindow System.Collections.Generic.Dictionary`2[System.String,System.String] GetSignInEnvironment()',
+        'FleetWindow System.Int32[] GetCurrentWorkArea()',
+        'FleetWindow System.Int32[] TileBounds(System.Int32[],System.Int32,System.Int32)',
+        'FleetWindow System.Int64[] Find(System.String)',
+        'FleetWindow System.Int64[] FindByTitle()',
+        'FleetWindow System.Int64[] FindJobTitles(System.String)',
+        'FleetWindow System.Int64[] FindTitle(System.String)',
+        'FleetWindow System.Int64[] FindTitlePrefix(System.String)',
+        'FleetWindow System.Void ExpandReferences(System.Collections.Generic.Dictionary`2[System.String,System.String])',
+        'FleetWindowObservation System.Boolean Minimized',
+        'FleetWindowObservation System.Boolean PropertyMatch',
+        'FleetWindowObservation System.Boolean TitleMatch',
+        'FleetWindowObservation System.Boolean Visible',
+        'FleetWindowObservation System.Boolean WindowPropertyMatch',
+        'FleetWindowObservation System.Int32 Pid',
+        'FleetWindowObservation System.Int64 Handle',
+        'FleetWindowObservation System.Nullable`1[System.Boolean] Cloaked',
+        'FleetWindowObservation System.String CloakQuery',
+        'FleetWindowObservation System.String ProcessStartUtc')
+    if ($apiLevel -ne 2 -or ($windowSurface -join "`n") -cne ($recordedSurface -join "`n")) {
+        throw "FleetWindow.cs changed its public surface at ApiLevel ${apiLevel}: raise the level and record the new list. Now: $($windowSurface -join '; ')"
     }
     # A reference expands whatever the order of the block. A single pass in block order left %C% in A here.
     $expandBlock = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1338,12 +1465,26 @@ public static class FleetTestWindows {
     [void][IO.Directory]::CreateDirectory($updateProfileState)
     [IO.File]::WriteAllText((Join-Path $updateState 'job-job-1.pending.json'), (@{ Id = 'job-1'; BootId = "earlier-$currentBoot" } | ConvertTo-Json))
     [IO.File]::WriteAllText((Join-Path $updateProfileState 'job-job-1.pending.json'), (@{ Id = 'job-1'; BootId = "earlier-$currentBoot" } | ConvertTo-Json))
-    if ($currentBoot -cne 'unknown' -and (Test-FleetLivePendingLaunch $updateRoot)) { throw 'A pending launch of an earlier boot held back the update.' }
+    if ($currentBoot -cne 'unknown' -and @(Get-FleetLivePendingLaunch $updateRoot).Count -ne 0) { throw 'A pending launch of an earlier boot held back the update.' }
     [IO.File]::WriteAllText((Join-Path $updateProfileState 'job-job-2.pending.json'), (@{ Id = 'job-2' } | ConvertTo-Json))
-    if (-not (Test-FleetLivePendingLaunch $updateRoot)) { throw 'A pending launch of a profile without a boot record did not hold back the update.' }
+    $livePending = @(Get-FleetLivePendingLaunch $updateRoot)
+    if ($livePending.Count -ne 1 -or $livePending[0].Profile -cne 'work' -or $livePending[0].JobId -cne 'job-2') {
+        throw "A pending launch of a profile without a boot record did not hold back the update: $($livePending | ConvertTo-Json -Compress)"
+    }
     Remove-Item -LiteralPath (Join-Path $updateProfileState 'job-job-2.pending.json')
     [IO.File]::WriteAllText((Join-Path $updateState 'job-job-2.pending.json'), (@{ Id = 'job-2' } | ConvertTo-Json))
-    if (-not (Test-FleetLivePendingLaunch $updateRoot)) { throw 'A pending launch without a boot record did not hold back the update.' }
+    $livePending = @(Get-FleetLivePendingLaunch $updateRoot)
+    if ($livePending.Count -ne 1 -or $livePending[0].Profile -cne '' -or $livePending[0].JobId -cne 'job-2') {
+        throw "A pending launch without a boot record did not hold back the update: $($livePending | ConvertTo-Json -Compress)"
+    }
+    # The message of a deferred update names the command that clears each launch, and the file when no command can.
+    $deferredMessage = Format-FleetDeferredUpdateMessage @(
+        [pscustomobject]@{ Profile = ''; JobId = 'job-2'; Path = 'C:\i\state\job-job-2.pending.json'; Resettable = $true },
+        [pscustomobject]@{ Profile = 'work'; JobId = 'job-1'; Path = 'C:\i\profiles\work\state\job-job-1.pending.json'; Resettable = $true },
+        [pscustomobject]@{ Profile = 'gone'; JobId = 'job-1'; Path = 'C:\i\profiles\gone\state\job-job-1.pending.json'; Resettable = $false })
+    $expectedDeferred = 'Fleet update waits for pending launches to finish. When no window or client of a launch is still running, clear it: ' +
+        'agent-fleet -Job job-2 -ResetPending; agent-fleet -Job job-1 -ResetPending -Profile work; delete C:\i\profiles\gone\state\job-job-1.pending.json.'
+    if ($deferredMessage -cne $expectedDeferred) { throw "The deferred update message is wrong: $deferredMessage" }
     Write-Output 'PASS: Terminal arguments and sign-in environment, command-line quoting, FleetWindow call shapes, placement, earlier-boot markers, and recovery text.'
 
     # Remove-FleetWorktree guards: main repo, configured job, CWD, dirty tree, unmerged commit.

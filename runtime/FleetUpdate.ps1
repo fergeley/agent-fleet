@@ -336,29 +336,52 @@ function Get-FleetUpdateSource([string]$InstallRoot) {
     [pscustomobject]@{ Repo = $repo; Transport = $transport; PathPrefix = '' }
 }
 
-# True when a pending launch of the installation or of one of its profiles can still be running. Every profile runs the
-# runtime that an update replaces. A marker that records another known boot comes from before a restart, which ended its
-# window, so it does not hold back an update. A marker without a boot record, or one that cannot be read, still does.
-function Test-FleetLivePendingLaunch([string]$InstallRoot) {
+# The pending launches of the installation and of its profiles that can still be running. Every profile runs the runtime
+# that an update replaces. A marker that records another known boot comes from before a restart, which ended its window,
+# so it does not hold back an update. A marker without a boot record, or one that cannot be read, still does.
+# Each profile has its own launch lock, so a launch of another profile can write its marker just after this check. The
+# check of every profile narrows that window; it does not close it.
+function Get-FleetLivePendingLaunch([string]$InstallRoot) {
     $currentBoot = try {
         [string](Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name BootId -ErrorAction Stop)
     } catch { '' }
-    $stateDirectories = [Collections.Generic.List[string]]::new()
-    $stateDirectories.Add((Join-Path $InstallRoot 'state'))
+    $stateDirectories = [Collections.Generic.List[object]]::new()
+    $stateDirectories.Add([pscustomobject]@{ Profile = ''; Root = $InstallRoot })
     $profiles = Join-Path $InstallRoot 'profiles'
     if (Test-Path -LiteralPath $profiles -PathType Container) {
         foreach ($profileDirectory in @(Get-ChildItem -LiteralPath $profiles -Directory -Force -ErrorAction Stop)) {
-            $stateDirectories.Add((Join-Path $profileDirectory.FullName 'state'))
+            $stateDirectories.Add([pscustomobject]@{ Profile = $profileDirectory.Name; Root = $profileDirectory.FullName })
         }
     }
+    $live = [Collections.Generic.List[object]]::new()
     foreach ($stateDirectory in $stateDirectories) {
-        if (-not (Test-Path -LiteralPath $stateDirectory -PathType Container)) { continue }
-        foreach ($file in @(Get-ChildItem -LiteralPath $stateDirectory -Filter 'job-*.pending.json' -File -Force -ErrorAction Stop)) {
+        $statePath = Join-Path $stateDirectory.Root 'state'
+        if (-not (Test-Path -LiteralPath $statePath -PathType Container)) { continue }
+        # -ResetPending reads the manifest of its profile first, so it cannot clear a launch of a profile whose manifest is gone.
+        $resettable = (Test-Path -LiteralPath (Join-Path $stateDirectory.Root 'manifest.json') -PathType Leaf) -and
+            (-not $stateDirectory.Profile -or $stateDirectory.Profile -cmatch '^[a-z][a-z0-9-]{0,31}\z')
+        foreach ($file in @(Get-ChildItem -LiteralPath $statePath -Filter 'job-*.pending.json' -File -Force -ErrorAction Stop)) {
             $bootId = try { [string]([IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -ErrorAction Stop).BootId } catch { '' }
-            if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) { return $true }
+            if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) {
+                $jobId = if ($file.Name -cmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.pending\.json\z') { $Matches.id } else { '' }
+                $live.Add([pscustomobject]@{ Profile = $stateDirectory.Profile; JobId = $jobId; Path = $file.FullName; Resettable = ($resettable -and [bool]$jobId) })
+            }
         }
     }
-    $false
+    $live.ToArray()
+}
+
+# The message of a deferred update: for each pending launch, the command that clears it, or its file when no command can.
+function Format-FleetDeferredUpdateMessage([object[]]$Pending) {
+    $steps = foreach ($launch in $Pending) {
+        if ($launch.Resettable) {
+            $profileArgument = if ($launch.Profile) { " -Profile $($launch.Profile)" } else { '' }
+            "agent-fleet -Job $($launch.JobId) -ResetPending$profileArgument"
+        } else {
+            "delete $($launch.Path)"
+        }
+    }
+    'Fleet update waits for pending launches to finish. When no window or client of a launch is still running, clear it: ' + ($steps -join '; ') + '.'
 }
 
 function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
@@ -422,9 +445,10 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
             $status.Result = 'current'
             $status.Message = 'Fleet is current; no newer compatible release is available.'
         } else {
-            if (Test-FleetLivePendingLaunch $InstallRoot) {
+            $pending = @(Get-FleetLivePendingLaunch $InstallRoot)
+            if ($pending.Count -gt 0) {
                 $status.Result = 'deferred'
-                $status.Message = 'Fleet update waits for pending launches to finish.'
+                $status.Message = Format-FleetDeferredUpdateMessage $pending
                 $status.LastAttemptUtc = $previousAttempt
                 return [pscustomobject]$status
             }
