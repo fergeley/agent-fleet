@@ -212,6 +212,79 @@ function Get-FleetStatusBinding($File, [string]$LockHash, [string]$InstallRoot, 
     }
 }
 
+function Get-FleetStatusLiveClient($Row) {
+    if (-not $Row.Instance -or -not (Test-FleetProperty $Row.Instance 'Client')) { return $null }
+    $window = if (Test-FleetProperty $Row.Instance 'Window') { $Row.Instance.Window } else { $null }
+    $state = if ($window -and (Test-FleetProperty $window 'State')) { [string]$window.State } else { '' }
+    if ($state -cnotin @('observed', 'pending-candidate')) { return $null }
+    [string]$Row.Instance.Client
+}
+
+function Get-FleetStatusClientLabel($Row) {
+    $configured = [string]$Row.Configured.Client
+    $live = Get-FleetStatusLiveClient $Row
+    if ($live -and $live -cne $configured) { return "$configured (live: $live)" }
+    $configured
+}
+
+function Get-FleetStatusDriftHint($Jobs) {
+    $ids = [Collections.Generic.List[string]]::new()
+    foreach ($row in @($Jobs)) {
+        $live = Get-FleetStatusLiveClient $row
+        if ($live -and $live -cne $row.Configured.Client) { $ids.Add([string]$row.Id) }
+    }
+    if ($ids.Count -eq 0) { return $null }
+    "Configured and live clients differ for $($ids -join ', '). Close the affected Fleet window(s), then relaunch to apply the manifest."
+}
+
+function Format-FleetStatusText($Snapshot) {
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add("Fleet status: $($Snapshot.Result)")
+    foreach ($row in @($Snapshot.Jobs)) {
+        $tabName = if ((Test-FleetProperty $row.Configured 'Tab') -and $row.Configured.Tab) { "$($row.Configured.Tab) / " } else { '' }
+        $git = if ($row.Git -and $row.Git.State -eq 'observed') {
+            $dirtyText = if ($row.Git.DirtyCount -gt 0) { ", $($row.Git.DirtyCount) dirty" } else { ', clean' }
+            "git $($row.Git.Branch)$dirtyText"
+        } else {
+            'git unavailable'
+        }
+        $win = if ($row.Instance) { $row.Instance.Window.State } elseif ($row.Pending) { "pending ($($row.Pending.Window.State))" } else { 'absent' }
+        $client = Get-FleetStatusClientLabel $row
+        $lines.Add("- $tabName$($row.Id) [$client] window: $win | $git | $($row.Configured.Directory)")
+    }
+    $driftHint = Get-FleetStatusDriftHint @($Snapshot.Jobs)
+    if ($driftHint) { $lines.Add($driftHint) }
+    if ($Snapshot.ProviderSessions -and $Snapshot.ProviderSessions.Claude -and $Snapshot.ProviderSessions.Claude.State -eq 'observed') {
+        $lines.Add("Claude sessions: $(@($Snapshot.ProviderSessions.Claude.Sessions).Count)")
+    }
+    $lines
+}
+
+function Format-FleetStatusWatchText($Snapshot, [string]$ProfileName) {
+    $lines = [Collections.Generic.List[string]]::new()
+    $profileTag = if ($ProfileName) { " [profile: $ProfileName]" } else { '' }
+    $lines.Add("Agent Fleet status$profileTag | $($Snapshot.Result) | $([DateTime]::Now.ToString('HH:mm:ss'))")
+    $lines.Add(('{0,-10} {1,-10} {2,-28} {3,-10} {4,-24} {5,-10}' -f 'TAB', 'JOB', 'CLIENT', 'WINDOW', 'BRANCH', 'DIRTY'))
+    foreach ($row in @($Snapshot.Jobs)) {
+        $tabName = if ((Test-FleetProperty $row.Configured 'Tab') -and $row.Configured.Tab) { [string]$row.Configured.Tab } else { 'fleet' }
+        $win = if ($row.Instance) { $row.Instance.Window.State } elseif ($row.Pending) { "pending" } else { 'absent' }
+        $branch = if ($row.Git -and $row.Git.State -eq 'observed' -and $row.Git.Branch) { [string]$row.Git.Branch } else { '-' }
+        if ($branch.Length -gt 23) { $branch = $branch.Substring(0, 20) + '...' }
+        $dirty = if ($row.Git -and $row.Git.State -eq 'observed') {
+            $ab = if ($null -ne $row.Git.Ahead -and $null -ne $row.Git.Behind) { " +$($row.Git.Ahead)/-$($row.Git.Behind)" } else { '' }
+            "$($row.Git.DirtyCount)$ab"
+        } else { '-' }
+        $client = Get-FleetStatusClientLabel $row
+        $lines.Add(('{0,-10} {1,-10} {2,-28} {3,-10} {4,-24} {5,-10}' -f $tabName, $row.Id, $client, $win, $branch, $dirty))
+    }
+    $driftHint = Get-FleetStatusDriftHint @($Snapshot.Jobs)
+    if ($driftHint) { $lines.Add($driftHint) }
+    if ($Snapshot.ProviderSessions -and $Snapshot.ProviderSessions.Claude -and $Snapshot.ProviderSessions.Claude.State -eq 'observed') {
+        $lines.Add("Claude sessions: $(@($Snapshot.ProviderSessions.Claude.Sessions).Count)")
+    }
+    $lines -join [Environment]::NewLine
+}
+
 function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [string]$JobId = '', [string]$Profile = '') {
     $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
     $state = Get-FleetStateDirectory $InstallRoot $Profile

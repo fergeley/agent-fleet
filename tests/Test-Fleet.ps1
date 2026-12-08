@@ -189,6 +189,84 @@ class Program {
         throw 'Get-FleetLifecycleStatus did not capture Git dirty state and Claude sessions.'
     }
 
+    # 3b. Status names a live client only while its recorded window is still observed.
+    $driftRoot = Join-Path $tmpRoot 'install-drift'
+    $driftState = Join-Path $driftRoot 'state'
+    [void][IO.Directory]::CreateDirectory($driftState)
+    foreach ($file in Get-FleetUpdateFiles 3) {
+        Copy-Item -LiteralPath (Join-Path $runtimeRoot $file) -Destination (Join-Path $driftRoot $file) -Force
+    }
+    $driftManifest = [ordered]@{} + $manifest
+    $driftManifest.Jobs = @(
+        @{ Id = 'job-1'; Client = 'Claude'; Directory = $workers[0] },
+        @{ Id = 'job-2'; Client = 'Codex'; Directory = $workers[1] }
+    )
+    [IO.File]::WriteAllText((Join-Path $driftRoot 'manifest.json'), ($driftManifest | ConvertTo-Json -Depth 7))
+    $driftHash = Get-FleetLaunchLockHash $driftRoot
+    $driftNonce = [Guid]::NewGuid().ToString('n')
+    $driftContext = [ordered]@{} + $ctx
+    $driftContext.InstallationTag = $driftHash
+    $driftContext.Nonce = $driftNonce
+    $driftContext.WindowName = "AgentFleetJob-$driftHash-job-1-$driftNonce"
+    $driftContext.Title = "Agent Fleet Job [job-1] | Codex | $driftHash/$driftNonce"
+    $driftContextPath = Join-Path $driftState "launch-context-$driftNonce.json"
+    [IO.File]::WriteAllText($driftContextPath, ($driftContext | ConvertTo-Json -Depth 6))
+    $driftInstance = [ordered]@{
+        Id = 'job-1'; Client = 'Codex'; Directory = $workers[0]; GitDirectory = $gitDir; ObservedHead = $head0
+        NativeExecutable = $stubExe; InstallationTag = $driftHash
+        Property = (Get-FleetJobProperty $driftHash 'job-1')
+        InstanceProperty = "AgentFleet.$driftHash.Instance.$driftNonce"
+        WindowName = $driftContext.WindowName; Title = $driftContext.Title; TitleMode = 'Console'
+        ContextPath = $driftContextPath
+    }
+    [IO.File]::WriteAllText((Get-FleetJobStatePath $driftState 'job-1' 'instance'), ($driftInstance | ConvertTo-Json))
+    $driftOut = (& $pwshExe -NoLogo -NoProfile -File (Join-Path $driftRoot 'Fleet.ps1') -Status -InstallRoot $driftRoot 2>&1) | Out-String
+    if ($LASTEXITCODE -ne 0 -or $driftOut -match '\(live:' -or $driftOut -match 'Configured and live clients differ') {
+        throw "Status named a live client although the recorded window is absent: $driftOut"
+    }
+    $driftManifest.Jobs[0].Client = 'Codex'
+    [IO.File]::WriteAllText((Join-Path $driftRoot 'manifest.json'), ($driftManifest | ConvertTo-Json -Depth 7))
+    $sameOut = (& $pwshExe -NoLogo -NoProfile -File (Join-Path $driftRoot 'Fleet.ps1') -Status -InstallRoot $driftRoot 2>&1) | Out-String
+    if ($LASTEXITCODE -ne 0 -or $sameOut -match '\(live:' -or $sameOut -match 'Configured and live clients differ') {
+        throw "Status named a live client although the manifest matches: $sameOut"
+    }
+
+    $observedRow = [pscustomobject]@{
+        Id = 'job-1'
+        Configured = [pscustomobject]@{ Client = 'Claude'; Tab = 'fleet'; Directory = $workers[0] }
+        Instance = [pscustomobject]@{ Client = 'Codex'; Window = [pscustomobject]@{ State = 'observed' } }
+        Pending = $null
+        Git = [pscustomobject]@{ State = 'observed'; Branch = 'main'; DirtyCount = 0; Ahead = 0; Behind = 0 }
+    }
+    $absentRow = [pscustomobject]@{
+        Id = 'job-1'
+        Configured = [pscustomobject]@{ Client = 'Claude'; Tab = 'fleet'; Directory = $workers[0] }
+        Instance = [pscustomobject]@{ Client = 'Codex'; Window = [pscustomobject]@{ State = 'absent' } }
+        Pending = $null
+        Git = [pscustomobject]@{ State = 'observed'; Branch = 'main'; DirtyCount = 0; Ahead = 0; Behind = 0 }
+    }
+    if ((Get-FleetStatusClientLabel $observedRow) -cne 'Claude (live: Codex)') { throw 'The live client label is wrong.' }
+    if ((Get-FleetStatusClientLabel $absentRow) -cne 'Claude') { throw 'A closed window was reported as live.' }
+    if ((Get-FleetStatusDriftHint @($observedRow)) -notmatch 'job-1.*relaunch') { throw 'The drift hint is wrong.' }
+    if ($null -ne (Get-FleetStatusDriftHint @($absentRow))) { throw 'A closed window produced a drift hint.' }
+    $observedText = (Format-FleetStatusText ([pscustomobject]@{ Result = 'observed'; Jobs = @($observedRow); ProviderSessions = $null })) -join "`n"
+    if ($observedText -notmatch 'job-1 \[Claude \(live: Codex\)\]' -or $observedText -notmatch 'Configured and live clients differ for job-1') {
+        throw "The status text did not name the live client: $observedText"
+    }
+    $absentText = (Format-FleetStatusText ([pscustomobject]@{ Result = 'observed'; Jobs = @($absentRow); ProviderSessions = $null })) -join "`n"
+    if ($absentText -match '\(live:' -or $absentText -match 'Configured and live clients differ') {
+        throw "The status text named a live client for a closed window: $absentText"
+    }
+    $watchText = Format-FleetStatusWatchText ([pscustomobject]@{ Result = 'observed'; Jobs = @($observedRow); ProviderSessions = $null }) ''
+    if ($watchText -notmatch 'Claude \(live: Codex\)' -or $watchText -notmatch 'Configured and live clients differ for job-1') {
+        throw "The watch status did not name the live client: $watchText"
+    }
+    $watchAbsent = Format-FleetStatusWatchText ([pscustomobject]@{ Result = 'observed'; Jobs = @($absentRow); ProviderSessions = $null }) ''
+    if ($watchAbsent -match '\(live:' -or $watchAbsent -match 'Configured and live clients differ') {
+        throw "The watch status named a live client for a closed window: $watchAbsent"
+    }
+    Write-Output 'PASS: Status names a live client only while its window is observed.'
+
     $wt5 = Join-Path $tmpRoot 'wt-new-5'
     $wtUnlocked = Join-Path $tmpRoot 'wt-new-unlocked'
     $hooks = Join-Path $tmpRoot 'checkout-hooks'
