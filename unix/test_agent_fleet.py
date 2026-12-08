@@ -1695,6 +1695,27 @@ class LaunchSelectorTests(unittest.TestCase):
                     self.assertEqual((code, out, err), (1, "", message + "\n"))
         self.assertFalse((self.work / "new-worktree").exists())
 
+    def test_a_refusal_or_a_failed_tool_outside_the_manifest_is_one_line_too(self) -> None:
+        # Pass 13 sweep: no tmux on PATH, --rollback with no backup, --init over a manifest and a tmux failure of
+        # --open-tab ended in a Python traceback.
+        manifest_path = self.write_manifest(self.manifest())
+        base = ["--manifest", str(manifest_path), "--install-root", str(self.install)]
+        with mock.patch.object(af.shutil, "which", return_value=None):
+            for extra in ((), ("--job", "job-1")):
+                with self.subTest(no_tmux=extra):
+                    code, out, err = self.run_main([*base, *extra])
+                    self.assertEqual((code, err), (1, "Agent Fleet on macOS/Linux requires tmux on PATH.\n"))
+        code, _, err = self.run_main([*base, "--rollback"])
+        self.assertEqual((code, err), (1, "No previous Unix Agent Fleet runtime is available for rollback.\n"))
+        code, _, err = self.run_main([*base, "--init", "--worktree", str(self.worktrees[0])])
+        self.assertEqual((code, err), (1, f"The manifest already exists: {manifest_path}\n"))
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["tmux", "new-session"])):
+            code, _, err = self.run_main([*base, "--open-tab", "--client", "Claude"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(err.splitlines()), 1, err)
+        self.assertNotIn("Traceback", err)
+
     def test_a_manifest_of_the_wrong_shape_is_one_line_in_every_mode_that_uses_it(self) -> None:
         # The JSON is valid, but a field is not what the mode needs: dispatch, queue and the worktree commands said so in a traceback.
         shapes = {
@@ -1928,8 +1949,10 @@ class LaunchSelectorTests(unittest.TestCase):
         with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
                 mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(af, "start_ollama_server", return_value=started) as start:
-            with self.assertRaises(subprocess.CalledProcessError):
-                self.run_main(self.main_args(manifest))
+            code, _, err = self.run_main(self.main_args(manifest))
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(len(err.splitlines()), 1, err)
         start.assert_called_once()
         # a launch that fails after it called before_attach does not start the service twice
         def late_failure(*args: object, **kwargs: object) -> int:
@@ -1938,8 +1961,8 @@ class LaunchSelectorTests(unittest.TestCase):
 
         with mock.patch.object(af, "launch_tmux", side_effect=late_failure), \
                 mock.patch.object(af, "start_ollama_server", return_value=started) as start:
-            with self.assertRaises(subprocess.CalledProcessError):
-                self.run_main(self.main_args(manifest))
+            code, _, err = self.run_main(self.main_args(manifest))
+        self.assertEqual((code, len(err.splitlines())), (1, 1), err)
         start.assert_called_once()
 
     def test_a_choice_that_cannot_be_saved_is_one_line_and_starts_nothing(self) -> None:

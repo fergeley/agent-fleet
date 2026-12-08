@@ -2291,6 +2291,16 @@ def run_status(args: argparse.Namespace, manifest: dict[str, Any], install_root:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # A refusal or a failed tool call is one line, not a Python traceback: these are the error types that Fleet raises
+    # for a user fault or for a tool that failed (tmux, git, the file system). A programming error keeps its traceback.
+    try:
+        return run_main(argv)
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(str(exc) or type(exc).__name__, file=sys.stderr)
+        return 1
+
+
+def run_main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.select:
         conflicts = [
