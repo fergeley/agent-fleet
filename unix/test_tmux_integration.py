@@ -206,6 +206,33 @@ class RealTmuxTests(unittest.TestCase):
         self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-3"])
         self.assertEqual(self.window_panes(session), [1, 1])
 
+    def test_a_job_that_shares_a_directory_with_another_job_is_refused_before_tmux_runs(self) -> None:
+        # Pass 14: --job job-2 was added to a session that held job-1, in the same directory, so two agents shared a worktree.
+        manifest = self.manifest("SingleWindow", "Claude", "Claude", "Claude")
+        session = self.name("single")
+        self.assertEqual(self.launch(manifest, job_id="job-1")[0], 0)
+        self.assertEqual(af.tmux_session_jobs(session), ["job-1"])
+        # the manifest changes while the session runs, and job-2 now shares the directory of job-1
+        manifest["Jobs"][1]["Directory"] = manifest["Jobs"][0]["Directory"]
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        for extra in (("--job", "job-2"), ("--job", "job-1")):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = af.main(["--manifest", str(path), "--install-root", str(self.install), *extra])
+            self.assertEqual((code, out.getvalue()), (1, ""), extra)
+            self.assertEqual(err.getvalue(), f"Jobs job-1 and job-2 use the same worktree: {self.worktrees[0]}\n", extra)
+            self.assertEqual((self.pane_count(session), af.tmux_session_jobs(session)), (1, ["job-1"]), extra)
+        # as in a launch with a selection, two jobs that the launch skips share no directory either
+        with self.assertRaisesRegex(ValueError, "use the same worktree"):
+            self.launch(manifest, job_id="job-3")
+        # and with no session running, the same manifest opens nothing
+        self.tmux("kill-server")
+        for job in ("job-1", "job-2"):
+            with self.assertRaisesRegex(ValueError, "use the same worktree"):
+                self.launch(manifest, job_id=job)
+        self.assertEqual(self.session_names(), [])
+
     def test_the_missing_jobs_of_a_selection_open_in_one_new_window_for_each_tab(self) -> None:
         session = self.name("single")
         shapes = {

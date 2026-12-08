@@ -266,6 +266,11 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
     if job_id and len(definitions) != 1:
         raise ValueError(f"The Jobs ID is not configured: {job_id}")
 
+    # As on Windows, where -Job plans every job: a job that a launch adds to a running session must not share a directory
+    # with a job that the session already holds, and the record of the session lists IDs only. So the one job is checked
+    # against all the others, as a launch selection is against the jobs that it skips, by text, with the limit of that check.
+    if job_id:
+        assert_distinct_directories(raw_jobs, [job_id])
     if job_ids is not None:
         assert_distinct_directories(raw_jobs, job_ids)
     seen_git_dirs: set[str] = set()
@@ -1100,12 +1105,15 @@ def git_status(directory: str) -> dict[str, Any]:
     empty = {"State": "unavailable", "Branch": None, "Head": None, "DirtyCount": None, "Ahead": None, "Behind": None}
     if not directory or not os.path.isdir(directory):
         return empty
-    proc = subprocess.run(
-        ["git", "-C", directory, "status", "--porcelain=v2", "--branch"],
-        capture_output=True,
-        text=True,
-        timeout=3,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", directory, "status", "--porcelain=v2", "--branch"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):  # as on Windows, a Git that is missing or too slow leaves the Git state unavailable
+        return empty
     if proc.returncode != 0:
         return empty
     branch = None
@@ -2098,6 +2106,19 @@ def format_launch_problem(launch: dict[str, Any] | None) -> list[str]:
     return [f"Launch preferences: {problem}"] if problem else []
 
 
+def status_text(value: Any) -> str:
+    """A configured value as the status shows it: '-' when there is none, else its text, whatever type the manifest gave it."""
+    return "-" if value is None or value == "" else str(value)
+
+
+def format_status_row(row: dict[str, Any]) -> str:
+    """The line of one job in the plain status."""
+    git = row["Git"]
+    git_txt = f"{status_text(git['Branch'])} ({git['DirtyCount']} dirty)" if git["State"] == "observed" else "unavailable"
+    configured = row["Configured"]
+    return f"{status_text(configured.get('Tab', 'fleet'))} / {status_text(row['Id'])}: {status_text(configured.get('Client'))} | tmux {row['Session']['State']} | git {git_txt}"
+
+
 def format_status_watch(snap: dict[str, Any]) -> str:
     prof = f" [profile: {snap['Profile']}]" if snap.get("Profile") else ""
     lines = [
@@ -2106,11 +2127,13 @@ def format_status_watch(snap: dict[str, Any]) -> str:
     ]
     for row in snap["Jobs"]:
         git = row["Git"]
-        branch = git.get("Branch") or "-" if git.get("State") == "observed" else "-"
+        observed = git.get("State") == "observed"
+        branch = status_text(git.get("Branch")) if observed else "-"
         if len(branch) > 23:
             branch = branch[:20] + "..."
-        dirty = f"{git.get('DirtyCount', '-')}" if git.get("State") == "observed" else "-"
-        lines.append(f"{row['Configured'].get('Tab', 'fleet'):<10} {row['Id']:<10} {row['Configured']['Client']:<12} {row['Session']['State']:<10} {branch:<24} {dirty}")
+        dirty = status_text(git.get("DirtyCount")) if observed else "-"
+        configured = row["Configured"]
+        lines.append(f"{status_text(configured.get('Tab', 'fleet')):<10} {status_text(row['Id']):<10} {status_text(configured.get('Client')):<12} {row['Session']['State']:<10} {branch:<24} {dirty}")
     cs = snap.get("ProviderSessions", {}).get("Claude", {})
     if cs.get("State") == "observed":
         lines.append(f"Claude sessions: {len(cs.get('Sessions', []))}")
@@ -2144,7 +2167,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--repository", default="")
-    p.add_argument("--base-ref", default="main")
+    p.add_argument("--base-ref", default=None)
     p.add_argument("--branch", default="")
     p.add_argument("--lock", action="store_true")
     p.add_argument("--dispatch", action="store_true")
@@ -2171,7 +2194,7 @@ def full_launch(manifest: dict[str, Any], install_root: Path, profile: str = "",
         print(str(exc), file=sys.stderr)
         return 1
     except RuntimeError as exc:
-        if not force_select:
+        if not force_select or isinstance(exc, BUG_ERRORS):
             raise
         print(str(exc), file=sys.stderr)
         return 2
@@ -2267,22 +2290,23 @@ def report_status_unavailable(message: str, install_root: Path, started: str, as
 def run_status(args: argparse.Namespace, manifest: dict[str, Any], install_root: Path, profile: str) -> int:
     if args.watch:
         count = 0
-        while True:
-            count += 1
-            snap = status_snapshot(manifest, install_root, job_id=args.job, profile=profile)
-            print(format_status_watch(snap))
-            if args.max_iterations > 0 and count >= args.max_iterations:
-                break
-            time.sleep(max(1, min(60, args.interval)))
+        try:
+            while True:
+                count += 1
+                snap = status_snapshot(manifest, install_root, job_id=args.job, profile=profile)
+                print(format_status_watch(snap))
+                if args.max_iterations > 0 and count >= args.max_iterations:
+                    break
+                time.sleep(max(1, min(60, args.interval)))
+        except KeyboardInterrupt:
+            pass  # Ctrl-C ends the watch, as Q does on Windows. Every view that was printed observed the status, so the code is 0.
         return 0
     snap = status_snapshot(manifest, install_root, job_id=args.job, profile=profile)
     if args.json:
         print(json.dumps(snap, indent=2))
     else:
         for row in snap["Jobs"]:
-            git = row["Git"]
-            git_txt = f"{git['Branch']} ({git['DirtyCount']} dirty)" if git["State"] == "observed" else "unavailable"
-            print(f"{row['Configured'].get('Tab', 'fleet')} / {row['Id']}: {row['Configured']['Client']} | tmux {row['Session']['State']} | git {git_txt}")
+            print(format_status_row(row))
         print(format_launch_line(snap["Launch"]))
         for line in format_launch_problem(snap["Launch"]):
             print(line)
@@ -2290,12 +2314,20 @@ def run_status(args: argparse.Namespace, manifest: dict[str, Any], install_root:
     return 0
 
 
+# A refusal or a failed tool call is one line, not a Python traceback: these are the error types that Fleet raises for a
+# user fault or for a tool that failed (tmux, git, the file system, a timeout). SubprocessError covers a timeout and a
+# nonzero exit. A RecursionError or a NotImplementedError is a RuntimeError that only a bug raises, so it keeps its traceback.
+# Limit: a ValueError (or an OSError) that a bug raises prints as one line too, because Fleet raises both for user faults.
+ONE_LINE_ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
+BUG_ERRORS = (RecursionError, NotImplementedError)
+
+
 def main(argv: list[str] | None = None) -> int:
-    # A refusal or a failed tool call is one line, not a Python traceback: these are the error types that Fleet raises
-    # for a user fault or for a tool that failed (tmux, git, the file system). A programming error keeps its traceback.
     try:
         return run_main(argv)
-    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except BUG_ERRORS:
+        raise
+    except ONE_LINE_ERRORS as exc:
         print(str(exc) or type(exc).__name__, file=sys.stderr)
         return 1
 
@@ -2323,33 +2355,26 @@ def run_main(argv: list[str] | None = None) -> int:
     profile = validate_profile_name(args.profile)
     manifest_path = resolve_manifest_path(args.manifest, install_root, profile)
     status_started = utc_now_text()
+    # The parser leaves --base-ref None when it was not given (in any spelling), and --clean-worktree needs to tell the two apart.
+    base_ref = "main" if args.base_ref is None else args.base_ref
 
     if args.init:
         manifest = init_manifest(manifest_path, args.worktree, layout=args.layout, update_repo=args.update_repo)
         print(json.dumps({"Result": "initialized", "Manifest": str(manifest_path), "Jobs": len(manifest["Jobs"])}, indent=2))
         return 0
     if args.new_worktree:
-        try:
-            # As on Windows, no manifest is no copy list, but a manifest that is there and cannot be read is refused.
-            manifest_ops = load_manifest(manifest_path) if manifest_path.is_file() else None
-            repo = args.repository or os.getcwd()
-            created = new_worktree(repo, args.new_worktree, base_ref=args.base_ref, branch=args.branch, lock=args.lock, manifest=manifest_ops, allow_worktree_include=args.allow_worktree_include)
-        except ValueError as exc:
-            # A manifest that cannot be read, or a value that cannot make a worktree, is a user error: one line, no traceback.
-            print(str(exc), file=sys.stderr)
-            return 1
+        # As on Windows, no manifest is no copy list, but a manifest that is there and cannot be read is refused.
+        manifest_ops = load_manifest(manifest_path) if manifest_path.is_file() else None
+        repo = args.repository or os.getcwd()
+        created = new_worktree(repo, args.new_worktree, base_ref=base_ref, branch=args.branch, lock=args.lock, manifest=manifest_ops, allow_worktree_include=args.allow_worktree_include)
         print(json.dumps(created, indent=2))
         return 0
     if args.clean_worktree:
-        base = args.base_ref if "--base-ref" in (argv or sys.argv[1:]) else ""
-        try:
-            if manifest_path.is_file():
-                # As on Windows: a manifest that cannot be read would drop the protection of the worktrees that it lists, so it is refused.
-                load_manifest(manifest_path)
-            cleaned = clean_worktree(args.clean_worktree, install_root, base_ref=base, dry_run=args.dry_run, force=args.force, manifest_path=manifest_path)
-        except ValueError as exc:
-            print(str(exc), file=sys.stderr)  # a refusal is a user error: one line, no traceback
-            return 1
+        if manifest_path.is_file():
+            # As on Windows: a manifest that cannot be read would drop the protection of the worktrees that it lists, so it is refused.
+            load_manifest(manifest_path)
+        # Only a base ref that was given is a merge target: with none, a worktree is cleaned on its own state.
+        cleaned = clean_worktree(args.clean_worktree, install_root, base_ref=args.base_ref or "", dry_run=args.dry_run, force=args.force, manifest_path=manifest_path)
         print(json.dumps(cleaned, indent=2))
         return 0
     if args.rollback:
@@ -2364,61 +2389,43 @@ def run_main(argv: list[str] | None = None) -> int:
     try:
         manifest = load_manifest(manifest_path)
     except ValueError as exc:
-        # A manifest that is missing or cannot be read is a user fault: one line, no traceback. The modes above read it
+        # A manifest that is missing or cannot be read is a user fault: one line, no traceback (main prints it). The modes above read it
         # themselves (--new-worktree and --clean-worktree take no manifest that is not a file), --init writes it and --rollback does not read it.
         if args.status:
             return report_status_unavailable(str(exc), install_root, status_started, args.json)
-        print(str(exc), file=sys.stderr)
-        return 1
+        raise
     if args.open_tab:
-        try:
-            opened = open_tab(manifest, install_root, args.client, directory=args.directory, repository=args.repository, branch=args.branch, base_ref=args.base_ref, tab_title=args.tab_title, lock=args.lock, allow_worktree_include=args.allow_worktree_include, profile=profile, manifest_path=manifest_path)
-        except ValueError as exc:
-            # A value that cannot be opened is a user error: one line, no traceback.
-            print(str(exc), file=sys.stderr)
-            return 1
+        opened = open_tab(manifest, install_root, args.client, directory=args.directory, repository=args.repository, branch=args.branch, base_ref=base_ref, tab_title=args.tab_title, lock=args.lock, allow_worktree_include=args.allow_worktree_include, profile=profile, manifest_path=manifest_path)
         print(json.dumps(opened, indent=2))
         return 0
     if args.update or args.dispatch or args.queue:
-        try:
-            if args.update:
-                result = run_self_update(install_root, manifest)
-            elif args.dispatch:
-                result = dispatch_task(manifest, install_root, args.client, args.directory, args.prompt, args.model, args.name, profile=profile)
-            else:
-                result = queue_message(manifest, args.thread, args.message, resume=args.resume)
-        except ValueError as exc:
-            # A manifest field or a value that cannot be used, such as a client program that the manifest does not name: one line
-            print(str(exc), file=sys.stderr)
-            return 1
+        if args.update:
+            result = run_self_update(install_root, manifest)
+        elif args.dispatch:
+            result = dispatch_task(manifest, install_root, args.client, args.directory, args.prompt, args.model, args.name, profile=profile)
+        else:
+            result = queue_message(manifest, args.thread, args.message, resume=args.resume)
         print(json.dumps(result, indent=2))
         return 0
     if args.print_plan:
-        try:
-            if args.job:
-                plan = build_launch_plan(manifest, install_root, job_id=args.job, profile=profile)
-                plan["Launch"] = None  # a single job ignores the saved selection, and the key is always there
-            else:
-                launch = launch_summary(manifest, install_root, profile=profile)
-                plan = build_launch_plan(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"])
-                plan["Launch"] = launch
-        except ValueError as exc:
-            # A job list that cannot launch is a user error, as in a full launch: one line, no traceback.
-            print(str(exc), file=sys.stderr)
-            return 1
+        if args.job:
+            plan = build_launch_plan(manifest, install_root, job_id=args.job, profile=profile)
+            plan["Launch"] = None  # a single job ignores the saved selection, and the key is always there
+        else:
+            launch = launch_summary(manifest, install_root, profile=profile)
+            plan = build_launch_plan(manifest, install_root, profile=profile, job_ids=launch["SelectedJobs"])
+            plan["Launch"] = launch
         print(json.dumps(plan, indent=2))
         return 0
     if args.status:
         try:
             return run_status(args, manifest, install_root, profile)
-        except ValueError as exc:  # a job list that cannot launch
-            return report_status_unavailable(str(exc), install_root, status_started, args.json)
+        except BUG_ERRORS:
+            raise
+        except ONE_LINE_ERRORS as exc:  # a job list that cannot launch, or a tool that failed: the README says that the status is unavailable
+            return report_status_unavailable(str(exc) or type(exc).__name__, install_root, status_started, args.json)
     if args.job:
-        try:
-            return launch_tmux(manifest, install_root, job_id=args.job, profile=profile)
-        except ValueError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
+        return launch_tmux(manifest, install_root, job_id=args.job, profile=profile)
     return full_launch(manifest, install_root, profile=profile, force_select=args.select)
 
 

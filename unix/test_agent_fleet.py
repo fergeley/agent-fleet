@@ -1990,6 +1990,105 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertIn("Launch selection (saved): job-1, job-3; skipped: job-2", watch)
         self.assertIn(af.format_launch_line(snap["Launch"]), watch)
 
+    def test_a_git_that_times_out_or_cannot_run_leaves_the_git_state_unavailable(self) -> None:
+        # Pass 14: a Git call that took over 3 seconds raised TimeoutExpired out of -Status, a traceback. Windows returns the empty state.
+        unavailable = {"State": "unavailable", "Branch": None, "Head": None, "DirtyCount": None, "Ahead": None, "Behind": None}
+        for error in (subprocess.TimeoutExpired(["git"], 3), OSError("git is gone"), subprocess.CalledProcessError(1, ["git"])):
+            with self.subTest(error=type(error).__name__), mock.patch.object(af.subprocess, "run", side_effect=error):
+                self.assertEqual(af.git_status(str(self.worktrees[0])), unavailable)
+        real_run = subprocess.run
+
+        def slow_git(cmd: list, *args: object, **kwargs: object) -> subprocess.CompletedProcess:
+            if cmd[0] == "git":
+                raise subprocess.TimeoutExpired(cmd, 3)
+            return real_run(cmd, *args, **kwargs)  # tmux, where there is one, answers
+
+        with mock.patch.object(af.subprocess, "run", side_effect=slow_git):
+            code, out, err = self.run_main(self.main_args(self.manifest(), "--status"))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.count("git unavailable"), 3)
+
+    def test_a_status_that_cannot_be_collected_is_unavailable_in_every_view(self) -> None:
+        # Diogenes F1: the README says -Status exits 2 with one line, or one failure document with --json. Only a ValueError did.
+        manifest = self.manifest()
+        errors = [ValueError("a job list"), RuntimeError("a tool"), OSError("the disk"), subprocess.TimeoutExpired(["tmux"], 3), subprocess.CalledProcessError(1, ["tmux"])]
+        for error in errors:
+            message = str(error)
+            for extra in (("--status",), ("--status", "--json"), ("--status", "--watch", "--max-iterations", "1")):
+                with self.subTest(error=type(error).__name__, extra=extra), mock.patch.object(af, "status_snapshot", side_effect=error):
+                    code, out, err = self.run_main(self.main_args(manifest, *extra))
+                    if "--json" in extra:
+                        self.assert_status_failure_document(code, out, err, message)
+                    else:
+                        self.assertEqual((code, out, err), (2, "", f"Fleet status unavailable: {message}\n"))
+        # a bug keeps its traceback, in every view
+        for error in (RecursionError("deep"), NotImplementedError("later")):
+            for extra in (("--status",), ("--status", "--json")):
+                with self.subTest(bug=type(error).__name__, extra=extra), mock.patch.object(af, "status_snapshot", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        self.run_main(self.main_args(manifest, *extra))
+
+    def test_an_update_that_times_out_is_one_line_and_a_bug_keeps_its_traceback(self) -> None:
+        # Pass 14: gh api that took over 20 seconds raised TimeoutExpired, which the one-line boundary did not catch.
+        manifest = self.manifest()
+        manifest["UpdateTransport"] = "gh"
+        timeout = subprocess.TimeoutExpired(["gh", "api"], 20)
+        with mock.patch.object(af.subprocess, "check_output", side_effect=timeout):
+            code, out, err = self.run_main(self.main_args(manifest, "--update"))
+        self.assertEqual((code, out, err), (1, "", f"{timeout}\n"))
+        for error in (RecursionError("deep"), NotImplementedError("later")):
+            with self.subTest(bug=type(error).__name__), mock.patch.object(af.subprocess, "check_output", side_effect=error):
+                with self.assertRaises(type(error)):
+                    self.run_main(self.main_args(manifest, "--update"))
+
+    def test_the_status_views_print_a_job_without_a_client_or_with_a_tab_that_is_no_text(self) -> None:
+        # Pass 14: --status --watch raised TypeError for a job with no Client or a Tab that is no string. Plain --status printed "None".
+        manifest = self.manifest()
+        del manifest["Jobs"][0]["Client"]
+        manifest["Jobs"][1]["Client"] = 7
+        manifest["Jobs"][1]["Tab"] = ["a", "b"]
+        manifest["Jobs"][2]["Tab"] = 5
+        watch_rows = af.format_status_watch(af.status_snapshot(manifest, self.install)).splitlines()[2:5]
+        self.assertEqual(watch_rows[0].split()[:3], ["fleet", "job-1", "-"])
+        self.assertTrue(watch_rows[1].startswith("['a', 'b']"), watch_rows[1])
+        self.assertEqual(watch_rows[1][22:34].strip(), "7")
+        self.assertEqual(watch_rows[2].split()[:3], ["5", "job-3", "Antigravity"])
+        code, out, err = self.run_main(self.main_args(manifest, "--status"))
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split(" | ")[0], "fleet / job-1: -")
+        self.assertEqual(lines[1].split(" | ")[0], "['a', 'b'] / job-2: 7")
+        self.assertEqual(lines[2].split(" | ")[0], "5 / job-3: Antigravity")
+
+    def test_stopping_the_status_watch_with_ctrl_c_ends_quietly(self) -> None:
+        # Pass 14 sweep: Ctrl-C ended --status --watch in a KeyboardInterrupt traceback. Windows ends on Q.
+        with mock.patch.object(af.time, "sleep", side_effect=KeyboardInterrupt):
+            code, out, err = self.run_main(self.main_args(self.manifest(), "--status", "--watch"))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.count("Agent Fleet status"), 1)
+
+    def test_clean_worktree_takes_the_base_ref_in_any_spelling_that_argparse_reads(self) -> None:
+        # Pass 14: only the exact word --base-ref counted as given, so --base-ref=NAME and --base NAME were dropped, and the
+        # worktree was cleaned against the default branch instead of the base that the person named.
+        adhoc = self.work / "adhoc"
+        af.new_worktree(str(self.repo), str(adhoc), base_ref="HEAD", branch="feat/base-ref")
+        path = self.write_manifest(self.manifest())
+        base = ["--manifest", str(path), "--install-root", str(self.install), "--clean-worktree", str(adhoc), "--dry-run"]
+        for words in (["--base-ref", "no-such-ref"], ["--base-ref=no-such-ref"], ["--base", "no-such-ref"], ["--base=no-such-ref"]):
+            with self.subTest(words=words):
+                code, out, err = self.run_main([*base, *words])
+                self.assertEqual((code, out, err), (1, "", "Base ref not found: no-such-ref\n"))
+        # no base ref is no merge target that is asked for, and a base ref that exists is used
+        self.assertEqual(json.loads(self.run_main(base)[1])["Result"], "dry-run")
+        code, out, _ = self.run_main([*base, "--base-ref=main"])
+        self.assertEqual((code, json.loads(out)["MergedInto"]), (0, "main"))
+        # the other commands keep "main" as the default base
+        with mock.patch.object(af, "new_worktree", return_value={"Result": "created"}) as created:
+            self.run_main(["--manifest", str(path), "--install-root", str(self.install), "--new-worktree", str(self.work / "n"), "--repository", str(self.repo)])
+            self.assertEqual(created.call_args.kwargs["base_ref"], "main")
+            self.run_main(["--manifest", str(path), "--install-root", str(self.install), "--new-worktree", str(self.work / "n"), "--repository", str(self.repo), "--base-ref=dev"])
+            self.assertEqual(created.call_args.kwargs["base_ref"], "dev")
+
     def test_tmux_targets_name_the_session_exactly(self) -> None:
         calls: list = []
 
