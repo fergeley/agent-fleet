@@ -155,28 +155,6 @@ $lockHash = Get-FleetLaunchLockHash $InstallRoot $Profile
 $stateDirectory = Get-FleetStateDirectory $InstallRoot $Profile
 [void][IO.Directory]::CreateDirectory($stateDirectory)
 
-function Format-FleetStatusWatchText($Snapshot, [string]$ProfileName) {
-    $lines = [Collections.Generic.List[string]]::new()
-    $profileTag = if ($ProfileName) { " [profile: $ProfileName]" } else { '' }
-    $lines.Add("Agent Fleet status$profileTag | $($Snapshot.Result) | $([DateTime]::Now.ToString('HH:mm:ss'))")
-    $lines.Add(('{0,-10} {1,-10} {2,-12} {3,-10} {4,-24} {5,-10}' -f 'TAB', 'JOB', 'CLIENT', 'WINDOW', 'BRANCH', 'DIRTY'))
-    foreach ($row in @($Snapshot.Jobs)) {
-        $tabName = if ((Test-FleetProperty $row.Configured 'Tab') -and $row.Configured.Tab) { [string]$row.Configured.Tab } else { 'fleet' }
-        $win = if ($row.Instance) { $row.Instance.Window.State } elseif ($row.Pending) { "pending" } else { 'absent' }
-        $branch = if ($row.Git -and $row.Git.State -eq 'observed' -and $row.Git.Branch) { [string]$row.Git.Branch } else { '-' }
-        if ($branch.Length -gt 23) { $branch = $branch.Substring(0, 20) + '...' }
-        $dirty = if ($row.Git -and $row.Git.State -eq 'observed') {
-            $ab = if ($null -ne $row.Git.Ahead -and $null -ne $row.Git.Behind) { " +$($row.Git.Ahead)/-$($row.Git.Behind)" } else { '' }
-            "$($row.Git.DirtyCount)$ab"
-        } else { '-' }
-        $lines.Add(('{0,-10} {1,-10} {2,-12} {3,-10} {4,-24} {5,-10}' -f $tabName, $row.Id, $row.Configured.Client, $win, $branch, $dirty))
-    }
-    if ($Snapshot.ProviderSessions -and $Snapshot.ProviderSessions.Claude -and $Snapshot.ProviderSessions.Claude.State -eq 'observed') {
-        $lines.Add("Claude sessions: $(@($Snapshot.ProviderSessions.Claude.Sessions).Count)")
-    }
-    $lines -join [Environment]::NewLine
-}
-
 if ($Status) {
     if ($Watch) {
         $iteration = 0
@@ -207,24 +185,7 @@ if ($Status) {
     if ($Json) {
         $snapshot | ConvertTo-Json -Depth 10
     } else {
-        Write-Output "Fleet status: $($snapshot.Result)"
-        foreach ($row in @($snapshot.Jobs)) {
-            $tabName = if ((Test-FleetProperty $row.Configured 'Tab') -and $row.Configured.Tab) { "$($row.Configured.Tab) / " } else { '' }
-            $git = if ($row.Git -and $row.Git.State -eq 'observed') {
-                $dirtyText = if ($row.Git.DirtyCount -gt 0) { ", $($row.Git.DirtyCount) dirty" } else { ', clean' }
-                "git $($row.Git.Branch)$dirtyText"
-            } else {
-                'git unavailable'
-            }
-            $win = if ($row.Instance) { $row.Instance.Window.State } elseif ($row.Pending) { "pending ($($row.Pending.Window.State))" } else { 'absent' }
-            $client = Get-FleetStatusClientLabel $row
-            Write-Output "- $tabName$($row.Id) [$client] window: $win | $git | $($row.Configured.Directory)"
-        }
-        $driftHint = Get-FleetStatusDriftHint @($snapshot.Jobs)
-        if ($driftHint) { Write-Output $driftHint }
-        if ($snapshot.ProviderSessions -and $snapshot.ProviderSessions.Claude -and $snapshot.ProviderSessions.Claude.State -eq 'observed') {
-            Write-Output "Claude sessions: $(@($snapshot.ProviderSessions.Claude.Sessions).Count)"
-        }
+        Format-FleetStatusText $snapshot
     }
     exit $snapshot.ExitCode
 }

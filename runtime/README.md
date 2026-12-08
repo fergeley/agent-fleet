@@ -7,7 +7,7 @@ The shorter `fleet` command is an alias.
 - `JobWindows` opens one independent Terminal window per job.
 - `Claude` opens `claude agents` and `Codex` opens `codex agents` by default; `OpenCode` supports multi-session CLI tabs; `Antigravity` (`agy`) runs one conversation per pane and scales across `Tab` groups or `-OpenTab`.
 - `-Profile <name>` isolates `profiles/<name>/manifest.json`, state, and window identity per workspace.
-- `-Status` names the configured client and adds `(live: ...)` when the open window still runs another client. Close the whole Fleet window, then relaunch to apply the manifest.
+- `-Status` names the configured client and adds `(live: ...)` when the open window still runs another client. Close the affected Fleet window(s), then relaunch to apply the manifest.
 - `-Status [-Watch]`, `-NewWorktree`, `-OpenTab`, `-CleanWorktree`, `-Dispatch`, and `-Queue` manage sessions and worktrees safely.
 - `-InstallNotifications` adds optional event-first sounds with a per-provider tone. The notifier lives in `%LOCALAPPDATA%\AgentFleet\notifications`; each Jobs pane receives `FLEET_CLIENT`, `FLEET_JOB_ID`, and `FLEET_NOTIFY`, and a named profile also receives `FLEET_PROFILE`. `-OpenTab` does not receive these variables; `-Dispatch` inherits the calling shell's environment.
 - Maintainers: the notification tests use `-ConfigRoot` and `-IgnoreEnvironment`. `-ConfigRoot` is the base home; `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_CONFIG_HOME` override it.
