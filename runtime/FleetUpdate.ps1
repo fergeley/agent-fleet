@@ -326,7 +326,7 @@ function Get-FleetUpdateSource([string]$InstallRoot) {
             }
             if ($manifest.PSObject.Properties.Match('UpdateTransport').Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$manifest.UpdateTransport)) {
                 $candidateTransport = ([string]$manifest.UpdateTransport).Trim()
-                if ($candidateTransport -cnotin @('https', 'gh')) { throw 'The UpdateTransport manifest field is invalid.' }
+                if (-not ([string]::Equals($candidateTransport, 'https', [StringComparison]::Ordinal) -or [string]::Equals($candidateTransport, 'gh', [StringComparison]::Ordinal))) { throw 'The UpdateTransport manifest field is invalid.' }
                 $transport = $candidateTransport
             }
         } catch {

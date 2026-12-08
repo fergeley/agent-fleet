@@ -278,6 +278,119 @@ class AgentFleetUnixTests(unittest.TestCase):
                         af.dispatch_task(m, self.root / "install", "Claude", str(self.wt2), prompt)
             mock_run.assert_not_called()
 
+    # Pass 21, second batch: text that Windows trims and compares, and that Python read another way.
+
+    def test_a_git_source_variable_is_matched_by_ascii_case_only(self) -> None:
+        # Windows compares the name by OrdinalIgnoreCase. str.upper() turned U+0131 into I and U+017F into S, so a name that is not
+        # a Git variable was refused here and accepted on Windows.
+        for name in ("git_dir", "Git_Work_Tree", "GIT_INDEX_FILE"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "cannot override Git source variables"):
+                    af.parse_job_env({"Env": {name: "x"}}, "job-1")
+        for name in ("g" + chr(0x131) + "t_dir", "GIT_ALTERNATE_OBJECT_DIRECTORIE" + chr(0x17F), "GIT_DIR" + chr(0xAD)):
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(af.parse_job_env({"Env": {name: "x"}}, "job-1"), {name: "x"})
+
+    def test_a_dispatch_is_blank_by_the_white_space_of_windows(self) -> None:
+        # strip(), truthiness and a plain test of the prompt took U+001C to U+001F as white space, and a model or a name of white
+        # space as a value. Windows IsNullOrWhiteSpace keeps the first and drops the second.
+        m = self.base_manifest()
+        install = self.root / "install"
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.return_value = mock.Mock(returncode=0, stdout="bg-1" + chr(10), stderr="")
+            self.assertEqual(af.dispatch_task(m, install, "Claude", str(self.wt2), chr(0x1C))["Result"], "dispatched")
+            for blank in (" ", chr(0xA0), chr(0x3000)):
+                with self.subTest(blank=hex(ord(blank))):
+                    with self.assertRaisesRegex(ValueError, "non-empty --prompt"):
+                        af.dispatch_task(m, install, "Claude", str(self.wt2), blank)
+                    af.dispatch_task(m, install, "Claude", str(self.wt2), "fix", model=blank, name=blank)
+                    self.assertEqual(mock_run.call_args.args[0], [str(self.cli), "--bg", "fix"])
+            af.dispatch_task(m, install, "Claude", str(self.wt2), "fix", model=chr(0x1C), name=chr(0x1D))
+            self.assertEqual(mock_run.call_args.args[0], [str(self.cli), "--bg", "--model", chr(0x1C), "--name", chr(0x1D), "fix"])
+            self.assertEqual(af.queue_message(m, chr(0x1C), chr(0x1F))["Result"], "queued")
+            for blank in (" ", chr(0xA0)):
+                with self.assertRaisesRegex(ValueError, "Queue requires"):
+                    af.queue_message(m, "thread", blank)
+        seen: dict = {}
+
+        def fake_popen(cmd, **kwargs):
+            seen["cmd"] = list(cmd)
+            return mock.Mock(pid=1)
+
+        with mock.patch.object(af.subprocess, "Popen", side_effect=fake_popen):
+            af.dispatch_task(m, install, "Codex", str(self.wt2), "fix", model=chr(0x3000))
+            self.assertNotIn("-m", seen["cmd"])
+            af.dispatch_task(m, install, "Codex", str(self.wt2), "fix", model=chr(0x1C))
+            self.assertIn("-m", seen["cmd"])
+
+    def test_an_open_tab_title_branch_and_base_ref_are_blank_by_the_white_space_of_windows(self) -> None:
+        m = self.base_manifest()
+        install = self.root / "install"
+        install.mkdir(parents=True, exist_ok=True)
+        mp = self.root / "manifest.json"
+        mp.write_text(json.dumps(m), encoding="utf-8")
+        wt_free = self.root / "wt-title"
+        af.new_worktree(str(self.repo), str(wt_free), base_ref="HEAD", branch="feat/title")
+
+        def window_name(title: str) -> str:
+            plan = af.open_tab(m, install, "Antigravity", directory=str(wt_free), tab_title=title, manifest_path=mp, plan_only=True)
+            return plan["TmuxCommand"][plan["TmuxCommand"].index("-n") + 1]
+
+        self.assertEqual(window_name(chr(0x1C)), chr(0x1C))
+        self.assertEqual(window_name(chr(0xA0) + "mine" + chr(0x3000)), "mine")
+        self.assertEqual(window_name(chr(0x3000)), "Antigravity:wt-title")
+        # a branch of white space is no branch: --open-tab then needs a directory, and a new worktree is detached
+        with self.assertRaisesRegex(ValueError, "requires either --directory"):
+            af.open_tab(m, install, "Antigravity", repository=str(self.repo), branch=chr(0xA0), manifest_path=mp, plan_only=True)
+        detached = self.root / "wt-detached"
+        af.new_worktree(str(self.repo), str(detached), base_ref="HEAD", branch=chr(0x3000))
+        self.assertTrue(detached.is_dir())
+        # U+001C is not white space for Windows, so "<U+001C>-x" does not start with a dash and goes to Git as a branch name
+        with self.assertRaisesRegex(RuntimeError, "git worktree add failed"):
+            af.new_worktree(str(self.repo), str(self.root / "wt-dash"), base_ref="HEAD", branch=chr(0x1C) + "-x")
+        adhoc = self.root / "wt-adhoc-blank"
+        af.new_worktree(str(self.repo), str(adhoc), base_ref="HEAD", branch="feat/blank-base")
+        self.assertEqual(af.clean_worktree(str(adhoc), install, base_ref=chr(0x3000), dry_run=True, manifest_path=mp)["Result"], "dry-run")
+
+    def test_the_lines_of_git_and_of_a_worktreeinclude_split_at_line_breaks_only(self) -> None:
+        # PowerShell splits text at line breaks. splitlines() also broke a line at U+001C to U+001E, U+0085 and U+2028.
+        line_separator = chr(0x2028)
+        with mock.patch.object(af.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="# branch.oid " + "a" * 40 + chr(10) + "# branch.head ma" + line_separator + "in" + chr(10))):
+            status = af.git_status(str(self.wt1))
+        self.assertEqual((status["Branch"], status["DirtyCount"]), ("ma" + line_separator + "in", 0))
+        include_root = Path(tempfile.mkdtemp(dir=self.root))
+        (include_root / ".worktreeinclude").write_bytes(("a" + line_separator + "b.txt" + chr(10) + chr(0x1C) + "c.txt" + chr(10)).encode("utf-8"))
+        self.assertEqual(af.get_relative_copy_paths(include_root, None, allow_include=True), ["a" + line_separator + "b.txt", chr(0x1C) + "c.txt"])
+
+    @unittest.skipIf(os.name == "nt", "Python on Windows reads the output of git in the code page of the console, so it cannot read U+2028 in a path")
+    def test_a_worktree_whose_folder_holds_a_line_separator_is_found_in_the_list_of_worktrees(self) -> None:
+        line_separator = chr(0x2028)
+        odd = self.root / ("wt" + line_separator + "odd")
+        af.new_worktree(str(self.repo), str(odd), base_ref="HEAD", branch="feat/odd")
+        install = self.root / "install"
+        install.mkdir(parents=True, exist_ok=True)
+        mp = self.root / "manifest.json"
+        mp.write_text(json.dumps(self.base_manifest()), encoding="utf-8")
+        self.assertEqual(af.clean_worktree(str(odd), install, dry_run=True, manifest_path=mp)["Result"], "dry-run")
+
+    def test_a_worktree_copy_path_is_trimmed_by_the_white_space_of_windows(self) -> None:
+        self.assertEqual(af._assert_safe_rel_copy_path(chr(0x1C)), chr(0x1C))
+        self.assertEqual(af._assert_safe_rel_copy_path(chr(0x1C) + "x.txt" + chr(0xA0)), chr(0x1C) + "x.txt")
+        with self.assertRaisesRegex(ValueError, "cannot be empty"):
+            af._assert_safe_rel_copy_path(chr(0xA0) + chr(0x3000))
+
+    def test_the_update_commit_and_source_are_trimmed_by_the_white_space_of_windows(self) -> None:
+        install = Path(tempfile.mkdtemp(dir=self.root))
+        (install / "installation.json").write_text(json.dumps({"ReleaseVersion": "1.0.0"}), encoding="utf-8")
+        with mock.patch.object(af, "fetch_text", return_value=json.dumps({"sha": chr(0x1C) + "a" * 40})):
+            with self.assertRaisesRegex(RuntimeError, "The Fleet source commit is invalid"):
+                af.run_self_update(install, {"UpdateRepo": "owner/repo"})
+        self.assertEqual(af.update_source({"UpdateRepo": chr(0xA0) + "owner/repo" + chr(0x3000), "UpdateTransport": chr(0x3000) + "gh"})[:2], ("owner/repo", "gh"))
+        with self.assertRaisesRegex(ValueError, "UpdateRepo"):
+            af.update_source({"UpdateRepo": chr(0x1C) + "owner/repo"})
+        with self.assertRaisesRegex(ValueError, "UpdateTransport"):
+            af.update_source({"UpdateTransport": chr(0x1C) + "gh"})
+
     CODEX_PROMPTS = ("--help", "review", "resume", 'say "hi"\nsecond line', "-m other", "r\u00e9sum\u00e9 \u2713")
 
     def test_a_codex_dispatch_sends_the_prompt_on_standard_input_and_never_in_the_arguments(self) -> None:

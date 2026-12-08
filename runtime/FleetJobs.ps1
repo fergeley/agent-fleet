@@ -297,7 +297,7 @@ function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [str
     $diagnostics = [Collections.Generic.List[object]]::new()
     $manifest = ConvertFrom-FleetManifestJson (Read-FleetSharedText $manifestPath)
     $ids = @(Get-FleetJobIds $manifest)
-    if ($JobId -and $JobId -cnotin $ids) { throw "The Jobs ID is not configured: $JobId" }
+    if ($JobId -and -not (Test-FleetTextIn $JobId $ids)) { throw "The Jobs ID is not configured: $JobId" }
     $selectedIds = if ($JobId) { @($JobId) } else { $ids }
     $configuredById = @{}
     foreach ($entry in @($manifest.Jobs)) { $configuredById[$entry.Id] = $entry }
@@ -324,7 +324,7 @@ function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [str
             continue
         }
         if ($fid -cnotin $ids) {
-            if (-not $JobId -or $fid -ceq $JobId) {
+            if (-not $JobId -or [string]::Equals($fid, $JobId, [StringComparison]::Ordinal)) {
                 $extras.Add([pscustomobject]@{ Id = $fid; Kind = $kind; Binding = $binding })
             }
             continue
@@ -625,7 +625,7 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     [string]$StateDirectory, [string]$LockHash, [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '', [string[]]$LaunchIds = $null) {
     $retainedPending = $ResetPending -and $JobId -cmatch '^[a-z][a-z0-9-]{0,31}\z' -and (Test-Path -LiteralPath (Get-FleetJobStatePath $StateDirectory $JobId 'pending') -PathType Leaf)
     $ids = @(try { Get-FleetJobIds $Manifest } catch { if (-not $retainedPending) { throw } })
-    if ($JobId -and $JobId -cnotin $ids -and -not $retainedPending) { throw "The Jobs ID is not configured: $JobId" }
+    if ($JobId -and -not (Test-FleetTextIn $JobId $ids) -and -not $retainedPending) { throw "The Jobs ID is not configured: $JobId" }
     if ($ResetPending -and -not $JobId) { throw '-ResetPending requires -Job in Jobs mode.' }
     if ($Arrange -and $JobId) { throw '-Arrange applies to the configured Jobs layout; omit -Job.' }
     if ($Arrange -and $ResetPending) { throw '-Arrange cannot be combined with -ResetPending.' }

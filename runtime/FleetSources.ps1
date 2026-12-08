@@ -150,6 +150,26 @@ function Assert-FleetDistinctWorktrees([string[]]$Worktrees, [int]$ExpectedCount
     [pscustomobject]@{ Worktrees = $resolved.ToArray(); GitDirectories = @($seen); Heads = $heads.ToArray() }
 }
 
+# True when $Value is exactly one of $List. -cin and -cnotin follow culture rules, which ignore control and format characters
+# such as U+00AD, and the Unix launcher compares exactly, so a text that a person writes (a job ID, a client, a layout) is
+# compared with this.
+function Test-FleetTextIn([string]$Value, [string[]]$List) {
+    foreach ($item in @($List)) {
+        if ([string]::Equals($Value, $item, [StringComparison]::Ordinal)) { return $true }
+    }
+    $false
+}
+
+# True for the name of a Git source variable, compared by ASCII case only: Windows ignores that case in an environment name
+# (OrdinalIgnoreCase), and the Unix launcher does the same. -contains follows culture rules, which would also match a name that
+# holds U+00AD or U+200B.
+function Test-FleetGitSourceVariable([string]$Name) {
+    foreach ($blocked in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')) {
+        if ([string]::Equals($Name, $blocked, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    $false
+}
+
 function Test-FleetProperty($Object, [string]$Name) {
     if ($null -eq $Object) { return $false }
     if ($Object -is [Collections.IDictionary]) { return $Object.Contains($Name) }
@@ -233,7 +253,6 @@ function Parse-FleetJobEnv($Entry, [string]$Id) {
     if ($null -eq $raw -or $raw -is [string] -or $raw -is [Array]) {
         throw "The Jobs Env field must be an object for $Id."
     }
-    $blocked = @('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES')
     $parsed = [ordered]@{}
     $pairs = if ($raw -is [Collections.IDictionary]) {
         $raw.GetEnumerator()
@@ -256,7 +275,7 @@ function Parse-FleetJobEnv($Entry, [string]$Id) {
             # SetEnvironmentVariable refuses a name with '=', so the pane would fail later.
             throw "The Jobs Env key $k for $Id cannot contain '='."
         }
-        if ($blocked -contains $k.ToUpperInvariant()) {
+        if (Test-FleetGitSourceVariable $k) {
             throw "The Jobs Env cannot override Git source variables: $k"
         }
         $parsed[$k] = $v
@@ -279,7 +298,7 @@ function Parse-FleetJobTab($Entry, [string]$Id) {
 function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$SelectedIds = $null) {
     $ids = @(Get-FleetJobIds $Manifest)
     $entries = @($Manifest.Jobs)
-    if ($JobId -and $JobId -cnotin $ids) { throw "The Jobs ID is not configured: $JobId" }
+    if ($JobId -and -not (Test-FleetTextIn $JobId $ids)) { throw "The Jobs ID is not configured: $JobId" }
     [void](Get-FleetJobsLayout $Manifest)
     [void](Get-FleetTabColors $Manifest)
 
@@ -299,10 +318,10 @@ function Get-FleetJobDefinitions($Manifest, [string]$JobId = '', [string[]]$Sele
 
     $selected = [Collections.Generic.List[object]]::new()
     foreach ($entry in $entries) {
-        if ($JobId -and $entry.Id -cne $JobId) { continue }
+        if ($JobId -and -not [string]::Equals($entry.Id, $JobId, [StringComparison]::Ordinal)) { continue }
         # A job that the launch selection skips is not checked, so a missing client of that job does not block the others.
         if ($null -ne $SelectedIds -and $entry.Id -cnotin $SelectedIds) { continue }
-        if ($entry.Client -isnot [string] -or $entry.Client -cnotin @('Codex','Claude','Antigravity','OpenCode')) {
+        if ($entry.Client -isnot [string] -or -not (Test-FleetTextIn $entry.Client @('Codex','Claude','Antigravity','OpenCode'))) {
             throw "The Jobs client is unsupported: $($entry.Client)"
         }
         if ($entry.Directory -isnot [string]) { throw "The Jobs directory is missing for $($entry.Id)." }
@@ -542,7 +561,7 @@ function Get-FleetJobsLayout($Manifest) {
     if (-not (Test-FleetProperty $Manifest 'JobsLayout') -or $null -eq $Manifest.JobsLayout) {
         return 'SingleWindow'
     }
-    if ($Manifest.JobsLayout -isnot [string] -or $Manifest.JobsLayout -cnotin @('JobWindows', 'SingleWindow')) {
+    if ($Manifest.JobsLayout -isnot [string] -or -not (Test-FleetTextIn $Manifest.JobsLayout @('JobWindows', 'SingleWindow'))) {
         throw 'The Jobs layout is invalid.'
     }
     $Manifest.JobsLayout
@@ -823,12 +842,11 @@ function Read-FleetLaunchContext([string]$Path, [bool]$AllowCustomArgsAndEnv = $
         if ($context.NativeEnv -is [string] -or $context.NativeEnv -is [Array]) {
             throw 'The launch context NativeEnv field is invalid.'
         }
-        $blocked = @('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES')
         foreach ($prop in $context.NativeEnv.PSObject.Properties) {
             if ([string]::IsNullOrWhiteSpace($prop.Name) -or $prop.Value -isnot [string]) {
                 throw 'The launch context NativeEnv entries must map non-empty keys to strings.'
             }
-            if ($blocked -contains $prop.Name.ToUpperInvariant()) {
+            if (Test-FleetGitSourceVariable $prop.Name) {
                 throw "The launch context NativeEnv cannot override Git source variables: $($prop.Name)"
             }
         }

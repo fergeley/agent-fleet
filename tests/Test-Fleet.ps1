@@ -2734,6 +2734,44 @@ function Start-FleetOllamaServer(`$Manifest) {
                 if ($isSame -ne $sameCase.Same -or (-not $sameCase.Same -and $sameMessage)) { throw "Directory '$($sameCase.Other)' gave '$sameMessage', expected same worktree: $($sameCase.Same)." }
             }
         }
+        Test-Parity 'A34 a job ID, client, layout or update transport is exact text: a control or format character makes another value' {
+            # Pass 21: -cin, -cnotin and -cne followed culture rules, which ignore U+00AD, so "job-1" with one inside was job-1 here.
+            # The Unix launcher compares exactly and refuses it.
+            $shy = [string][char]0xAD
+            $expectRefusal = {
+                param([string]$Label, [scriptblock]$Run, [string]$Expected)
+                $refusal = ''
+                try { [void](& $Run) } catch { $refusal = $_.Exception.Message }
+                if (-not [string]::Equals($refusal, $Expected, [StringComparison]::Ordinal)) { throw "$Label gave '$refusal', expected '$Expected'." }
+            }
+            $idManifest = New-TestLaunchManifest $olJobs $stubExe $lrPort
+            $badId = "job${shy}-1"
+            $idOpenFleet = Join-Path $runtimeRoot 'Open-Fleet.ps1'
+            & $expectRefusal 'Get-FleetJobs -Job' { Get-FleetJobs $idManifest $olRoot $idOpenFleet $badId } "The Jobs ID is not configured: $badId"
+            & $expectRefusal 'Invoke-FleetJobBatch -Job' { Invoke-FleetJobBatch $idManifest $badId $true $false (Get-FleetStateDirectory $olRoot) (Get-FleetLaunchLockHash $olRoot) $olRoot '' } "The Jobs ID is not configured: $badId"
+            [IO.File]::WriteAllText($mfPath, ($idManifest | ConvertTo-Json -Depth 7))
+            & $expectRefusal 'Get-FleetStatusCollection -Job' { Get-FleetStatusCollection $lrRoot (Get-FleetLaunchLockHash $lrRoot) $badId } "The Jobs ID is not configured: $badId"
+            $clientJobs = @(@{ Id = 'job-1'; Client = "Co${shy}dex"; Directory = $workers[0] })
+            & $expectRefusal 'a job client' { Get-FleetJobs (New-TestLaunchManifest $clientJobs $stubExe $lrPort) $olRoot $idOpenFleet } "The Jobs client is unsupported: Co${shy}dex"
+            $layoutManifest = New-TestLaunchManifest $olJobs $stubExe $lrPort
+            $layoutManifest.JobsLayout = "Single${shy}Window"
+            & $expectRefusal 'a layout' { Get-FleetJobsLayout $layoutManifest } 'The Jobs layout is invalid.'
+            & $expectRefusal 'a dispatch client' { Invoke-FleetDispatch -Manifest $idManifest -Client "Cl${shy}aude" -Directory $workers[1] -Prompt 'x' -InstallRoot $installRoot } "Dispatch supports Claude or Codex only: Cl${shy}aude"
+            & $expectRefusal 'an open-tab client' { Invoke-FleetOpenTab -Manifest $idManifest -InstallRoot $installRoot -Client "Co${shy}dex" -Directory $workers[1] } "OpenTab client is unsupported: Co${shy}dex"
+            $transportRoot = Join-Path $tmpRoot 'transport-install'
+            [void][IO.Directory]::CreateDirectory($transportRoot)
+            [IO.File]::WriteAllText((Join-Path $transportRoot 'manifest.json'), "{`"UpdateTransport`":`"g${shy}h`"}")
+            & $expectRefusal 'an update transport' { Get-FleetUpdateSource $transportRoot } 'The UpdateTransport manifest field is invalid.'
+            [IO.File]::WriteAllText($mfPath, $mfValid)
+        }
+        Test-Parity 'A35 a Git source variable is matched by ASCII case only, as the Unix launcher matches it' {
+            $shy = [string][char]0xAD
+            foreach ($envCase in @(@('GIT_DIR', $true), @('git_dir', $true), @('Git_Work_Tree', $true), @("GIT_DIR$shy", $false), @("GIT${shy}_INDEX_FILE", $false), @("g$([char]0x131)t_dir", $false))) {
+                $envRefused = $false
+                try { [void](Parse-FleetJobEnv ([pscustomobject]@{ Env = [pscustomobject]@{ $envCase[0] = 'x' } }) 'job-1') } catch { $envRefused = $_.Exception.Message -cmatch '^The Jobs Env cannot override Git source variables: ' }
+                if ($envRefused -ne $envCase[1]) { throw "The Env name '$($envCase[0])' was refused: $envRefused, expected $($envCase[1])." }
+            }
+        }
         Test-Parity 'A22 an invalid OllamaEnv makes the ollama box unavailable with the OllamaEnv note' {
             $boxSelection = [pscustomobject]@{ SelectedJobs = @('job-1'); Ollama = $true; DontAskAgain = $false }
             foreach ($boxCase in @(@('x', 'O11'), @(@{ ' ' = 'x' }, 'O12'))) {

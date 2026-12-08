@@ -373,7 +373,7 @@ function Invoke-FleetOpenTab($Manifest, [string]$InstallRoot, [string]$Profile =
     [string]$Directory = '', [string]$Repository = '', [string]$Branch = '', [string]$BaseRef = 'main',
     [string]$TabTitle = '', [string]$TabColor = '', [string[]]$ClientArgs = $null,
     [switch]$Lock, [switch]$AllowWorktreeInclude, [switch]$PlanOnly) {
-    if ($Client -cnotin @('Codex', 'Claude', 'Antigravity', 'OpenCode')) {
+    if (-not (Test-FleetTextIn $Client @('Codex', 'Claude', 'Antigravity', 'OpenCode'))) {
         throw "OpenTab client is unsupported: $Client"
     }
     if (-not (Test-FleetProperty $Manifest $Client) -or [string]::IsNullOrWhiteSpace([string]$Manifest.$Client)) {
@@ -541,7 +541,7 @@ function Remove-FleetWorktree([string]$Path, [string]$BaseRef = '', [string]$Ins
             $wtPath = Get-FleetFinalDirectoryPath ([IO.Path]::GetFullPath($text.Substring(9).Trim()))
             $inMatchedEntry = $wtPath.Equals($canonTarget, [StringComparison]::OrdinalIgnoreCase)
             if ($inMatchedEntry) { $foundEntry = $true }
-        } elseif ($inMatchedEntry -and ($text -eq 'locked' -or $text.StartsWith('locked ', [StringComparison]::Ordinal))) {
+        } elseif ($inMatchedEntry -and ([string]::Equals($text, 'locked', [StringComparison]::Ordinal) -or $text.StartsWith('locked ', [StringComparison]::Ordinal))) {
             $isLocked = $true
         }
     }
@@ -679,7 +679,7 @@ function Assert-FleetDirectExecutable([string]$Executable, [string]$Client) {
 
 function Invoke-FleetDispatch($Manifest, [string]$Client, [string]$Directory, [string]$Prompt,
     [string]$Model = '', [string]$Name = '', [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '') {
-    if ($Client -cnotin @('Claude', 'Codex')) {
+    if (-not (Test-FleetTextIn $Client @('Claude', 'Codex'))) {
         throw "Dispatch supports Claude or Codex only: $Client"
     }
     if ([string]::IsNullOrWhiteSpace($Prompt)) {
@@ -695,7 +695,7 @@ function Invoke-FleetDispatch($Manifest, [string]$Client, [string]$Directory, [s
         throw "The selected client is unavailable: $Client"
     }
     Assert-FleetDirectExecutable $executable $Client
-    if ($Client -ceq 'Claude') {
+    if ([string]::Equals($Client, 'Claude', [StringComparison]::Ordinal)) {
         # Claude reads an argument that starts with - as an option, so such a prompt would not reach the session.
         # Ordinal, as Python reads it: StartsWith(string) follows culture rules, which skip a leading U+00AD or U+001C.
         if ($Prompt.TrimStart().StartsWith('-', [StringComparison]::Ordinal)) { throw 'A Claude dispatch prompt cannot start with -. Start it with a word.' }

@@ -39,6 +39,10 @@ GIT_OVERRIDE_ENV = {
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 }
+# A name is compared with GIT_OVERRIDE_ENV by ASCII case only, as Windows does (OrdinalIgnoreCase, the case rule of its environment
+# names), so it blocks GIT_dir on every platform, though Linux names are case sensitive. str.upper() would also map U+0131
+# (dotless i) and U+017F (long s) to ASCII letters, and so would refuse a name that Windows accepts and that is not a Git variable.
+ASCII_UPPER = {code: code - 32 for code in range(ord("a"), ord("z") + 1)}
 JOB_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")  # \Z: $ would also accept an ID that ends with a newline
 TAB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9 _-]{0,31}\Z")
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
@@ -146,7 +150,7 @@ def parse_job_env(job: dict[str, Any], job_id: str) -> dict[str, str] | None:
             raise ValueError(f"The Jobs Env key {k} for {job_id} cannot start with '-', because env would read it as an option.")
         if k.endswith(";"):  # the argument that reaches tmux is NAME=value, or the NAME after -u when the value is empty
             raise ValueError(f"The Jobs Env key {k} for {job_id} cannot end with a semicolon, because tmux reads it as a command separator.")
-        if k.upper() in GIT_OVERRIDE_ENV:
+        if k.translate(ASCII_UPPER) in GIT_OVERRIDE_ENV:
             raise ValueError(f"The Jobs Env cannot override Git source variables: {k}")
         if v.endswith(";"):  # the argument that reaches tmux is NAME=value
             raise ValueError(f"The Jobs Env value of {k} for {job_id} cannot end with a semicolon, because tmux reads it as a command separator.")
@@ -848,6 +852,12 @@ def _parse_ip(text: str) -> str | None:
 GO_SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
+def blank(text: str) -> bool:
+    """.NET IsNullOrWhiteSpace: empty, or only the white space of GO_SPACE."""
+    return not text.strip(GO_SPACE)
+
+
+
 def _go_port(port: str, default: int) -> int:
     """Go strconv.ParseInt(port, 10, 32) and Ollama's 0..65535 check, else the default. Never converts a long string."""
     match = re.fullmatch(r"([+-]?)([0-9]+)", port)
@@ -1134,13 +1144,13 @@ def git_status(directory: str) -> dict[str, Any]:
     ahead = None
     behind = None
     dirty = 0
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split(chr(10)):  # not splitlines(): PowerShell splits at line breaks only
         if line.startswith("# branch.oid "):
-            oid = line[13:].strip()
+            oid = line[13:].strip(GO_SPACE)
             if oid and oid != "(initial)":
                 head = oid
         elif line.startswith("# branch.head "):
-            branch = line[14:].strip()
+            branch = line[14:].strip(GO_SPACE)
         elif line.startswith("# branch.ab "):
             m = re.match(r"^# branch\.ab \+([0-9]+) -([0-9]+)\Z", line)
             if m:
@@ -1239,9 +1249,9 @@ def status_snapshot(manifest: dict[str, Any], install_root: Path, job_id: str = 
 
 
 def _assert_safe_rel_copy_path(raw: str) -> str:
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str) or blank(raw):
         raise ValueError("Worktree copy path cannot be empty.")
-    cleaned = raw.strip()
+    cleaned = raw.strip(GO_SPACE)
     if os.path.isabs(cleaned) or cleaned.startswith(("/", "\\")) or ":" in cleaned:
         raise ValueError(f"Worktree copy path must be relative: {cleaned}")
     if "*" in cleaned or "?" in cleaned:
@@ -1267,8 +1277,8 @@ def get_relative_copy_paths(repo_root: Path, manifest: dict[str, Any] | None = N
                 raise ValueError(".worktreeinclude cannot be a symlink.")
             if not inc_path.is_file() or inc_path.stat().st_size > MAX_INCLUDE_BYTES:
                 raise ValueError(".worktreeinclude is invalid or exceeds 64 KiB.")
-            for line in inc_path.read_text(encoding="utf-8").splitlines():
-                trimmed = line.strip()
+            for line in inc_path.read_text(encoding="utf-8").split(chr(10)):  # not splitlines(): it also breaks at U+001C, U+0085, U+2028
+                trimmed = line.strip(GO_SPACE)
                 if not trimmed or trimmed.startswith("#"):
                     continue
                 raw_entries.append(trimmed)
@@ -1381,9 +1391,9 @@ def new_worktree(
 ) -> dict[str, Any]:
     repo_abs = ensure_absolute_path(repo, "Repository")
     target_abs = ensure_absolute_path(path, "Worktree path")
-    if not base_ref.strip() or base_ref.strip().startswith("-"):
+    if blank(base_ref) or base_ref.strip(GO_SPACE).startswith("-"):
         raise ValueError(f"Invalid base ref: {base_ref}")
-    if branch and branch.strip().startswith("-"):
+    if not blank(branch) and branch.strip(GO_SPACE).startswith("-"):
         raise ValueError(f"Invalid branch name: {branch}")
     if os.path.exists(target_abs):
         raise ValueError(f"The target worktree path already exists: {target_abs}")
@@ -1412,7 +1422,7 @@ def new_worktree(
     cmd = ["git", "-C", repo_abs, "worktree", "add"]
     if lock:
         cmd.append("--lock")
-    cmd.extend(["-b", branch, target_abs, base_ref] if branch else ["--detach", target_abs, base_ref])
+    cmd.extend(["-b", branch, target_abs, base_ref] if not blank(branch) else ["--detach", target_abs, base_ref])
     add_proc = subprocess.run(cmd, capture_output=True, text=True)
     if add_proc.returncode != 0:
         raise RuntimeError(f"git worktree add failed: {add_proc.stderr.strip()}")
@@ -1463,9 +1473,9 @@ def clean_worktree(
     found = False
     is_locked = False
     matched = False
-    for line in wt_list_proc.stdout.splitlines():
+    for line in wt_list_proc.stdout.split(chr(10)):  # not splitlines(): PowerShell splits at line breaks only
         if line.startswith("worktree "):
-            wt_real = resolve_final_dir(line[9:].strip())
+            wt_real = resolve_final_dir(line[9:].strip(GO_SPACE))
             matched = wt_real == canon_target
             if matched:
                 found = True
@@ -1501,13 +1511,13 @@ def clean_worktree(
             raise ValueError(f"Worktree has {unpushed} unpushed commit(s) ahead of {up_proc.stdout.strip()}.")
 
     merge_target = ""
-    if base_ref:
-        if base_ref.strip().startswith("-"):
+    if not blank(base_ref):
+        if base_ref.strip(GO_SPACE).startswith("-"):
             raise ValueError(f"Invalid base_ref: {base_ref}")
-        chk = subprocess.run(["git", "-C", common_parent, "rev-parse", "--verify", f"{base_ref.strip()}^{{commit}}"], capture_output=True, text=True)
+        chk = subprocess.run(["git", "-C", common_parent, "rev-parse", "--verify", f"{base_ref.strip(GO_SPACE)}^{{commit}}"], capture_output=True, text=True)
         if chk.returncode != 0:
             raise ValueError(f"Base ref not found: {base_ref}")
-        merge_target = base_ref.strip()
+        merge_target = base_ref.strip(GO_SPACE)
     else:
         for cand in ("origin/HEAD", "refs/heads/main", "refs/heads/master", "refs/heads/develop", "HEAD"):
             chk = subprocess.run(["git", "-C", common_parent, "rev-parse", "--verify", f"{cand}^{{commit}}"], capture_output=True, text=True)
@@ -1566,9 +1576,9 @@ def open_tab(
     exe = ensure_absolute_path(str(manifest.get(client, "")), client)
     if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
         raise ValueError(f"The configured executable is unavailable: {client}")
-    if branch and branch.strip().startswith("-"):
+    if not blank(branch) and branch.strip(GO_SPACE).startswith("-"):
         raise ValueError(f"Invalid branch name: {branch}")
-    if not base_ref.strip() or base_ref.strip().startswith("-"):
+    if blank(base_ref) or base_ref.strip(GO_SPACE).startswith("-"):
         raise ValueError(f"Invalid base ref: {base_ref}")
     # As on Windows, where Windows Terminal reads a semicolon in these as a command separator. tmux does the same.
     if ";" in exe:
@@ -1582,7 +1592,7 @@ def open_tab(
     new_candidate: tuple[str, str] | None = None
     target_dir = directory
     if not target_dir:
-        if not branch or not repository:
+        if blank(branch) or blank(repository):
             raise ValueError("--open-tab requires either --directory or both --repository and --branch.")
         repo_abs = ensure_absolute_path(repository, "Repository")
         top_proc = subprocess.run(["git", "-C", repo_abs, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
@@ -1601,7 +1611,7 @@ def open_tab(
 
     if ";" in target_dir:
         raise ValueError(f"The --open-tab directory cannot contain a semicolon: {target_dir}")
-    win_name = tab_title.strip() if tab_title.strip() else (f"{client}:{branch}" if branch else f"{client}:{os.path.basename(target_dir)}")
+    win_name = tab_title.strip(GO_SPACE) if not blank(tab_title) else (f"{client}:{branch}" if not blank(branch) else f"{client}:{os.path.basename(target_dir)}")
     if ";" in win_name:  # a branch name can hold one
         raise ValueError("A tmux argument cannot contain a semicolon, because tmux reads it as a command separator.")
     pane = pane_command(exe, resolved_args)  # refused here too, before the worktree exists
@@ -1647,7 +1657,7 @@ def open_tab(
 def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, directory: str, prompt: str, model: str = "", name: str = "", profile: str = "") -> dict[str, Any]:
     if client not in ("Claude", "Codex"):
         raise ValueError(f"Dispatch supports Claude or Codex only: {client}")
-    if not prompt.strip():
+    if blank(prompt):
         raise ValueError("Dispatch requires a non-empty --prompt.")
     dir_abs = ensure_absolute_path(directory, "Directory")
     if not os.path.isdir(dir_abs):
@@ -1658,9 +1668,9 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
         if prompt.lstrip(GO_SPACE).startswith("-"):
             raise ValueError("A Claude dispatch prompt cannot start with -. Start it with a word.")
         cmd = [exe, "--bg"]
-        if model:
+        if not blank(model):
             cmd.extend(["--model", model])
-        if name:
+        if not blank(name):
             cmd.extend(["--name", name])
         cmd.append(prompt)
         proc = subprocess.run(cmd, cwd=dir_abs, capture_output=True, text=True)
@@ -1673,7 +1683,7 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
     # A random name, as on Windows: two dispatches in the same millisecond must not share a log or a prompt file.
     log_path = state_dir / f"dispatch-codex-{uuid.uuid4().hex}.jsonl"
     cmd = [exe, "exec", "-C", dir_abs, "--json"]
-    if model:
+    if not blank(model):
         cmd.extend(["-m", model])
     # codex exec reads its prompt from standard input when the prompt argument is -, as on Windows. A prompt in the
     # arguments would be read as an option or as a subcommand such as review. surrogateescape gives back the bytes of an
@@ -1687,7 +1697,7 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
 
 
 def queue_message(manifest: dict[str, Any], thread: str, message: str, resume: bool = False) -> dict[str, Any]:
-    if not thread.strip() or not message.strip():
+    if blank(thread) or blank(message):
         raise ValueError("Queue requires --thread and --message.")
     exe = ensure_absolute_path(str(manifest.get("Codex", "")), "Codex")
     cmd = [exe, "queue", "--thread", thread, "--message", message]
@@ -1746,10 +1756,10 @@ def init_manifest(manifest_path: Path, worktrees: list[str], layout: str = "Sing
 
 
 def update_source(manifest: dict[str, Any]) -> tuple[str, str, str]:
-    repo = str(manifest.get("UpdateRepo", DEFAULT_UPDATE_REPO)).strip() or DEFAULT_UPDATE_REPO
+    repo = str(manifest.get("UpdateRepo", DEFAULT_UPDATE_REPO)).strip(GO_SPACE) or DEFAULT_UPDATE_REPO
     if not REPO_SLUG_RE.match(repo):
         raise ValueError("The UpdateRepo manifest field is invalid.")
-    transport = manifest.get("UpdateTransport") or "https"
+    transport = str(manifest.get("UpdateTransport") or "").strip(GO_SPACE) or "https"
     if str(transport) not in ("https", "gh"):
         raise ValueError("The UpdateTransport manifest field is invalid.")
     prefix = str(manifest.get("UpdatePathPrefix", ""))
@@ -1782,10 +1792,10 @@ def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, A
     receipt = update_json(receipt_path.read_text(encoding="utf-8"), "The Fleet installation receipt is invalid.") if receipt_path.exists() else {"ReleaseVersion": "0.0.0"}
     repo, transport, prefix = update_source(manifest)
     if transport == "gh":
-        head = subprocess.check_output(["gh", "api", "--hostname", "github.com", f"repos/{repo}/commits/main", "--jq", ".sha"], text=True, timeout=20).strip()
+        head = subprocess.check_output(["gh", "api", "--hostname", "github.com", f"repos/{repo}/commits/main", "--jq", ".sha"], text=True, timeout=20).strip(GO_SPACE)
         rel_text = subprocess.check_output(["gh", "api", "--hostname", "github.com", f"repos/{repo}/contents/{prefix}release.json?ref={head}", "-H", "Accept:application/vnd.github.raw+json"], text=True, timeout=20)
     else:
-        head = str(update_json(fetch_text(f"https://api.github.com/repos/{repo}/commits/main"), "The Fleet source commit is invalid.").get("sha", "")).strip()
+        head = str(update_json(fetch_text(f"https://api.github.com/repos/{repo}/commits/main"), "The Fleet source commit is invalid.").get("sha", "")).strip(GO_SPACE)
         rel_text = fetch_text(f"https://api.github.com/repos/{repo}/contents/{prefix}release.json?ref={head}", "application/vnd.github.raw+json")
     if not COMMIT40_RE.match(head):
         raise RuntimeError("The Fleet source commit is invalid.")
