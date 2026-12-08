@@ -269,9 +269,10 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
     # A job that a launch adds to a running session must not share a directory with a job that the session holds, and the record
     # of the session lists IDs only. So every pair of jobs in the manifest is checked, except two jobs that the launch selects,
     # which get the Git based check below. The check compares the directories that the manifest names now, as text, with the
-    # limit of assert_distinct_directories. It cannot see a job that was renamed after the session started: launch_tmux adds
-    # nothing to a session that holds a job that the manifest no longer lists. Unlike Windows, which focuses an open job for
-    # -Job, Unix opens nothing for a job that the session already holds.
+    # limit of assert_distinct_directories. Limit: it cannot see an edit of the manifest while jobs run. A renamed job, or a
+    # job that moved while another job now names its old directory, can put two agents into one worktree, as the README says;
+    # launch_tmux only adds nothing to a session that holds a job that the manifest no longer lists. Unlike Windows, which
+    # focuses an open job for -Job, Unix opens nothing for a job that the session already holds.
     if job_id:
         assert_distinct_directories(raw_jobs, [job_id])
     if job_ids is not None:
@@ -670,6 +671,8 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
         for token in re.split(r"[\s,]+", text):
             if not token:
                 continue
+            if re.fullmatch(r"[0-9]{1,4}", token):
+                token = str(int(token))  # "05" is entry 5, as "01" is entry 1
             if token == "d" or token == str(dont_ask_number):
                 dont_ask = not dont_ask
             elif token == str(ollama_number):

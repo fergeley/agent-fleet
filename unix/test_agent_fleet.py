@@ -674,6 +674,12 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertTrue(self.prompt(["d", ""])[0]["DontAskAgain"])
         self.assertFalse(self.prompt(["d", "d", ""])[0]["DontAskAgain"])
 
+    def test_prompt_reads_a_number_with_leading_zeros_as_the_same_entry(self) -> None:
+        # Pass 16: "01" toggled job 1, but "03" (ollama) and "04" (do not ask again) were unknown entries.
+        result, shown = self.prompt(["01 03 004", ""])
+        self.assertNotIn("Unknown entry", shown)
+        self.assertEqual(result, {"Jobs": {"job-1": False, "job-2": True}, "Ollama": True, "DontAskAgain": True})
+
     def test_prompt_cancel_and_unknown_input(self) -> None:
         self.assertIsNone(self.prompt(["q"])[0])
         self.assertIsNone(self.prompt([EOFError()])[0])
