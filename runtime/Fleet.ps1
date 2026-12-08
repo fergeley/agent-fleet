@@ -43,10 +43,15 @@ param(
     [switch]$ProbeNotifications,
     [string]$ConfigRoot = '',
     [switch]$IgnoreEnvironment,
+    [switch]$SelectLaunch,
+    [switch]$Select,
+    [scriptblock]$LaunchSelector = $null,
+    [string]$LaunchChoice = '',
     [string]$InstallRoot = $PSScriptRoot
 )
 
 $ErrorActionPreference = 'Stop'
+if (($Select -or $LaunchSelector) -and -not $SelectLaunch) { Write-Error '-Select and -LaunchSelector require -SelectLaunch.' -ErrorAction Continue; exit 2 }
 if ($Json -and -not $Status) { Write-Error '-Json requires -Status.' -ErrorAction Continue; exit 2 }
 if ($Watch -and -not $Status) { Write-Error '-Watch requires -Status.' -ErrorAction Continue; exit 2 }
 if ($Watch -and $Json) { Write-Error '-Watch cannot be combined with -Json.' -ErrorAction Continue; exit 2 }
@@ -111,7 +116,28 @@ if ($notificationCommands.Count -eq 1) {
 }
 
 $manifestPath = Get-FleetManifestPath $InstallRoot $Profile
-$manifestForOps = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) { Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json } else { $null }
+# -SelectLaunch reads the manifest itself, so that a manifest it cannot read does not stop it.
+$manifestForOps = if (-not $SelectLaunch -and (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $manifestPath -Raw) } else { $null }
+
+# Start-Fleet runs this before it takes the launch lock. It prints one JSON line: Result is launch, cancel or error. Without
+# -Select, a manifest that cannot be read, or whose job list cannot launch, lets the launch go on with Reason 'manifest', so that
+# the launch reports the real error once. Start-Fleet says nothing about it. Any other failure of the selector has Reason 'unavailable'.
+if ($SelectLaunch) {
+    $selectStage = 'manifest'
+    try {
+        if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "The Fleet manifest is missing: $manifestPath" }
+        $selectManifest = ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $manifestPath -Raw)
+        [void](Get-FleetJobIds $selectManifest)
+        $selectStage = 'selector'
+        $interactive = if ($LaunchSelector) { $true } else { Test-FleetInteractiveSession }
+        $decision = Invoke-FleetLaunchSelection $selectManifest $InstallRoot $Profile ([bool]$Select) $interactive $LaunchSelector
+    } catch {
+        if ($Select) { throw }
+        $decision = [pscustomobject]@{ Result = 'launch'; Prompted = $false; Reason = $(if ($selectStage -ceq 'manifest') { 'manifest' } else { 'unavailable' }); Message = $_.Exception.Message }
+    }
+    $decision | ConvertTo-Json -Compress -Depth 4
+    exit 0
+}
 
 if ($NewWorktree) {
     $repo = if ([string]::IsNullOrWhiteSpace($Repository)) { (Get-Location).Path } else { $Repository }
@@ -195,21 +221,74 @@ if ($PrintPlan) {
     exit 0
 }
 
-$outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile
+# A full launch opens the jobs of the saved launch selection and starts the services that it selects. -Job,
+# -ResetPending and -Arrange act on jobs only.
+# Start-Fleet passes the choice that the selector returned in -LaunchChoice. Without it no selector ran, and the saved file decides.
+$launchSelection = $null
+if (-not $Job -and -not $ResetPending -and -not $Arrange) {
+    $launchSelection = if ($LaunchChoice) { Get-FleetChosenLaunchSelection $manifest $LaunchChoice } else { Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile }
+}
+# Assigned directly: an if expression would turn an empty selection into $null, which means every job.
+$launchIds = $null
+if ($launchSelection) { $launchIds = [string[]]@($launchSelection.SelectedJobs) }
+$outcome = $null
+$ollama = $null
+$batchError = $null
+try {
+    $outcome = Invoke-FleetJobBatch $manifest $Job ([bool]$ResetPending) ([bool]$Arrange) $stateDirectory $lockHash $InstallRoot $Profile -LaunchIds $launchIds
+} catch {
+    $batchError = $_
+}
+# After the windows, so that a missing or slow server never holds them back. A job that fails to launch, even with an
+# exception, does not stop it: the two do not affect each other. This is not a finally block: Ctrl+C stops the pipeline,
+# which runs a finally block but no catch block and no code after the try, and it must not start a hidden server.
+if ($launchSelection) {
+    $ollama = if ($launchSelection.Ollama) { Start-FleetOllamaServer $manifest } else { Get-FleetOllamaState $manifest $false }
+    if ($null -eq $outcome -and $ollama.State -ceq 'unavailable' -and -not $Quiet) { Write-Warning "Agent Fleet could not start ollama serve. $($ollama.Message)" }
+}
+if ($batchError) {
+    # A quiet launch shows one popup, so it names the ollama failure too. A terminal already printed it as a warning.
+    if ($Quiet -and $ollama -and $ollama.State -ceq 'unavailable') {
+        throw "$($batchError.Exception.Message)`n`nAgent Fleet could not start ollama serve. $($ollama.Message)"
+    }
+    throw $batchError
+}
+$sideNotice = ''
+if ($launchSelection) {
+    $outcome | Add-Member -NotePropertyName Launch -NotePropertyValue (New-FleetLaunchReport $launchSelection $ollama)
+    if ($ollama.State -ceq 'unavailable') { $sideNotice = "Agent Fleet could not start ollama serve. $($ollama.Message)" }
+    # The selector asks again when the choice selects nothing, so only a session that cannot ask gets here.
+    if (@($launchSelection.SelectedJobs).Count -eq 0 -and -not $launchSelection.Ollama) {
+        $sideNotice = 'Agent Fleet started nothing, because your saved choice selects no job and no service. Run agent-fleet -Select to choose again.'
+    }
+}
 $outcome | ConvertTo-Json -Depth 8
-if ($outcome.Result -in @('partial', 'error')) {
+$launchFailed = $outcome.Result -in @('partial', 'error')
+if ($sideNotice -and -not $Quiet) { Write-Warning $sideNotice }
+# A quiet launch shows one notice: when a job failed too, the job notice below carries this one.
+if ($sideNotice -and $Quiet -and -not $launchFailed) {
+    try {
+        $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sideNotice))
+        $popup = "`$null = (New-Object -ComObject WScript.Shell).Popup([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$text')), 30, 'Agent Fleet', 48)"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popup))
+        Start-Process -FilePath $manifest.PowerShell -ArgumentList "-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand $encoded" -WindowStyle Hidden
+    } catch { }
+}
+if ($launchFailed) {
+    $launchNotice = Format-FleetLaunchNotice $outcome $Profile
+    if ($sideNotice) { $launchNotice += "`n`n$sideNotice" }
     try {
         $notifyScript = Join-Path $InstallRoot 'notifications/FleetNotify.ps1'
         $notifyReceipt = Join-Path $InstallRoot 'notifications/install.json'
         if ((Test-Path -LiteralPath $notifyScript -PathType Leaf) -and (Test-Path -LiteralPath $notifyReceipt -PathType Leaf)) {
-            & $notifyScript -Client Fleet -Event error -Message (Format-FleetLaunchNotice $outcome $Profile) -Root (Join-Path $InstallRoot 'notifications') | Out-Null
+            & $notifyScript -Client Fleet -Event error -Message $launchNotice -Root (Join-Path $InstallRoot 'notifications') | Out-Null
         }
     } catch { }
     if ($Quiet) {
         # A quiet launch, such as the Startup shortcut, has no console. A separate process shows the notice,
         # so that the launch lock is not held while it waits for the person to close it.
         try {
-            $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Format-FleetLaunchNotice $outcome $Profile)))
+            $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($launchNotice))
             $popup = "`$null = (New-Object -ComObject WScript.Shell).Popup([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$text')), 0, 'Agent Fleet', 48)"
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popup))
             Start-Process -FilePath $manifest.PowerShell -ArgumentList "-NoLogo -NoProfile -WindowStyle Hidden -EncodedCommand $encoded" -WindowStyle Hidden

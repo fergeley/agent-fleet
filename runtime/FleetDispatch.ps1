@@ -54,7 +54,7 @@ function Get-FleetGitStatus([string]$Directory) {
         } elseif ($line.StartsWith('# branch.head ', [StringComparison]::Ordinal)) {
             $branch = $line.Substring(14).Trim()
         } elseif ($line.StartsWith('# branch.ab ', [StringComparison]::Ordinal)) {
-            if ($line -match '^\# branch\.ab \+(\d+) -(\d+)$') {
+            if ($line -match '^\# branch\.ab \+([0-9]+) -([0-9]+)\z') {
                 $ahead = [int]$Matches[1]
                 $behind = [int]$Matches[2]
             }
@@ -134,7 +134,8 @@ function Assert-FleetNoReparseAncestors([string]$Path, [string]$StopAt = '') {
 function Assert-FleetSafeRelativeCopyPath([string]$RelativePath) {
     if ([string]::IsNullOrWhiteSpace($RelativePath)) { throw 'Worktree copy path cannot be empty.' }
     $trimmed = $RelativePath.Trim()
-    if ([IO.Path]::IsPathRooted($trimmed) -or $trimmed.StartsWith('\') -or $trimmed.StartsWith('/') -or $trimmed.Contains(':')) {
+    # StartsWith(string) and -eq follow culture rules, which ignore control and format characters, so these compares are ordinal.
+    if ([IO.Path]::IsPathRooted($trimmed) -or $trimmed.StartsWith('\', [StringComparison]::Ordinal) -or $trimmed.StartsWith('/', [StringComparison]::Ordinal) -or $trimmed.Contains(':')) {
         throw "Worktree copy path must be relative to the repository root: $trimmed"
     }
     if ($trimmed.Contains('*') -or $trimmed.Contains('?')) {
@@ -142,7 +143,7 @@ function Assert-FleetSafeRelativeCopyPath([string]$RelativePath) {
     }
     $segments = $trimmed -split '[/\\]'
     foreach ($seg in $segments) {
-        if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..' -or $seg.Equals('.git', [StringComparison]::OrdinalIgnoreCase)) {
+        if ([string]::IsNullOrEmpty($seg) -or [string]::Equals($seg, '.', [StringComparison]::Ordinal) -or [string]::Equals($seg, '..', [StringComparison]::Ordinal) -or $seg.Equals('.git', [StringComparison]::OrdinalIgnoreCase)) {
             throw "Worktree copy path contains a blocked segment: $trimmed"
         }
     }
@@ -373,7 +374,7 @@ function Invoke-FleetOpenTab($Manifest, [string]$InstallRoot, [string]$Profile =
     [string]$Directory = '', [string]$Repository = '', [string]$Branch = '', [string]$BaseRef = 'main',
     [string]$TabTitle = '', [string]$TabColor = '', [string[]]$ClientArgs = $null,
     [switch]$Lock, [switch]$AllowWorktreeInclude, [switch]$PlanOnly) {
-    if ($Client -cnotin @('Codex', 'Claude', 'Antigravity', 'OpenCode')) {
+    if (-not (Test-FleetTextIn $Client @('Codex', 'Claude', 'Antigravity', 'OpenCode'))) {
         throw "OpenTab client is unsupported: $Client"
     }
     if (-not (Test-FleetProperty $Manifest $Client) -or [string]::IsNullOrWhiteSpace([string]$Manifest.$Client)) {
@@ -385,7 +386,7 @@ function Invoke-FleetOpenTab($Manifest, [string]$InstallRoot, [string]$Profile =
         throw "The selected client executable is unavailable: $Client"
     }
     if ($executable.Contains(';')) { throw "Client executable path cannot contain a semicolon: $executable" }
-    if ($TabColor -and $TabColor -cnotmatch '^#[0-9A-Fa-f]{6}$') {
+    if ($TabColor -and $TabColor -cnotmatch '^#[0-9A-Fa-f]{6}\z') {
         throw "The -TabColor value must be a #RRGGBB hex color: $TabColor"
     }
     if ($TabTitle -and $TabTitle.Contains(';')) {
@@ -541,7 +542,7 @@ function Remove-FleetWorktree([string]$Path, [string]$BaseRef = '', [string]$Ins
             $wtPath = Get-FleetFinalDirectoryPath ([IO.Path]::GetFullPath($text.Substring(9).Trim()))
             $inMatchedEntry = $wtPath.Equals($canonTarget, [StringComparison]::OrdinalIgnoreCase)
             if ($inMatchedEntry) { $foundEntry = $true }
-        } elseif ($inMatchedEntry -and ($text -eq 'locked' -or $text.StartsWith('locked ', [StringComparison]::Ordinal))) {
+        } elseif ($inMatchedEntry -and ([string]::Equals($text, 'locked', [StringComparison]::Ordinal) -or $text.StartsWith('locked ', [StringComparison]::Ordinal))) {
             $isLocked = $true
         }
     }
@@ -580,7 +581,7 @@ function Remove-FleetWorktree([string]$Path, [string]$BaseRef = '', [string]$Ins
     $unpushedCount = 0
     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($upstream)) {
         $cntRaw = (& git -C $canonTarget rev-list --count '@{u}..HEAD' 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $cntRaw -match '^\d+$') { $unpushedCount = [int]$cntRaw }
+        if ($LASTEXITCODE -eq 0 -and $cntRaw -match '^[0-9]+\z') { $unpushedCount = [int]$cntRaw }
         if ($unpushedCount -gt 0 -and -not $Force) {
             throw "Worktree has $unpushedCount unpushed commit(s) ahead of $($upstream.Trim()). Push or pass -Force."
         }
@@ -679,7 +680,7 @@ function Assert-FleetDirectExecutable([string]$Executable, [string]$Client) {
 
 function Invoke-FleetDispatch($Manifest, [string]$Client, [string]$Directory, [string]$Prompt,
     [string]$Model = '', [string]$Name = '', [string]$InstallRoot = $PSScriptRoot, [string]$Profile = '') {
-    if ($Client -cnotin @('Claude', 'Codex')) {
+    if (-not (Test-FleetTextIn $Client @('Claude', 'Codex'))) {
         throw "Dispatch supports Claude or Codex only: $Client"
     }
     if ([string]::IsNullOrWhiteSpace($Prompt)) {
@@ -695,9 +696,10 @@ function Invoke-FleetDispatch($Manifest, [string]$Client, [string]$Directory, [s
         throw "The selected client is unavailable: $Client"
     }
     Assert-FleetDirectExecutable $executable $Client
-    if ($Client -ceq 'Claude') {
+    if ([string]::Equals($Client, 'Claude', [StringComparison]::Ordinal)) {
         # Claude reads an argument that starts with - as an option, so such a prompt would not reach the session.
-        if ($Prompt.TrimStart().StartsWith('-')) { throw 'A Claude dispatch prompt cannot start with -. Start it with a word.' }
+        # Ordinal, as Python reads it: StartsWith(string) follows culture rules, which skip a leading U+00AD or U+001C.
+        if ($Prompt.TrimStart().StartsWith('-', [StringComparison]::Ordinal)) { throw 'A Claude dispatch prompt cannot start with -. Start it with a word.' }
         $argsList = [Collections.Generic.List[string]]::new()
         $argsList.Add('--bg')
         if (-not [string]::IsNullOrWhiteSpace($Model)) {

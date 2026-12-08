@@ -37,7 +37,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     exit $LASTEXITCODE
 }
 if (-not $IsWindows) { throw 'Agent Fleet requires Windows, PowerShell 7, and Windows Terminal.' }
-if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}$') {
+if ($Profile -and $Profile -cnotmatch '^[a-z][a-z0-9-]{0,31}\z') {
     throw "The Fleet profile name is invalid (use 1-32 lowercase letters, digits, or hyphens): $Profile"
 }
 if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
@@ -104,7 +104,7 @@ function Get-FleetInitWorktrees([string[]]$Explicit) {
     $porcelain = & git -C $PSScriptRoot worktree list --porcelain 2>$null
     if ($LASTEXITCODE -eq 0 -and $porcelain) {
         foreach ($line in @($porcelain)) {
-            if ($line -match '^worktree\s+(.+)$') {
+            if ($line -match '^worktree\s+(.+)\z') {
                 $path = [IO.Path]::GetFullPath($Matches[1].Trim())
                 if (Test-Path -LiteralPath $path -PathType Container) { $discovered.Add($path) }
             }
@@ -189,10 +189,13 @@ if ($Init) {
     foreach ($clientName in $clientNames) {
         $generated[$clientName] = $detectedClients[$clientName]
     }
+    # The optional headless ollama serve of the launch selector. Only the path is recorded, never a key or a token.
+    $detectedOllama = Find-FleetOllamaExecutable ([pscustomobject]@{})
+    if ($detectedOllama.Path) { $generated['Ollama'] = $detectedOllama.Path }
     $generated['Jobs'] = $initJobs.ToArray()
     $manifestText = $generated | ConvertTo-Json -Depth 6
 } elseif ($ImportManifest) {
-    $imported = Get-Content -LiteralPath $ImportManifest -Raw | ConvertFrom-Json
+    $imported = ConvertFrom-FleetManifestJson (Get-Content -LiteralPath $ImportManifest -Raw)
     $clean = [ordered]@{
         DefaultMode = 'Jobs'
         JobsLayout = if ($imported.PSObject.Properties.Match('JobsLayout').Count -gt 0 -and $imported.JobsLayout) { [string]$imported.JobsLayout } else { 'SingleWindow' }
@@ -205,7 +208,7 @@ if ($Init) {
             $clean[$clientName] = [string]$imported.$clientName
         }
     }
-    foreach ($optField in @('TabColors', 'WorktreeCopyFiles', 'AllowWorktreeInclude')) {
+    foreach ($optField in @('TabColors', 'WorktreeCopyFiles', 'AllowWorktreeInclude', 'Ollama', 'OllamaEnv')) {
         if ($imported.PSObject.Properties.Match($optField).Count -gt 0 -and $null -ne $imported.$optField) {
             $clean[$optField] = $imported.$optField
         }
@@ -215,7 +218,7 @@ if ($Init) {
 } else {
     $manifestText = Get-Content -LiteralPath $ManifestPath -Raw
 }
-$manifest = $manifestText | ConvertFrom-Json
+$manifest = ConvertFrom-FleetManifestJson $manifestText
 foreach ($field in @('PowerShell','Terminal')) {
     if ($manifest.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($manifest.$field) -or $manifest.$field.Contains('"')) {
         throw "The manifest field is missing or invalid: $field"
@@ -226,6 +229,11 @@ if ($manifest.PSObject.Properties.Match('DefaultMode').Count -gt 0 -and $manifes
     throw 'Agent Fleet 2.0 supports DefaultMode "Jobs" only.'
 }
 [void](Get-FleetJobsLayout $manifest)
+if ($manifest.PSObject.Properties.Match('Ollama').Count -gt 0 -and $null -ne $manifest.Ollama) {
+    $ollamaProblem = Get-FleetOllamaPathProblem $manifest.Ollama
+    if ($ollamaProblem) { throw $ollamaProblem }
+}
+[void](Get-FleetOllamaEnv $manifest)
 $jobs = @(Get-FleetJobDefinitions $manifest)
 if ($manifest.PowerShell -cmatch '[^\x00-\x7F]') { throw 'The PowerShell path must use ASCII characters only, because the command files are ASCII.' }
 if ($manifest.PowerShell.Contains('%')) { throw 'The PowerShell path must not contain a percent sign, because cmd expands it in the command files.' }
@@ -237,7 +245,7 @@ foreach ($field in $selectedClients) {
     if (-not (Test-Path -LiteralPath $manifest.$field -PathType Leaf)) { throw "The configured executable is unavailable: $field" }
 }
 $commandText = @('@echo off', ('"' + $manifest.PowerShell + '" -NoLogo -NoProfile -File "%LOCALAPPDATA%\AgentFleet\Start-Fleet.ps1" %*'), 'exit /b %ERRORLEVEL%') -join "`r`n"
-$ownCommand = '^@echo off\r\n"[^"]+" -NoLogo -NoProfile -File "%LOCALAPPDATA%\\AgentFleet\\Start-Fleet\.ps1" %\*\r\nexit /b %ERRORLEVEL%$'
+$ownCommand = '^@echo off\r\n"[^"]+" -NoLogo -NoProfile -File "%LOCALAPPDATA%\\AgentFleet\\Start-Fleet\.ps1" %\*\r\nexit /b %ERRORLEVEL%\z'
 foreach ($target in @($commandPath,$aliasPath)) {
     if (-not $ForceTakeover -and (Test-Path -LiteralPath $target) -and [IO.File]::ReadAllText($target).TrimEnd() -notmatch $ownCommand) {
         throw "An unrelated command already exists: $target (pass -ForceTakeover to replace existing launchers)."

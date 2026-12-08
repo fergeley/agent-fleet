@@ -6,6 +6,7 @@ The shorter `fleet` command is an alias.
 - `SingleWindow` (default) opens up to 4 tabs (max 4 panes per tab, 16 jobs total) in one Windows Terminal window.
 - `JobWindows` opens one independent Terminal window per job.
 - `Claude` opens `claude agents` and `Codex` opens `codex agents` by default; `OpenCode` supports multi-session CLI tabs; `Antigravity` (`agy`) runs one conversation per pane and scales across `Tab` groups or `-OpenTab`.
+- Before a full launch in an interactive session, a small dialog asks which jobs to open and whether to start a headless `ollama serve`. "Do not ask again" saves the choice in `launch-preferences.json`. `agent-fleet -Select` shows the dialog again. Fleet never stops the `ollama serve` that it starts. The dialog needs the `Start-Fleet.ps1` of release 2.4.0 or later, and `-Update` does not replace that file: if no dialog appears after an update, install Agent Fleet again.
 - `-Profile <name>` isolates `profiles/<name>/manifest.json`, state, and window identity per workspace.
 - `-Status` names the configured client and adds `(live: ...)` when the open window still runs another client. Close the affected Fleet window(s), then relaunch to apply the manifest.
 - `-Status [-Watch]`, `-NewWorktree`, `-OpenTab`, `-CleanWorktree`, `-Dispatch`, and `-Queue` manage sessions and worktrees safely.

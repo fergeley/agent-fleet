@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'FleetSources.ps1')
 Assert-FleetProfileName $Profile
 $contextPane = $Pane -ne 'None'
-$manifest = if ($contextPane) { $null } elseif ($null -ne $ManifestSnapshot) { $ManifestSnapshot } else { Get-Content -LiteralPath (Get-FleetManifestPath $InstallRoot $Profile) -Raw | ConvertFrom-Json }
+$manifest = if ($contextPane) { $null } elseif ($null -ne $ManifestSnapshot) { $ManifestSnapshot } else { ConvertFrom-FleetManifestJson (Get-Content -LiteralPath (Get-FleetManifestPath $InstallRoot $Profile) -Raw) }
 
 if ($Pane -ne 'None') {
     Assert-FleetAbsolutePath $Directory
@@ -56,7 +56,11 @@ if ($Pane -ne 'None') {
             foreach ($prop in $context.NativeEnv.PSObject.Properties) {
                 $existing = [Environment]::GetEnvironmentVariable($prop.Name, 'Process')
                 if ($null -eq $existing) { $addedEnv.Add($prop.Name) } else { $savedEnv[$prop.Name] = $existing }
-                [Environment]::SetEnvironmentVariable($prop.Name, [string]$prop.Value, 'Process')
+                # An empty value removes the variable on every platform and PowerShell version. SetEnvironmentVariable with ''
+                # deletes it on .NET 8 and earlier but sets it empty on .NET 9 and later, so the removal is asked for by [NullString].
+                # Length, not -ceq '': culture rules would also remove a value that holds only U+00AD or U+200B.
+                $envValue = [string]$prop.Value
+                [Environment]::SetEnvironmentVariable($prop.Name, $(if ($envValue.Length -eq 0) { [NullString]::Value } else { $envValue }), 'Process')
             }
         }
         $global:LASTEXITCODE = 0
@@ -65,7 +69,8 @@ if ($Pane -ne 'None') {
         $invocation.ExitCode = $LASTEXITCODE
         Write-FleetInvocationRecord $invocationPath $invocation $true
     } finally {
-        foreach ($name in $addedEnv) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
+        # A plain $null reaches SetEnvironmentVariable as '', which .NET 9 and later sets instead of removing.
+        foreach ($name in $addedEnv) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
         foreach ($entry in $savedEnv.GetEnumerator()) { [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process') }
     }
     return
@@ -75,18 +80,25 @@ if (-not $PrintPlan) {
     throw 'Open-Fleet.ps1 supports -PrintPlan or pane execution; launch via Fleet.ps1 or Start-Fleet.ps1.'
 }
 
+. (Join-Path $PSScriptRoot 'FleetJobs.ps1')
 $layout = Get-FleetJobsLayout $manifest
 $openFleetPath = $PSCommandPath
-$planned = @(Get-FleetJobs $manifest $InstallRoot $openFleetPath $Job $Profile)
+# A plan without -Job shows the saved launch selection, as a launch would apply it.
+$launchSelection = if (-not $Job) { Get-FleetSavedLaunchSelection $manifest $InstallRoot $Profile } else { $null }
+$planIds = $null
+if ($launchSelection) { $planIds = [string[]]@($launchSelection.SelectedJobs) }
+$launch = if ($launchSelection) { New-FleetLaunchReport $launchSelection (Get-FleetOllamaState $manifest $launchSelection.Ollama) } else { $null }
+$planned = if ($null -ne $planIds -and $planIds.Count -eq 0) { @() } else { @(Get-FleetJobs $manifest $InstallRoot $openFleetPath $Job $Profile $planIds) }
 $tabColors = Get-FleetTabColors $manifest
 $lockHash = Get-FleetLaunchLockHash $InstallRoot $Profile
 if ($layout -ceq 'SingleWindow' -and -not $Job) {
-    $single = New-FleetSingleWindowPlan $manifest.PowerShell $openFleetPath $InstallRoot $lockHash $planned[0].WindowNonce $planned $tabColors $Profile
+    $singleWindows = if (@($planned).Count -gt 0) { @(New-FleetSingleWindowPlan $manifest.PowerShell $openFleetPath $InstallRoot $lockHash $planned[0].WindowNonce $planned $tabColors $Profile) } else { @() }
     [pscustomobject]@{
         Mode = 'Jobs'
         Layout = 'SingleWindow'
         Profile = if ($Profile) { $Profile } else { $null }
-        Windows = @($single)
+        Windows = @($singleWindows)
+        Launch = $launch
     } | ConvertTo-Json -Depth 9
 } else {
     $windows = foreach ($jobPlan in $planned) {
@@ -108,5 +120,6 @@ if ($layout -ceq 'SingleWindow' -and -not $Job) {
         Layout = $layout
         Profile = if ($Profile) { $Profile } else { $null }
         Windows = @($windows)
+        Launch = $launch
     } | ConvertTo-Json -Depth 9
 }

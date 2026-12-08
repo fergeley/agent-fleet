@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$Version)
 
 $ErrorActionPreference = 'Stop'
-if ($Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'The Fleet release version is invalid.' }
+if ($Version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') { throw 'The Fleet release version is invalid.' }
 . (Join-Path $PSScriptRoot 'runtime/FleetUpdate.ps1')
 $files = [ordered]@{}
 foreach ($name in Get-FleetUpdateFiles 3) {

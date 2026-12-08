@@ -356,7 +356,12 @@ $record = [ordered]@{
 } finally {
     $closed = Close-ProbeWindows
 
-    foreach ($name in $savedVariables.Keys) { [Environment]::SetEnvironmentVariable($name, $savedVariables[$name], 'Process') }
+    # A variable that was not set is removed again. [NullString]::Value is passed to the call itself, because a $null that an
+    # expression returns can reach it as an empty string, which would leave the variable set and empty.
+    foreach ($name in $savedVariables.Keys) {
+        if ($null -eq $savedVariables[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+        else { [Environment]::SetEnvironmentVariable($name, [string]$savedVariables[$name], 'Process') }
+    }
     if ($passed -and $closed) {
         Start-Sleep -Seconds 1
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

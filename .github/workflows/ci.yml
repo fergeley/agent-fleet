@@ -36,5 +36,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Install tmux for the real tmux tests
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install tmux
+          else
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
       - name: Run Unix backend tests
         run: python3 -m unittest discover -s unix -p "test_*.py" -v
