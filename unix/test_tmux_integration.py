@@ -206,6 +206,36 @@ class RealTmuxTests(unittest.TestCase):
         self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-3"])
         self.assertEqual(self.window_panes(session), [1, 1])
 
+    def test_a_session_that_holds_a_job_that_the_manifest_no_longer_lists_gets_nothing_added(self) -> None:
+        # Pass 15: the record holds job IDs only. A job that was renamed (same directory, new ID) counted as missing, so a second
+        # agent opened next to the one that ran in that worktree. Fleet now adds nothing and says how to start again.
+        session = self.name("single")
+        line = (
+            f"tmux session {session} holds jobs that the manifest no longer lists (job-1), so Fleet adds nothing to it. "
+            f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open the selected jobs.\n"
+        )
+        ready = f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"
+        renamed = self.manifest("SingleWindow", "Claude", "Claude")
+        self.assertEqual(self.launch(renamed)[0], 0)
+        before = self.pane_ids(session)
+        renamed["Jobs"][0]["Id"] = "job-9"
+        self.assertEqual(self.launch(renamed), (1, line + ready))
+        self.assertEqual((self.pane_ids(session), af.tmux_session_jobs(session)), (before, ["job-1", "job-2"]))
+        # a job that was removed, while the session lacks another job
+        self.tmux("kill-server")
+        manifest = self.manifest("SingleWindow", "Claude", "Claude", "Claude")
+        self.assertEqual(self.launch(manifest, ["job-1", "job-2"])[0], 0)
+        before = self.pane_ids(session)
+        del manifest["Jobs"][0]
+        self.assertEqual(self.launch(manifest), (1, line + ready))
+        self.assertEqual((self.pane_ids(session), af.tmux_session_jobs(session)), (before, ["job-1", "job-2"]))
+        # a removed job that leaves nothing to add is no problem, and a session of manifest jobs still gets the missing ones
+        self.assertEqual(self.launch(manifest, ["job-2"]), (0, ready))
+        self.tmux("kill-server")
+        self.assertEqual(self.launch(manifest, ["job-2"])[0], 0)
+        self.assertEqual(self.launch(manifest), (0, ready))
+        self.assertEqual(af.tmux_session_jobs(session), ["job-2", "job-3"])
+
     def test_a_job_that_shares_a_directory_with_another_job_is_refused_before_tmux_runs(self) -> None:
         # Pass 14: --job job-2 was added to a session that held job-1, in the same directory, so two agents shared a worktree.
         manifest = self.manifest("SingleWindow", "Claude", "Claude", "Claude")

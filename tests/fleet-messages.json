@@ -1,7 +1,7 @@
 {
  "_rules": [
   "Test-only fixture: tests/Test-Fleet.ps1 and unix/test_agent_fleet.py read it; the runtime keeps its own literals.",
-  "Substitute the platform values first, then the item values. N6 and N7 are printed only on macOS and Linux: N6 for a JobWindows session that lacks its job, N7 for a SingleWindow session of an older Fleet. The -Select / --select message for a session that cannot ask is platform wording and is not here.",
+  "Substitute the platform values first, then the item values. N6, N7 and N10 are printed only on macOS and Linux: N6 for a JobWindows session that lacks its job, N7 for a SingleWindow session of an older Fleet, N10 for a SingleWindow session that holds a job that the manifest no longer lists. The -Select / --select message for a session that cannot ask is platform wording and is not here.",
   "status.launch: {remembered} is ', remembered' when DontAskAgain is true, else empty; {selected} is the selected IDs joined by ', ' or 'no jobs'; {skipped} is '; skipped: ' plus the skipped IDs joined by ', ' when any, else empty. status.ollama: {hostSuffix} is ' ({Host})' when Host is not null or empty, else empty."
  ],
  "platform": {
@@ -44,6 +44,7 @@
   "N7b": "{select} only applies to a full launch and cannot be combined with {flags}.",
   "N8": "Jobs {a} and {b} use the same worktree: {dir}",
   "N9": "The Jobs directory for {id} cannot contain a NUL character.",
+  "N10": "tmux session {session} holds jobs that the manifest no longer lists ({ids}), so Fleet adds nothing to it. Close it (tmux kill-session -t {session}) and run agent-fleet again to open the selected jobs.",
   "status.launch": "Launch selection ({Selection}{remembered}): {selected}{skipped}",
   "status.problem": "Launch preferences: {Problem}",
   "status.ollama": "ollama serve: {State}{hostSuffix}",

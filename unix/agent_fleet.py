@@ -266,9 +266,12 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
     if job_id and len(definitions) != 1:
         raise ValueError(f"The Jobs ID is not configured: {job_id}")
 
-    # As on Windows, where -Job plans every job: a job that a launch adds to a running session must not share a directory
-    # with a job that the session already holds, and the record of the session lists IDs only. So the one job is checked
-    # against all the others, as a launch selection is against the jobs that it skips, by text, with the limit of that check.
+    # A job that a launch adds to a running session must not share a directory with a job that the session holds, and the record
+    # of the session lists IDs only. So every pair of jobs in the manifest is checked, except two jobs that the launch selects,
+    # which get the Git based check below. The check compares the directories that the manifest names now, as text, with the
+    # limit of assert_distinct_directories. It cannot see a job that was renamed after the session started: launch_tmux adds
+    # nothing to a session that holds a job that the manifest no longer lists. Unlike Windows, which focuses an open job for
+    # -Job, Unix opens nothing for a job that the session already holds.
     if job_id:
         assert_distinct_directories(raw_jobs, [job_id])
     if job_ids is not None:
@@ -1152,7 +1155,7 @@ def claude_sessions(claude_exe: str) -> dict[str, Any]:
             return empty
         parsed = json.loads(proc.stdout)
         return {"State": "observed", "Sessions": parsed if isinstance(parsed, list) else [parsed]}
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, RecursionError):
         return empty
 
 
@@ -1748,19 +1751,27 @@ def fetch_text(url: str, accept: str = "application/vnd.github+json") -> str:
         return data.decode("utf-8")
 
 
+def update_json(text: str, invalid: str) -> Any:
+    """json.loads, with the one-line error `invalid` for JSON that is nested too deeply, which raises RecursionError."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise RuntimeError(invalid) from None
+
+
 def run_self_update(install_root: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     receipt_path = install_root / "installation.json"
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.exists() else {"ReleaseVersion": "0.0.0"}
+    receipt = update_json(receipt_path.read_text(encoding="utf-8"), "The Fleet installation receipt is invalid.") if receipt_path.exists() else {"ReleaseVersion": "0.0.0"}
     repo, transport, prefix = update_source(manifest)
     if transport == "gh":
         head = subprocess.check_output(["gh", "api", "--hostname", "github.com", f"repos/{repo}/commits/main", "--jq", ".sha"], text=True, timeout=20).strip()
         rel_text = subprocess.check_output(["gh", "api", "--hostname", "github.com", f"repos/{repo}/contents/{prefix}release.json?ref={head}", "-H", "Accept:application/vnd.github.raw+json"], text=True, timeout=20)
     else:
-        head = str(json.loads(fetch_text(f"https://api.github.com/repos/{repo}/commits/main")).get("sha", "")).strip()
+        head = str(update_json(fetch_text(f"https://api.github.com/repos/{repo}/commits/main"), "The Fleet source commit is invalid.").get("sha", "")).strip()
         rel_text = fetch_text(f"https://api.github.com/repos/{repo}/contents/{prefix}release.json?ref={head}", "application/vnd.github.raw+json")
     if not COMMIT40_RE.match(head):
         raise RuntimeError("The Fleet source commit is invalid.")
-    rel = json.loads(rel_text)
+    rel = update_json(rel_text, "The Fleet release metadata is invalid.")
     # Protocol 3 added Windows files to the list that the Windows updater downloads. This updater takes agent_fleet.py only,
     # so it accepts both, as Get-FleetUpdateFiles does. type() is int refuses a float such as 2.0, which in would take, and a bool.
     if type(rel.get("Protocol")) is not int or rel["Protocol"] not in UPDATE_PROTOCOLS or not VERSION_RE.match(str(rel.get("Version", ""))):
@@ -2043,6 +2054,15 @@ def launch_tmux(
         held = tmux_session_jobs(session)
         missing = [job for job in session_plan.get("Jobs", []) if held is not None and job["Id"] not in held]
         if missing and plan.get("Layout") != "JobWindows":
+            # The record holds IDs only, so a job that was renamed or removed since cannot be matched to its worktree, and a
+            # job that names that worktree now would open next to the pane that still runs there. Fleet adds nothing.
+            gone = [name for name in held or [] if name not in manifest_job_ids(manifest)]
+            if gone:
+                say(
+                    f"tmux session {session} holds jobs that the manifest no longer lists ({', '.join(gone)}), so Fleet adds nothing to it. "
+                    f"Close it (tmux kill-session -t {session}) and run agent-fleet again to open the selected jobs."
+                )
+                continue
             missing_ids = [job["Id"] for job in missing]
             added: list[str] = []
             try:
@@ -2318,8 +2338,9 @@ def run_status(args: argparse.Namespace, manifest: dict[str, Any], install_root:
 
 # A refusal or a failed tool call is one line, not a Python traceback: these are the error types that Fleet raises for a
 # user fault or for a tool that failed (tmux, git, the file system, a timeout). SubprocessError covers a timeout and a
-# nonzero exit. A RecursionError or a NotImplementedError is a RuntimeError that only a bug raises, so it keeps its traceback.
-# Limit: a ValueError (or an OSError) that a bug raises prints as one line too, because Fleet raises both for user faults.
+# nonzero exit. A RecursionError that the JSON readers do not convert, or a NotImplementedError, is a RuntimeError that only a bug
+# raises, so it keeps its traceback. Limit: a ValueError, a RuntimeError or an OSError that a bug raises prints as one line too,
+# because Fleet raises all three for user faults.
 ONE_LINE_ERRORS = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 BUG_ERRORS = (RecursionError, NotImplementedError)
 

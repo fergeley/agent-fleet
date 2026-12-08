@@ -2263,6 +2263,11 @@ try {
         if ($lrRun.Text -notmatch 'Launch selection \(saved, remembered\): job-1, job-3; skipped: job-2' -or $lrRun.Text -notmatch "ollama serve: already-running \(127\.0\.0\.1:$lrPort\)") {
             throw "-Status text lacks the launch selection lines: $($lrRun.Text)"
         }
+        # The watch view formats the status on its own, and a merge once dropped these lines from it.
+        $lrRun = Invoke-TestStartFleet $lrStart @{ Status = $true; Watch = $true; MaxIterations = 1 }
+        if ($lrRun.Text -notmatch 'Launch selection \(saved, remembered\): job-1, job-3; skipped: job-2' -or $lrRun.Text -notmatch "ollama serve: already-running \(127\.0\.0\.1:$lrPort\)") {
+            throw "-Status -Watch text lacks the launch selection lines: $($lrRun.Text)"
+        }
         Stop-TestServeRuns $stubExe
         $lrRun = Invoke-TestStartFleet $lrStart @{ Status = $true; Json = $true }
         $lrLaunch = (ConvertFrom-TestJsonOutput $lrRun.Text).Launch
@@ -2370,6 +2375,7 @@ try {
         # 10h. Rules around the selection: distinct worktrees, a failing job, an unreadable manifest, and an empty remembered choice.
         $mfPath = Join-Path $lrRoot 'manifest.json'
         $mfValid = [IO.File]::ReadAllText($mfPath)
+        $dwOpenFleet = Join-Path $runtimeRoot 'Open-Fleet.ps1'
         # Two jobs in one worktree are refused also when the selection leaves one of them out, as long as the other directories are readable.
         $dwJobs = @(
             @{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] },
@@ -2386,7 +2392,7 @@ try {
             @{ Ids = [string[]]@('job-3'); Expected = $dwNamed })) {
             $dwMessage = ''
             if ($null -ne $dwCase.Ids) { Set-Item -Path Function:git -Value { throw 'A git command ran.' } }
-            try { [void](Get-FleetJobs $dwManifest $olRoot $swOpenFleet '' '' $dwCase.Ids) } catch { $dwMessage = $_.Exception.Message }
+            try { [void](Get-FleetJobs $dwManifest $olRoot $dwOpenFleet '' '' $dwCase.Ids) } catch { $dwMessage = $_.Exception.Message }
             finally { if (Test-Path -Path Function:git) { Remove-Item -Path Function:git } }
             if ($dwMessage -cne $dwCase.Expected) { throw "Jobs in one worktree gave '$dwMessage' for the selection '$($dwCase.Ids -join ',')', not '$($dwCase.Expected)'." }
         }
@@ -2394,7 +2400,7 @@ try {
             @{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] },
             @{ Id = 'job-2'; Client = 'Claude'; Directory = (Join-Path $tmpRoot 'no-such-worktree') },
             @{ Id = 'job-3'; Client = 'OpenCode'; Directory = $workers[2] }) '' 0
-        if (@(Get-FleetJobs $dwGone $olRoot $swOpenFleet '' '' ([string[]]@('job-1'))).Count -ne 1) { throw 'A skipped job with a missing directory blocked the selected job.' }
+        if (@(Get-FleetJobs $dwGone $olRoot $dwOpenFleet '' '' ([string[]]@('job-1'))).Count -ne 1) { throw 'A skipped job with a missing directory blocked the selected job.' }
         # A directory with a NUL blocks nothing when its job is skipped (GetFullPath refuses a NUL), and a selected job with one is
         # refused in one line, the same line as the Unix launcher gives.
         $dwNulDir = "$(Join-Path $tmpRoot 'nul-worktree')$([char]0)x"
@@ -2402,17 +2408,17 @@ try {
             @{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] },
             @{ Id = 'job-2'; Client = 'Claude'; Directory = $dwNulDir },
             @{ Id = 'job-3'; Client = 'OpenCode'; Directory = $dwNulDir }) '' 0
-        if (@(Get-FleetJobs $dwNul $olRoot $swOpenFleet '' '' ([string[]]@('job-1'))).Count -ne 1) { throw 'A skipped job with a NUL in its directory blocked the selected job.' }
+        if (@(Get-FleetJobs $dwNul $olRoot $dwOpenFleet '' '' ([string[]]@('job-1'))).Count -ne 1) { throw 'A skipped job with a NUL in its directory blocked the selected job.' }
         foreach ($nulCase in @(@{ Ids = [string[]]@('job-2'); Id = 'job-2' }, @{ Ids = [string[]]@('job-1', 'job-3'); Id = 'job-3' }, @{ Ids = $null; Id = 'job-2' })) {
             $nulMessage = ''
-            try { [void](Get-FleetJobs $dwNul $olRoot $swOpenFleet '' '' $nulCase.Ids) } catch { $nulMessage = $_.Exception.Message }
+            try { [void](Get-FleetJobs $dwNul $olRoot $dwOpenFleet '' '' $nulCase.Ids) } catch { $nulMessage = $_.Exception.Message }
             if ($nulMessage -cne (Get-TestMessage 'N9' @{ id = $nulCase.Id })) { throw "A selected job with a NUL in its directory gave '$nulMessage' for the selection '$($nulCase.Ids -join ',')'." }
         }
         # The NUL line is the answer whatever else is wrong with the directory: a semicolon, or a path that is not absolute.
         foreach ($nulMixed in @("$(Join-Path $tmpRoot 'semi;worktree')$([char]0)x", "relative$([char]0)worktree", "relative;$([char]0)worktree")) {
             $nulMixedManifest = New-TestLaunchManifest @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $nulMixed }) '' 0
             $nulMixedMessage = ''
-            try { [void](Get-FleetJobs $nulMixedManifest $olRoot $swOpenFleet '' '' $null) } catch { $nulMixedMessage = $_.Exception.Message }
+            try { [void](Get-FleetJobs $nulMixedManifest $olRoot $dwOpenFleet '' '' $null) } catch { $nulMixedMessage = $_.Exception.Message }
             if ($nulMixedMessage -cne (Get-TestMessage 'N9' @{ id = 'job-1' })) { throw "A directory with a NUL and another fault gave '$nulMixedMessage', not the NUL line." }
         }
         Write-Output 'PASS: A NUL in a job directory blocks nothing when the job is skipped and is refused in one line when it is selected.'

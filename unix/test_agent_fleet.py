@@ -1193,7 +1193,7 @@ class LaunchSelectorTests(unittest.TestCase):
     def opening_steps(self, calls: list) -> list:
         return [c[1] for c in calls if c[1] in ("new-session", "new-window", "split-window", "select-layout")]
 
-    def run_adding(self, gone: set, recorded: str, sessions: list, tty: bool = False, before_attach: object = None, code: int = 1) -> tuple:
+    def run_adding(self, gone: set, recorded: str, sessions: list, tty: bool = False, before_attach: object = None, code: int = 1, manifest: dict | None = None) -> tuple:
         """A launch of job-1 to job-3 that finds the session running with the jobs of recorded, with plan_run as tmux."""
         calls, plan_fake = self.plan_run(gone)
 
@@ -1217,7 +1217,7 @@ class LaunchSelectorTests(unittest.TestCase):
                 mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
                 mock.patch.dict(af.os.environ, {"TMUX": ""}), \
                 contextlib.redirect_stdout(out):
-            self.assertEqual(af.launch_tmux(self.manifest(), self.install, before_attach=before_attach), code)
+            self.assertEqual(af.launch_tmux(manifest or self.manifest(), self.install, before_attach=before_attach), code)
         return calls, out.getvalue()
 
     def test_a_running_session_without_a_selected_job_opens_it_in_a_new_window(self) -> None:
@@ -1242,7 +1242,9 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(self.opening_steps(calls), ["new-window", "split-window", "select-layout"])
         self.assertEqual(calls[-1], ["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-2,job-1,job-3"])
         # held jobs that the selection does not name stay in the record
-        calls, _ = self.run_adding(set(), "job-9", [True], code=0)
+        manifest = self.manifest()
+        manifest["Jobs"].append({"Id": "job-9", "Client": "Codex", "Directory": str(self.worktrees[0])})
+        calls, _ = self.run_adding(set(), "job-9", [True], code=0, manifest=manifest)
         self.assertEqual(calls[-1][-1], "job-9,job-1,job-2,job-3")
 
     def test_a_missing_job_that_does_not_open_is_named_and_the_others_are_recorded(self) -> None:
@@ -2234,6 +2236,17 @@ class LaunchSelectorTests(unittest.TestCase):
         _, out = self.run_launch_tmux(True, "job-1,job-3")
         self.assertNotIn("older Fleet", out)
 
+    def test_a_session_that_holds_a_job_that_the_manifest_no_longer_lists_gets_nothing_added(self) -> None:
+        # The record holds job IDs only, so a renamed job cannot be told from a new one: Fleet adds nothing and says why.
+        line = fleet_message("N10", session="fleet-a", ids="job-9, job-8")
+        calls, out = self.run_launch_tmux(True, "job-1,job-9,job-8", before_attach=lambda: "note", tty=True, code=1)
+        self.assertEqual(out, line + "\n")
+        self.assertEqual(self.opening_steps(calls), [])
+        self.assertEqual(calls[-1][4:], [";", "display-message", "-d", "10000", "--", f"{line} note"])
+        # with nothing to add, a job that is gone is no problem
+        _, out = self.run_launch_tmux(True, "job-1,job-3,job-9")
+        self.assertEqual(out, "tmux session ready: fleet-a (attach with: tmux attach -t fleet-a)\n")
+
     # parity batch: launch preferences
 
     def test_launch_preference_cases_follow_the_shared_fixture(self) -> None:
@@ -2492,6 +2505,25 @@ class LaunchSelectorTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "The Fleet release metadata is invalid."):
                         self.run_update(text)
+
+    def test_json_nested_too_deeply_is_not_a_traceback(self) -> None:
+        # json.loads raises RecursionError beyond about 1000 levels, and main re-raises that as a bug.
+        deep = "[" * 100000 + "]" * 100000
+        # the Claude client's list of sessions is unavailable, as on Windows
+        completed = subprocess.CompletedProcess([], 0, deep, "")
+        with mock.patch.object(af.subprocess, "run", return_value=completed):
+            self.assertEqual(af.claude_sessions(str(self.cli)), {"State": "unavailable", "Sessions": []})
+        # the update reads the release metadata, the commit and the receipt
+        with self.assertRaisesRegex(RuntimeError, "The Fleet release metadata is invalid."):
+            self.run_update(deep)
+        install = Path(tempfile.mkdtemp(dir=self.root))
+        with mock.patch.object(af, "fetch_text", return_value=deep):
+            (install / "installation.json").write_text(json.dumps({"ReleaseVersion": "1.0.0"}), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "The Fleet source commit is invalid."):
+                af.run_self_update(install, {"UpdateRepo": "owner/repo"})
+            (install / "installation.json").write_text(deep, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "The Fleet installation receipt is invalid."):
+                af.run_self_update(install, {"UpdateRepo": "owner/repo"})
 
     # parity batch: tmux sessions
 
