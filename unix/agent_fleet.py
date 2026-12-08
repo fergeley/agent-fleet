@@ -270,9 +270,9 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
     # of the session lists IDs only. So every pair of jobs in the manifest is checked, except two jobs that the launch selects,
     # which get the Git based check below. The check compares the directories that the manifest names now, as text, with the
     # limit of assert_distinct_directories. Limit: it cannot see an edit of the manifest while jobs run. A renamed job, or a
-    # job that moved while another job now names its old directory, can put two agents into one worktree, as the README says;
-    # launch_tmux only adds nothing to a session that holds a job that the manifest no longer lists. Unlike Windows, which
-    # focuses an open job for -Job, Unix opens nothing for a job that the session already holds.
+    # job that moved while another job now names its old directory, can put two agents into one worktree, as the README says.
+    # launch_tmux refuses to add a job to a SingleWindow session that holds a job that the manifest no longer lists. Unlike
+    # Windows, which focuses an open job for -Job, Unix opens nothing for a job that the session already holds.
     if job_id:
         assert_distinct_directories(raw_jobs, [job_id])
     if job_ids is not None:
@@ -668,11 +668,11 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
                 return {"Jobs": dict(job_checked), "Ollama": ollama_checked, "DontAskAgain": dont_ask}
             write("Nothing is selected. Toggle at least one entry, or type q to cancel.")
             continue
-        for token in re.split(r"[\s,]+", text):
-            if not token:
+        for typed in re.split(r"[\s,]+", text):
+            if not typed:
                 continue
-            if re.fullmatch(r"[0-9]{1,4}", token):
-                token = str(int(token))  # "05" is entry 5, as "01" is entry 1
+            # "05" is entry 5, as "01" is entry 1; a message repeats what the person typed.
+            token = str(int(typed)) if re.fullmatch(r"[0-9]{1,4}", typed) else typed
             if token == "d" or token == str(dont_ask_number):
                 dont_ask = not dont_ask
             elif token == str(ollama_number):
@@ -686,7 +686,7 @@ def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write
                 jid = jobs[int(token) - 1]["Id"]
                 job_checked[jid] = not job_checked[jid]
             else:
-                write(f"Unknown entry '{token}'. Use numbers 1 to {dont_ask_number}, d, Enter or q.")
+                write(f"Unknown entry '{typed}'. Use numbers 1 to {dont_ask_number}, d, Enter or q.")
         draw()
 
 
@@ -1153,7 +1153,8 @@ def claude_sessions(claude_exe: str) -> dict[str, Any]:
     try:
         if os.path.getsize(claude_exe) == 0:
             return empty
-        proc = subprocess.run([claude_exe, "agents", "--json", "--all"], capture_output=True, text=True, timeout=5)
+        # Output that is not UTF-8 is read with replacement characters, as git's is, so it cannot stop the whole status.
+        proc = subprocess.run([claude_exe, "agents", "--json", "--all"], capture_output=True, encoding="utf-8", errors="replace", timeout=5)
         if proc.returncode != 0 or not proc.stdout.strip():
             return empty
         parsed = json.loads(proc.stdout)
@@ -1210,7 +1211,8 @@ def status_snapshot(manifest: dict[str, Any], install_root: Path, job_id: str = 
                 "Id": jid,
                 "Configured": {
                     "Client": entry.get("Client"),
-                    "Tab": entry.get("Tab") or "fleet",
+                    # trimmed, and "fleet" when blank, as on Windows and in the launch
+                    "Tab": (entry.get("Tab").strip() if isinstance(entry.get("Tab"), str) else entry.get("Tab")) or "fleet",
                     "Directory": entry.get("Directory"),
                 },
                 "Session": {"Name": session, "State": tmux_state},

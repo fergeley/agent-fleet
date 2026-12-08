@@ -679,6 +679,10 @@ class LaunchSelectorTests(unittest.TestCase):
         result, shown = self.prompt(["01 03 004", ""])
         self.assertNotIn("Unknown entry", shown)
         self.assertEqual(result, {"Jobs": {"job-1": False, "job-2": True}, "Ollama": True, "DontAskAgain": True})
+        # an unknown entry is repeated as it was typed, not as the number it was read as
+        _, shown = self.prompt(["00 0099", "q"])
+        self.assertIn("Unknown entry '00'.", shown)
+        self.assertIn("Unknown entry '0099'.", shown)
 
     def test_prompt_cancel_and_unknown_input(self) -> None:
         self.assertIsNone(self.prompt(["q"])[0])
@@ -2026,6 +2030,23 @@ class LaunchSelectorTests(unittest.TestCase):
             state = af.git_status(repo)
         self.assertEqual(state["State"], "observed")
         self.assertEqual(state["Branch"], "caf" + chr(0xFFFD))
+
+    @unittest.skipIf(os.name == "nt", "the stub client is a script that starts through its shebang line")
+    def test_a_claude_client_whose_output_is_not_utf8_does_not_stop_the_status(self) -> None:
+        # Pass 17: the sessions were decoded strictly, so one byte that is not UTF-8 made the whole --status unavailable.
+        stub = self.work / "claude-not-utf8"
+        not_utf8 = bytes([91, 123, 34, 105, 100, 34, 58, 34, 99, 97, 102, 255, 34, 125, 93])  # [{"id":"caf<0xFF>"}]
+        stub.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(bytes({list(not_utf8)}))\n", encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        self.assertEqual(af.claude_sessions(str(stub)), {"State": "observed", "Sessions": [{"id": "caf" + chr(0xFFFD)}]})
+
+    def test_the_status_shows_a_tab_trimmed_as_on_windows(self) -> None:
+        # Pass 17: the Unix status showed " agy " where Windows and the launch show "agy"; a blank tab is "fleet".
+        manifest = self.manifest()
+        manifest["Jobs"][0]["Tab"] = " agy "
+        manifest["Jobs"][1]["Tab"] = "   "
+        tabs = [row["Configured"]["Tab"] for row in af.status_snapshot(manifest, self.install)["Jobs"]]
+        self.assertEqual(tabs[:2], ["agy", "fleet"])
 
     def test_a_status_that_cannot_be_collected_is_unavailable_in_every_view(self) -> None:
         # Diogenes F1: the README says -Status exits 2 with one line, or one failure document with --json. Only a ValueError did.
