@@ -667,7 +667,7 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
                 if ($isEvidenceSingleWindow) {
                     foreach ($window in @([FleetWindow]::Find($evidence.WindowProperty))) {
                         [void]$accounted.Add([long]$window)
-                        $liveLayoutByHandle[[long]$window] = 'SingleWindow'
+                        if ($fileId -cin $ids) { $liveLayoutByHandle[[long]$window] = 'SingleWindow' }
                     }
                 }
             } else {
@@ -677,7 +677,7 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
                     $bindings.Add($evidence)
                     foreach ($window in $live) {
                         [void]$accounted.Add([long]$window)
-                        if ($isEvidenceSingleWindow) { $liveLayoutByHandle[[long]$window] = 'SingleWindow' }
+                        if ($isEvidenceSingleWindow -and $fileId -cin $ids) { $liveLayoutByHandle[[long]$window] = 'SingleWindow' }
                     }
                 }
             }
@@ -864,7 +864,8 @@ function Invoke-FleetJobBatch($Manifest, [string]$JobId, [bool]$ResetPending, [b
     $bootId = Get-FleetBootId
     if ($layout -ceq 'SingleWindow' -and -not $JobId -and $toOpen.Count -gt 0) {
         # An open shared window takes no second one, also when it holds only jobs that the selection skips: the new jobs
-        # then open in windows of their own, as they do when the selection grows.
+        # then open in windows of their own, as they do when the selection grows. Only a window of a job that the manifest
+        # still lists counts: the state file of a removed job keeps its window accounted for, but it stops no new shared window.
         $canShareOpen = $existing.Count -eq 0 -and $liveLayoutByHandle.Count -eq 0
         if ($canShareOpen) {
             $plan = New-FleetSingleWindowPlan $Manifest.PowerShell $openFleetPath $InstallRoot $LockHash $toOpen[0].WindowNonce $toOpen $tabColors $Profile

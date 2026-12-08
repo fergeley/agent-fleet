@@ -2288,56 +2288,84 @@ try {
         if ([IO.File]::ReadAllText($lrPrefs) -cne $lrPrefsText -or @(Get-TestServeRuns $stubExe).Count -ne 1) { throw 'A refused -Select changed the preferences or started ollama.' }
         Write-Output 'PASS: -PrintPlan and -Status show the saved selection, and -Select is refused for targeted commands.'
 
-        # 10g. With SingleWindow, an open shared window that holds only jobs that the selection skips still counts: the
-        # selected job opens in a window of its own, and no second shared window opens. A copy of the stub named
-        # WindowsTerminal.exe owns a hidden window that carries the properties of job-2, as a launch registers them.
-        $swRoot = Join-Path $tmpRoot 'single-install'
-        $swState = Join-Path $swRoot 'state'
-        [void][IO.Directory]::CreateDirectory($swState)
-        $swManifest = New-TestLaunchManifest $olJobs '' 0
-        $swManifest.JobsLayout = 'SingleWindow'
-        $swHash = Get-FleetLaunchLockHash $swRoot
-        $swOpenFleet = Join-Path $runtimeRoot 'Open-Fleet.ps1'
-        $swPlan = @(Get-FleetJobs $swManifest $swRoot $swOpenFleet '' '' ([string[]]@('job-2')))[0]
-        $swWindow = New-FleetSingleWindowPlan $pwshExe $swOpenFleet $swRoot $swHash $swPlan.WindowNonce @($swPlan) @{} ''
-        Write-FleetJobState $swPlan.ContextPath ([ordered]@{
-            Nonce = $swPlan.Nonce; InstallationTag = $swHash; Id = $swPlan.Id; Client = $swPlan.Client
-            Tab = $swPlan.Tab; Directory = $swPlan.Directory; GitDirectory = $swPlan.GitDirectory; ObservedHead = $swPlan.ObservedHead
-            NativeExecutable = $swPlan.NativeExecutable; NativeArguments = $swPlan.NativeArguments; NativeEnv = $swPlan.NativeEnv
-            WindowName = $swWindow.WindowName; Title = $swWindow.Title; TitleMode = 'Native'
-            Layout = 'SingleWindow'; WindowNonce = $swWindow.WindowNonce
-        })
-        Write-FleetJobState $swPlan.InstancePath ([ordered]@{
-            Id = $swPlan.Id; Client = $swPlan.Client; Directory = $swPlan.Directory
-            GitDirectory = $swPlan.GitDirectory; ObservedHead = $swPlan.ObservedHead; NativeExecutable = $swPlan.NativeExecutable
-            InstallationTag = $swHash; Property = $swPlan.Property; InstanceProperty = $swPlan.InstanceProperty
-            WindowName = $swWindow.WindowName; Title = $swWindow.Title; TitleMode = 'Native'; ContextPath = $swPlan.ContextPath
-            Layout = 'SingleWindow'; LaunchNonce = $swPlan.Nonce; WindowNonce = $swWindow.WindowNonce; WindowProperty = $swWindow.WindowProperty
-            BootId = Get-FleetBootId
-        })
-        $fakeDir = Join-Path $tmpRoot 'fake-terminal'
-        Copy-Item -LiteralPath (Split-Path -Parent $stubExe) -Destination $fakeDir -Recurse
-        Rename-Item -LiteralPath (Join-Path $fakeDir 'stub.exe') -NewName 'WindowsTerminal.exe'
-        $fakeArguments = ConvertTo-FleetCommandLine @('window', $swWindow.Title, $swPlan.Property, $swPlan.InstanceProperty, "AgentFleet.$swHash.Jobs", $swWindow.WindowProperty)
-        $fakeTerminal = Start-Process -FilePath (Join-Path $fakeDir 'WindowsTerminal.exe') -ArgumentList $fakeArguments -WindowStyle Hidden -PassThru
-        try {
-            $swClock = [Diagnostics.Stopwatch]::StartNew()
-            while (@([FleetWindow]::Find($swPlan.InstanceProperty)).Count -ne 1) {
-                if ($swClock.ElapsedMilliseconds -gt 15000) { throw 'The stand-in for the shared Terminal window did not appear.' }
-                Start-Sleep -Milliseconds 100
+        # A copy of the stub named WindowsTerminal.exe owns a hidden window that carries the properties of $JobId, as a launch
+        # registers them for a job of a shared window, and the state files of that job are written under $Root. The caller stops
+        # the process that the result holds.
+        function Start-TestSharedWindow([string]$Root, [string]$JobId) {
+            $state = Join-Path $Root 'state'
+            [void][IO.Directory]::CreateDirectory($state)
+            $manifest = New-TestLaunchManifest $olJobs '' 0
+            $manifest.JobsLayout = 'SingleWindow'
+            $hash = Get-FleetLaunchLockHash $Root
+            $openFleet = Join-Path $runtimeRoot 'Open-Fleet.ps1'
+            $plan = @(Get-FleetJobs $manifest $Root $openFleet '' '' ([string[]]@($JobId)))[0]
+            $window = New-FleetSingleWindowPlan $pwshExe $openFleet $Root $hash $plan.WindowNonce @($plan) @{} ''
+            Write-FleetJobState $plan.ContextPath ([ordered]@{
+                Nonce = $plan.Nonce; InstallationTag = $hash; Id = $plan.Id; Client = $plan.Client
+                Tab = $plan.Tab; Directory = $plan.Directory; GitDirectory = $plan.GitDirectory; ObservedHead = $plan.ObservedHead
+                NativeExecutable = $plan.NativeExecutable; NativeArguments = $plan.NativeArguments; NativeEnv = $plan.NativeEnv
+                WindowName = $window.WindowName; Title = $window.Title; TitleMode = 'Native'
+                Layout = 'SingleWindow'; WindowNonce = $window.WindowNonce
+            })
+            Write-FleetJobState $plan.InstancePath ([ordered]@{
+                Id = $plan.Id; Client = $plan.Client; Directory = $plan.Directory
+                GitDirectory = $plan.GitDirectory; ObservedHead = $plan.ObservedHead; NativeExecutable = $plan.NativeExecutable
+                InstallationTag = $hash; Property = $plan.Property; InstanceProperty = $plan.InstanceProperty
+                WindowName = $window.WindowName; Title = $window.Title; TitleMode = 'Native'; ContextPath = $plan.ContextPath
+                Layout = 'SingleWindow'; LaunchNonce = $plan.Nonce; WindowNonce = $window.WindowNonce; WindowProperty = $window.WindowProperty
+                BootId = Get-FleetBootId
+            })
+            $fakeDir = Join-Path $tmpRoot ('fake-terminal-' + (Split-Path -Leaf $Root))
+            Copy-Item -LiteralPath (Split-Path -Parent $stubExe) -Destination $fakeDir -Recurse
+            Rename-Item -LiteralPath (Join-Path $fakeDir 'stub.exe') -NewName 'WindowsTerminal.exe'
+            $fakeArguments = ConvertTo-FleetCommandLine @('window', $window.Title, $plan.Property, $plan.InstanceProperty, "AgentFleet.$hash.Jobs", $window.WindowProperty)
+            $process = Start-Process -FilePath (Join-Path $fakeDir 'WindowsTerminal.exe') -ArgumentList $fakeArguments -WindowStyle Hidden -PassThru
+            try {
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while (@([FleetWindow]::Find($plan.InstanceProperty)).Count -ne 1) {
+                    if ($clock.ElapsedMilliseconds -gt 15000) { throw 'The stand-in for the shared Terminal window did not appear.' }
+                    Start-Sleep -Milliseconds 100
+                }
+            } catch {
+                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                throw
             }
+            [pscustomobject]@{ Manifest = $manifest; State = $state; Hash = $hash; Root = $Root; Process = $process }
+        }
+
+        # 10g. With SingleWindow, an open shared window that holds only jobs that the selection skips still counts: the
+        # selected job opens in a window of its own, and no second shared window opens.
+        $sw = Start-TestSharedWindow (Join-Path $tmpRoot 'single-install') 'job-2'
+        try {
             Clear-TestStubRun $stubExe
-            $swResult = Invoke-FleetJobBatch $swManifest '' $false $false $swState $swHash $swRoot '' ([string[]]@('job-1'))
+            $swResult = Invoke-FleetJobBatch $sw.Manifest '' $false $false $sw.State $sw.Hash $sw.Root '' ([string[]]@('job-1'))
             $swArgs = @((Wait-TestStubRun $stubExe).Args) -join '|'
-            if ($swArgs -cnotmatch "^-w\|AgentFleetJob-$swHash-job-1-[a-f0-9]{32}\|new-tab" -or $swArgs -match 'AgentFleetJobs-') {
+            if ($swArgs -cnotmatch "^-w\|AgentFleetJob-$($sw.Hash)-job-1-[a-f0-9]{32}\|new-tab" -or $swArgs -match 'AgentFleetJobs-') {
                 throw "A job that the selection added did not open in its own window beside the open shared window: $swArgs"
             }
             $swSkipped = @($swResult.Jobs | Where-Object { $_.Id -ceq 'job-2' })
             if ($swSkipped.Count -ne 1 -or $swSkipped[0].Result -cne 'skipped') { throw "The skipped job was touched: $($swResult | ConvertTo-Json -Compress -Depth 4)" }
         } finally {
-            Stop-Process -Id $fakeTerminal.Id -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $sw.Process.Id -Force -ErrorAction SilentlyContinue
         }
         Write-Output 'PASS: An open shared window of skipped jobs takes no second shared window.'
+
+        # 10g2. Only a live window of a job that the manifest still lists stops a new shared window. The state file of a removed
+        # job keeps its window accounted for, so that the state is not uncertain, but the jobs that are left open together.
+        $swGone = Start-TestSharedWindow (Join-Path $tmpRoot 'single-install-removed') 'job-2'
+        try {
+            $swGoneManifest = New-TestLaunchManifest @($olJobs | Where-Object { $_.Id -cne 'job-2' }) '' 0
+            $swGoneManifest.JobsLayout = 'SingleWindow'
+            Clear-TestStubRun $stubExe
+            $swGoneResult = Invoke-FleetJobBatch $swGoneManifest '' $false $false $swGone.State $swGone.Hash $swGone.Root ''
+            $swGoneArgs = @((Wait-TestStubRun $stubExe).Args) -join '|'
+            if ($swGoneArgs -cnotmatch "^-w\|AgentFleetJobs-$($swGone.Hash)-[a-f0-9]{32}\|new-tab" -or $swGoneArgs -match 'AgentFleetJob-') {
+                throw "A removed job with an open window kept the other jobs out of a shared window: $swGoneArgs $($swGoneResult | ConvertTo-Json -Compress -Depth 4)"
+            }
+        } finally {
+            Stop-Process -Id $swGone.Process.Id -Force -ErrorAction SilentlyContinue
+        }
+        Write-Output 'PASS: The open window of a removed job takes no part in the choice of a shared window.'
 
         # 10h. Rules around the selection: distinct worktrees, a failing job, an unreadable manifest, and an empty remembered choice.
         $mfPath = Join-Path $lrRoot 'manifest.json'
