@@ -1694,7 +1694,9 @@ public static class FleetTestWindows {
             }
             $endpoint = Get-FleetOllamaEndpoint $hostIn
             $hostDisplay = if (([string]$case.host).Contains(':')) { "[$($case.host)]:$($case.port)" } else { "$($case.host):$($case.port)" }
-            if ($endpoint.Host -cne $case.host -or $endpoint.Port -ne $case.port -or $endpoint.Display -cne $hostDisplay) {
+            # Ordinal: -cne follows culture rules, which ignore the control and format characters that some cases hold.
+            if (-not [string]::Equals($endpoint.Host, [string]$case.host, [StringComparison]::Ordinal) -or $endpoint.Port -ne $case.port -or
+                -not [string]::Equals($endpoint.Display, $hostDisplay, [StringComparison]::Ordinal)) {
                 throw "OLLAMA_HOST '$hostLabel' gave $($endpoint | ConvertTo-Json -Compress), expected $($case.host) $($case.port) $hostDisplay."
             }
         }
@@ -2669,7 +2671,9 @@ function Start-FleetOllamaServer(`$Manifest) {
             foreach ($ciCase in @(@(' 0 ', $false), @(' false', $false), @('FALSE ', $false), @('', $false), @('   ', $false), @($null, $false), @("${nbsp}0${nbsp}", $false),
                 @('1', $true), @('true', $true), @(' yes ', $true), @('0 0', $true),
                 # Pass 18: culture rules ignored these format characters, so Windows read them as unset; Python does not.
-                @([string][char]0x200B, $true), @("0$([char]0xAD)", $true), @("fal$([char]0xAD)se", $true))) {
+                @([string][char]0x200B, $true), @("0$([char]0xAD)", $true), @("fal$([char]0xAD)se", $true),
+                # Pass 19: .NET Trim keeps U+001C to U+001F, and Python now strips the same characters.
+                @("$([char]0x1C)0", $true), @("false$([char]0x1D)", $true))) {
                 if ((Test-FleetCiRun $ciCase[0]) -ne $ciCase[1]) { throw "Test-FleetCiRun '$($ciCase[0])' was not $($ciCase[1])." }
             }
         }

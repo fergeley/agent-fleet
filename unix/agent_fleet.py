@@ -135,7 +135,8 @@ def parse_job_env(job: dict[str, Any], job_id: str) -> dict[str, str] | None:
         raise ValueError(f"The Jobs Env field must be an object for {job_id}.")
     parsed: dict[str, str] = {}
     for k, v in raw.items():
-        if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+        # GO_SPACE is the white space of .NET Trim and IsNullOrWhiteSpace too: bare strip() also removes U+001C to U+001F.
+        if not isinstance(k, str) or not k.strip(GO_SPACE) or not isinstance(v, str):
             raise ValueError(f"The Jobs Env entries must map non-empty keys to strings for {job_id}.")
         if "\x00" in k or "\x00" in v:
             raise ValueError(f"The Jobs Env for {job_id} cannot contain a NUL character in a key or value.")
@@ -613,7 +614,8 @@ def has_terminal() -> bool:
 
 
 def is_interactive_session() -> bool:
-    return has_terminal() and os.environ.get("CI", "").strip().lower() in ("", "0", "false")
+    # Trimmed as Windows trims it: bare strip() also removes U+001C to U+001F, which .NET Trim keeps.
+    return has_terminal() and os.environ.get("CI", "").strip(GO_SPACE).lower() in ("", "0", "false")
 
 
 def prompt_launch_selection(model: dict[str, Any], read_line: Any = input, write: Any = print) -> dict[str, Any] | None:

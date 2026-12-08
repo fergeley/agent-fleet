@@ -631,9 +631,19 @@ class LaunchSelectorTests(unittest.TestCase):
             (True, True, "", True), (True, True, "0", True), (True, True, "false", True),
             (True, True, " 0 ", True), (True, True, " FALSE	", True), (True, True, " ", True), (True, True, " true ", False),
             (True, True, "true", False), (True, True, "1", False), (False, True, "", False), (True, False, "", False),
+            # Pass 19: strip() removed U+001C to U+001F, which Windows keeps, so these were not a CI run here and were on Windows.
+            (True, True, chr(0x1C) + "0", False), (True, True, "false" + chr(0x1D), False), (True, True, chr(0x1F), False),
         ]:
             with mock.patch.object(sys, "stdin", stream(stdin_tty)), mock.patch.object(sys, "stdout", stream(stdout_tty)), mock.patch.dict(os.environ, {"CI": ci}):
                 self.assertEqual(af.is_interactive_session(), expected, (stdin_tty, stdout_tty, ci))
+
+    def test_a_job_env_name_is_blank_by_the_white_space_of_windows(self) -> None:
+        # Pass 19: strip() removed U+001C, so this name was refused here and accepted on Windows (IsNullOrWhiteSpace keeps it).
+        self.assertEqual(af.parse_job_env({"Env": {chr(0x1C): "x"}}, "job-1"), {chr(0x1C): "x"})
+        for blank in (" ", "\t", chr(0xA0), chr(0x3000)):
+            with self.subTest(blank=hex(ord(blank[0]))):
+                with self.assertRaisesRegex(ValueError, "non-empty keys"):
+                    af.parse_job_env({"Env": {blank: "x"}}, "job-1")
 
     # prompt_launch_selection
 
