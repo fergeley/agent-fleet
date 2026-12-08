@@ -609,9 +609,24 @@ function Assert-FleetTerminalArgument([string[]]$Arguments) {
     }
 }
 
+# Loads FleetWindow.cs once per PowerShell session. .NET cannot unload a type, so a session that loaded an older
+# FleetWindow.cs, such as a shell that ran Start-Fleet.ps1 itself before an update, has to be replaced by a new one.
+# The 2 is FleetWindow.ApiLevel of the FleetWindow.cs that this runtime ships with.
+function Import-FleetWindowType {
+    $type = 'FleetWindow' -as [type]
+    if (-not $type) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'FleetWindow.cs')
+        return
+    }
+    $level = $type.GetField('ApiLevel')
+    if (-not $level -or [int]$level.GetValue($null) -lt 2) {
+        throw 'This PowerShell session loaded an older Agent Fleet. Open a new PowerShell window, then run agent-fleet again.'
+    }
+}
+
 function Start-FleetTerminal([string]$Terminal, [string[]]$Arguments) {
     Assert-FleetTerminalArgument $Arguments
-    if (-not ('FleetWindow' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FleetWindow.cs') }
+    Import-FleetWindowType
     # ArgumentList quotes each argument. A tab that wt.exe opens takes the environment of wt.exe,
     # so give it the sign-in environment instead of the environment of the shell that ran Fleet.
     $start = [Diagnostics.ProcessStartInfo]::new($Terminal)
@@ -746,6 +761,8 @@ function New-FleetSingleWindowPlan([string]$PowerShellExecutable, [string]$OpenF
 
 function Get-FleetJobs($Manifest, [string]$InstallRoot = $PSScriptRoot, [string]$OpenFleetPath = (Join-Path $PSScriptRoot 'Open-Fleet.ps1'), [string]$JobId = '', [string]$Profile = '', [string[]]$SelectedIds = $null) {
     $definitions = @(Get-FleetJobDefinitions $Manifest $JobId $SelectedIds)
+    # These paths reach Windows Terminal in every pane command. Check them before the launch writes any launch context or marker.
+    Assert-FleetTerminalArgument @([string]$Manifest.PowerShell, $OpenFleetPath, $InstallRoot)
     $layout = Get-FleetJobsLayout $Manifest
     $lockHash = Get-FleetLaunchLockHash $InstallRoot $Profile
     $stateDirectory = Get-FleetStateDirectory $InstallRoot $Profile

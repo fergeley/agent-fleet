@@ -7,6 +7,10 @@ using System.Text;
 
 public static class FleetWindow
 {
+    // .NET cannot unload a type, so a PowerShell session keeps the FleetWindow that it loaded first. Import-FleetWindowType in
+    // FleetSources.ps1 compares this level and asks for a new session, instead of failing later on a missing method. Raise it,
+    // and the level that Import-FleetWindowType needs, whenever a public method is added or changed. A type without it is level 1.
+    public const int ApiLevel = 2;
     private delegate bool WindowCallback(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
@@ -245,19 +249,33 @@ public static class FleetWindow
                 }
                 if (variables.Count == 0) throw new InvalidOperationException("The sign-in environment is empty.");
                 // CreateEnvironmentBlock leaves some system values unexpanded, such as %ProgramFiles% in PSModulePath.
-                // Expand them from the block itself, as Explorer does for a new process.
-                foreach (var name in new List<string>(variables.Keys)) {
-                    string value = variables[name];
-                    if (value.IndexOf('%') < 0) continue;
-                    foreach (var reference in variables) {
-                        if (!String.Equals(reference.Key, name, StringComparison.OrdinalIgnoreCase))
-                            value = ReplaceIgnoreCase(value, "%" + reference.Key + "%", reference.Value);
-                    }
-                    variables[name] = value;
-                }
+                ExpandReferences(variables);
                 return variables;
             } finally { DestroyEnvironmentBlock(block); }
         } finally { CloseHandle(token); }
+    }
+
+    // Replaces each %NAME% in a value with the value of the variable NAME of the same block. A pass repeats until nothing
+    // changes, so that a reference to a variable that holds a reference itself expands whatever the order of the block.
+    // At most 8 passes run, which stops references that loop. A variable never expands a reference to itself.
+    public static void ExpandReferences(Dictionary<string, string> variables)
+    {
+        for (int pass = 0; pass < 8; pass++) {
+            bool changed = false;
+            foreach (var name in new List<string>(variables.Keys)) {
+                string value = variables[name];
+                if (value.IndexOf('%') < 0) continue;
+                foreach (var reference in new List<KeyValuePair<string, string>>(variables)) {
+                    if (!String.Equals(reference.Key, name, StringComparison.OrdinalIgnoreCase))
+                        value = ReplaceIgnoreCase(value, "%" + reference.Key + "%", reference.Value);
+                }
+                if (!String.Equals(value, variables[name], StringComparison.Ordinal)) {
+                    variables[name] = value;
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+        }
     }
 
     private static string ReplaceIgnoreCase(string text, string find, string replacement)

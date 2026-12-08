@@ -292,18 +292,21 @@ try {
         # Only an older runtime that -Rollback chose can lack -LaunchChoice. It has no launch selection either, so it opens every job.
         if ($launchChoice -and (Get-Command -Name (Join-Path $runtime 'Fleet.ps1') -CommandType ExternalScript).Parameters.ContainsKey('LaunchChoice')) { $launch.LaunchChoice = $launchChoice }
         $global:LASTEXITCODE = 0
-        & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch
+        # A partial launch, and a launch that stops with an error, run the daily check too, so that a launch that fails every
+        # day still receives its fix. The error of the launch is reported after the check.
+        $launchError = $null
+        try { & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch } catch { $launchError = $_ }
         $fleetExitCode = $LASTEXITCODE
-        # A partial launch runs the daily check too, so that a launch that is partial every day still receives its fix.
         if (-not ($PrintPlan -or $ResetPending -or $Arrange -or $NoUpdate)) {
             try {
                 $result = Invoke-FleetUpdate $installRoot
                 if ($result.Result -eq 'error' -and -not $Quiet) { Write-Warning $result.Message }
                 elseif ($result.Result -eq 'updated' -and -not $Quiet) { Write-Host $result.Message }
             } catch {
-                if (-not $Quiet) { Write-Warning 'Fleet opened, but its automatic update check could not finish.' }
+                if (-not $Quiet) { Write-Warning 'The automatic Fleet update check could not finish.' }
             }
         }
+        if ($launchError) { throw $launchError }
         if ($fleetExitCode) { exit $fleetExitCode }
     } finally {
         if ($acquired) { $mutex.ReleaseMutex() }

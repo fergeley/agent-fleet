@@ -159,7 +159,7 @@ if ($null -eq $manifestForOps) {
 $manifest = $manifestForOps
 
 if ($OpenTab) {
-    if (-not ('FleetWindow' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FleetWindow.cs') }
+    Import-FleetWindowType
     $opened = Invoke-FleetOpenTab -Manifest $manifest -InstallRoot $InstallRoot -Profile $Profile -Client $Client -Directory $Directory -Repository $Repository -Branch $Branch -BaseRef $BaseRef -TabTitle $TabTitle -TabColor $TabColor -ClientArgs $ClientArgs -Lock:$Lock -AllowWorktreeInclude:$AllowWorktreeInclude
     $opened | ConvertTo-Json -Depth 6
     exit 0
@@ -176,7 +176,7 @@ if ($Queue) {
     exit 0
 }
 
-if (-not ('FleetWindow' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FleetWindow.cs') }
+Import-FleetWindowType
 $lockHash = Get-FleetLaunchLockHash $InstallRoot $Profile
 $stateDirectory = Get-FleetStateDirectory $InstallRoot $Profile
 [void][IO.Directory]::CreateDirectory($stateDirectory)

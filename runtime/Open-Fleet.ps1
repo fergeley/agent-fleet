@@ -32,7 +32,7 @@ if ($Pane -ne 'None') {
     Set-Location -LiteralPath $context.Directory
     if ($context.TitleMode -ceq 'Native') {
         $Host.UI.RawUI.WindowTitle = $context.Title
-        if (-not ('FleetWindow' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FleetWindow.cs') }
+        Import-FleetWindowType
         . (Join-Path $PSScriptRoot 'FleetJobs.ps1')
         [void](Wait-FleetJobRegistration $context $LaunchContext $InstallRoot $RegistrationTimeoutMilliseconds $Profile)
         $tabPrefix = if ((Test-FleetProperty $context 'Tab') -and $context.Tab -and $context.Tab -cne 'fleet') { "$($context.Tab) | " } else { '' }

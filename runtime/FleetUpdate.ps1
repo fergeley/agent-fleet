@@ -336,16 +336,27 @@ function Get-FleetUpdateSource([string]$InstallRoot) {
     [pscustomobject]@{ Repo = $repo; Transport = $transport; PathPrefix = '' }
 }
 
-# True when a pending launch can still be running. A marker that records another known boot comes from before a
-# restart, which ended its window, so it does not hold back an update. A marker without a boot record, or one that
-# cannot be read, still does.
-function Test-FleetLivePendingLaunch([string]$StateDirectory) {
+# True when a pending launch of the installation or of one of its profiles can still be running. Every profile runs the
+# runtime that an update replaces. A marker that records another known boot comes from before a restart, which ended its
+# window, so it does not hold back an update. A marker without a boot record, or one that cannot be read, still does.
+function Test-FleetLivePendingLaunch([string]$InstallRoot) {
     $currentBoot = try {
         [string](Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name BootId -ErrorAction Stop)
     } catch { '' }
-    foreach ($file in @(Get-ChildItem -LiteralPath $StateDirectory -Filter 'job-*.pending.json' -File)) {
-        $bootId = try { [string]([IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -ErrorAction Stop).BootId } catch { '' }
-        if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) { return $true }
+    $stateDirectories = [Collections.Generic.List[string]]::new()
+    $stateDirectories.Add((Join-Path $InstallRoot 'state'))
+    $profiles = Join-Path $InstallRoot 'profiles'
+    if (Test-Path -LiteralPath $profiles -PathType Container) {
+        foreach ($profileDirectory in @(Get-ChildItem -LiteralPath $profiles -Directory -Force -ErrorAction Stop)) {
+            $stateDirectories.Add((Join-Path $profileDirectory.FullName 'state'))
+        }
+    }
+    foreach ($stateDirectory in $stateDirectories) {
+        if (-not (Test-Path -LiteralPath $stateDirectory -PathType Container)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $stateDirectory -Filter 'job-*.pending.json' -File -Force -ErrorAction Stop)) {
+            $bootId = try { [string]([IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -ErrorAction Stop).BootId } catch { '' }
+            if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) { return $true }
+        }
     }
     $false
 }
@@ -358,7 +369,9 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
     if (-not $Force -and -not $receipt.AutoUpdateEnabled) {
         return [pscustomobject]@{ Result = 'disabled'; Message = 'Automatic Fleet updates are off.' }
     }
-    if (-not $Force -and (Test-Path -LiteralPath $statusPath)) {
+    # A deferred check writes back the time of the check before it, so that the next launch tries again.
+    $previousAttempt = $null
+    if (Test-Path -LiteralPath $statusPath) {
         try {
             $previous = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
             $last = if ($previous.LastAttemptUtc -is [DateTime]) {
@@ -366,7 +379,8 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
             } else {
                 [DateTimeOffset]::Parse([string]$previous.LastAttemptUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
             }
-            if ($last -le $now -and ($now - $last).TotalHours -lt 24) {
+            $previousAttempt = $last.ToString('o')
+            if (-not $Force -and $last -le $now -and ($now - $last).TotalHours -lt 24) {
                 return [pscustomobject]@{ Result = 'not-due'; Message = 'The daily Fleet update check is not due.' }
             }
         } catch { }
@@ -408,10 +422,10 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
             $status.Result = 'current'
             $status.Message = 'Fleet is current; no newer compatible release is available.'
         } else {
-            $state = Join-Path $InstallRoot 'state'
-            if ((Test-Path -LiteralPath $state) -and (Test-FleetLivePendingLaunch $state)) {
+            if (Test-FleetLivePendingLaunch $InstallRoot) {
                 $status.Result = 'deferred'
                 $status.Message = 'Fleet update waits for pending launches to finish.'
+                $status.LastAttemptUtc = $previousAttempt
                 return [pscustomobject]$status
             }
             foreach ($file in Get-FleetUpdateFiles ([int]$release.Protocol)) {
