@@ -882,6 +882,7 @@ fi
     if (-not (Test-Path -LiteralPath $throwStatusPath)) { throw 'A launch that stopped with an error skipped the daily update check.' }
     $throwStatus = Get-Content -LiteralPath $throwStatusPath -Raw | ConvertFrom-Json
     if ($throwStatus.Message -cne 'The UpdateRepo manifest field is invalid.') { throw "The update check did not run as set up: $($throwStatus | ConvertTo-Json)" }
+    if (-not $throwOut.Contains('The UpdateRepo manifest field is invalid.')) { throw "A launch that is not quiet did not warn about the failed update check: $throwOut" }
     Write-Output 'PASS: A launch that stops with an error still runs the daily update check, then reports its error.'
 
     # 5b3. An update waits for a pending launch of the installation and of every profile. A deferred check is not the daily
@@ -904,12 +905,18 @@ fi
     # Without its manifest, -ResetPending -Profile work cannot run, so the message names the file instead.
     $profileUpdate = Invoke-FleetUpdate $profileRoot -Force
     if ($profileUpdate.Result -cne 'deferred') { throw "A pending launch of a profile did not hold back the update: $($profileUpdate | ConvertTo-Json -Compress)" }
-    if (-not $profileUpdate.Message.Contains("delete $(Join-Path $profileState 'job-job-1.pending.json')")) { throw "The deferred update of a profile without a manifest does not name the file: $($profileUpdate.Message)" }
+    if (-not $profileUpdate.Message.Contains("delete `"$(Join-Path $profileState 'job-job-1.pending.json')`".") -or $profileUpdate.Message.Contains('-ResetPending')) { throw "The deferred update of a profile without a manifest does not name the file: $($profileUpdate.Message)" }
     [IO.File]::WriteAllText((Join-Path $profileRoot 'profiles\work\manifest.json'), '{}')
     $profileUpdate = Invoke-FleetUpdate $profileRoot -Force
-    if ($profileUpdate.Result -cne 'deferred' -or -not $profileUpdate.Message.Contains('agent-fleet -Job job-1 -ResetPending -Profile work')) {
+    if ($profileUpdate.Result -cne 'deferred' -or -not $profileUpdate.Message.Contains('agent-fleet -Job job-1 -ResetPending -Profile work, or if that refuses, delete "')) {
         throw "The deferred update does not name the command that clears it: $($profileUpdate.Message)"
     }
+    # A deferred -Update (-Force) is not the daily check either: no check counted before it, so none is recorded, and the
+    # daily check that follows tries again.
+    $profileStatus = Get-Content -LiteralPath (Join-Path $profileRoot 'status.json') -Raw | ConvertFrom-Json
+    if ($null -ne $profileStatus.LastAttemptUtc) { throw "A deferred -Update counted as the daily check: $($profileStatus | ConvertTo-Json -Compress)" }
+    $profileDaily = Invoke-FleetUpdate $profileRoot
+    if ($profileDaily.Result -cne 'deferred') { throw "The daily check after a deferred -Update did not run: $($profileDaily.Result)" }
 
     $dueRoot = New-TestUpdateInstall 'defer-due-install'
     $dueState = Join-Path $dueRoot 'state'
@@ -935,7 +942,7 @@ fi
 
     # 5b4. What Start-Fleet tells the user after its daily check. The installation runs a stub Fleet.ps1 at 2.1.0. Its
     # FleetUpdate.ps1 is the real one with the mocked API of section 5 appended, so that the check finds 2.2.0 without a network.
-    function New-TestStartInstall([string]$Name, [string]$FleetScript, [string]$UpdateRepo = 'fergeley/agent-fleet') {
+    function New-TestStartInstall([string]$Name, [string]$FleetScript, [string]$UpdateRepo = 'fergeley/agent-fleet', [string[]]$MoreMock = @()) {
         $root = Join-Path $tmpRoot $Name
         $package = Join-Path $tmpRoot "pkg-$Name"
         [void][IO.Directory]::CreateDirectory($root)
@@ -951,13 +958,16 @@ fi
             RuntimeDirectory = $pointer; SourceCommit = ''; AutoUpdateEnabled = $true; InstalledAtUtc = [DateTime]::UtcNow.ToString('o')
         }
         Copy-Item -LiteralPath (Join-Path $runtimeRoot 'Start-Fleet.ps1') -Destination (Join-Path $root 'Start-Fleet.ps1') -Force
-        $mock = @(
+        # With FLEET_TEST_GATE set, the first call records <gate>.started and waits for <gate>.go, so that a test can act while
+        # the update holds its lock.
+        $mock = (@(
             'function Invoke-FleetPublicGitHubApi([string]$Endpoint, [string]$Accept, [Diagnostics.Stopwatch]$Clock) {',
             ("    `$package = '" + $pkg2 + "'"),
+            '    if ($env:FLEET_TEST_GATE) { [IO.File]::WriteAllText("$env:FLEET_TEST_GATE.started", ''x''); while (-not (Test-Path -LiteralPath "$env:FLEET_TEST_GATE.go")) { Start-Sleep -Milliseconds 100 } }',
             '    if ($Endpoint -eq ''repos/fergeley/agent-fleet/commits/main'') { return (@{ sha = (''c'' * 40) } | ConvertTo-Json) }',
             '    if ($Endpoint -like ''repos/fergeley/agent-fleet/contents/release.json?*'') { return Get-Content -LiteralPath (Join-Path $package ''release.json'') -Raw }',
             '    return Get-Content -LiteralPath (Join-Path $package ([IO.Path]::GetFileName(($Endpoint -split ''\?'')[0]))) -Raw',
-            '}') -join "`r`n"
+            '}') + $MoreMock) -join "`r`n"
         [IO.File]::WriteAllText((Join-Path $root 'FleetUpdate.ps1'), ([IO.File]::ReadAllText((Join-Path $runtimeRoot 'FleetUpdate.ps1')) + "`r`n" + $mock + "`r`n"))
         $root
     }
@@ -976,10 +986,14 @@ fi
         '& $StartCommand -Quiet',
         'exit $LASTEXITCODE'))
     $throwingFleet = "throw 'The test launch failed.'`n"
+    # The third case writes the new receipt and then fails in the cleanup of the update, so the check throws instead of
+    # returning 'updated'. The notice follows the receipt, not the result.
+    $failingCleanup = @('function Remove-FleetPackageFiles([string]$Directory, [int]$Protocol = 3) { throw ''The test cleanup failed.'' }')
     foreach ($quietCase in @(
-        @{ Name = 'quiet-updated'; Repo = 'fergeley/agent-fleet'; Updated = $true },
-        @{ Name = 'quiet-not-updated'; Repo = 'not a repository'; Updated = $false })) {
-        $quietRoot = New-TestStartInstall $quietCase.Name $throwingFleet $quietCase.Repo
+        @{ Name = 'quiet-updated'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = @() },
+        @{ Name = 'quiet-updated-then-failed'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = $failingCleanup },
+        @{ Name = 'quiet-not-updated'; Repo = 'not a repository'; Updated = $false; MoreMock = @() })) {
+        $quietRoot = New-TestStartInstall $quietCase.Name $throwingFleet $quietCase.Repo $quietCase.MoreMock
         $quietRecord = Join-Path $tmpRoot "$($quietCase.Name).popup.txt"
         $null | & $pwshExe -NoLogo -NoProfile -NonInteractive -File $quietUpdateScript (Join-Path $quietRoot 'Start-Fleet.ps1') $quietRecord 2>&1 | Out-Null
         $quietCode = $LASTEXITCODE
@@ -990,8 +1004,8 @@ fi
         }
         if ($quietCase.Updated) {
             # -Rollback would now select the runtime that just failed, so the notice asks for another launch instead.
-            if ($quietVersion -cne '2.2.0' -or $quietNotice.Contains('-Rollback') -or -not $quietNotice.Contains('Fleet updated to 2.2.0. Run agent-fleet again to use it.')) {
-                throw "A quiet launch that failed and then updated gave the wrong advice (version $quietVersion): '$quietNotice'"
+            if ($quietVersion -cne '2.2.0' -or $quietNotice.Contains('-Rollback') -or -not $quietNotice.Contains('Fleet now uses version 2.2.0. Run agent-fleet again to use it.')) {
+                throw "A quiet launch that failed and then updated gave the wrong advice ($($quietCase.Name), version $quietVersion): '$quietNotice'"
             }
         } elseif ($quietVersion -cne '2.1.0' -or -not $quietNotice.Contains('If an update damaged this version, run agent-fleet -Rollback.')) {
             throw "A quiet launch that failed without an update lost its rollback advice (version $quietVersion): '$quietNotice'"
@@ -1004,6 +1018,71 @@ fi
     $deferOut = ($null | & $pwshExe -NoLogo -NoProfile -File (Join-Path $deferRoot 'Start-Fleet.ps1') 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0 -or -not $deferOut.Contains('agent-fleet -Job job-1 -ResetPending')) { throw "A deferred update was not reported: exit $LASTEXITCODE, $deferOut" }
     Write-Output 'PASS: After a failed quiet launch the notice advises a rollback only when no update ran, and a deferred update is reported.'
+
+    # 5b5. One lock for the whole installation. An -Update holds it while its download waits on a gate. Meanwhile the daily
+    # check of another process returns 'busy' without touching status.json, and a -Rollback waits for the update instead of
+    # running first and being overwritten by it. Without the lock, the rollback found no previous runtime and failed, or a
+    # rollback after it would be undone, with automatic updates on again.
+    $lockRoot = New-TestStartInstall 'update-lock' "exit 0`n"
+    $lockGate = Join-Path $tmpRoot 'update-lock-gate'
+    $lockUpdateOut = Join-Path $tmpRoot 'update-lock-update.txt'
+    $lockRollbackOut = Join-Path $tmpRoot 'update-lock-rollback.txt'
+    $lockUpdateScript = Join-Path $tmpRoot 'update-lock-update.ps1'
+    [IO.File]::WriteAllLines($lockUpdateScript, @(
+        'param([string]$Root)',
+        '. (Join-Path $Root ''FleetUpdate.ps1'')',
+        '(Invoke-FleetUpdate $Root -Force).Result'))
+    $env:FLEET_TEST_GATE = $lockGate
+    try {
+        $lockUpdate = Start-Process -FilePath $pwshExe -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $lockUpdateScript, $lockRoot) -NoNewWindow -PassThru -RedirectStandardOutput $lockUpdateOut
+    } finally { Remove-Item -LiteralPath Env:FLEET_TEST_GATE }
+    $lockRollback = $null
+    try {
+        $lockWait = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath "$lockGate.started")) {
+            if ($lockUpdate.HasExited -or $lockWait.ElapsedMilliseconds -gt 30000) { throw "The gated update did not start: $([IO.File]::ReadAllText($lockUpdateOut))" }
+            Start-Sleep -Milliseconds 100
+        }
+        # An attempt two days ago makes the daily check due, so only the lock keeps it from running.
+        $lockStatusPath = Join-Path $lockRoot 'status.json'
+        $lockStatusText = [ordered]@{ LastAttemptUtc = [DateTime]::UtcNow.AddDays(-2).ToString('o'); Result = 'current'; Message = 'x'; SourceCommit = $null } | ConvertTo-Json
+        [IO.File]::WriteAllText($lockStatusPath, $lockStatusText)
+        $lockDailyWait = [Diagnostics.Stopwatch]::StartNew()
+        $lockDaily = Invoke-FleetUpdate $lockRoot
+        $lockDailyWait.Stop()
+        if ($lockDaily.Result -cne 'busy') { throw "A daily check ran while another process updated: $($lockDaily | ConvertTo-Json -Compress)" }
+        if ($lockDailyWait.ElapsedMilliseconds -gt 5000) { throw "A daily check waited $($lockDailyWait.ElapsedMilliseconds) ms for the update lock." }
+        if ([IO.File]::ReadAllText($lockStatusPath) -cne $lockStatusText) { throw "A busy daily check changed status.json: $([IO.File]::ReadAllText($lockStatusPath))" }
+        $lockRollback = Start-Process -FilePath $pwshExe -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $lockRoot 'Start-Fleet.ps1'), '-Rollback') -NoNewWindow -PassThru -RedirectStandardOutput $lockRollbackOut -RedirectStandardError "$lockRollbackOut.err"
+        # Start-Fleet takes the update lock just after its launch lock, so once the rollback holds the launch lock it is
+        # at the update lock or past it.
+        $lockLaunch = [Threading.Mutex]::new($false, "Local\AgentFleet.$(Get-FleetEntryLockHash $lockRoot).Launch")
+        try {
+            $lockWait.Restart()
+            while ($true) {
+                $lockFree = try { $lockLaunch.WaitOne(0) } catch [Threading.AbandonedMutexException] { $true }
+                if (-not $lockFree) { break }
+                $lockLaunch.ReleaseMutex()
+                if ($lockRollback.HasExited -or $lockWait.ElapsedMilliseconds -gt 30000) { break }
+                Start-Sleep -Milliseconds 100
+            }
+        } finally { $lockLaunch.Dispose() }
+        Start-Sleep -Seconds 2
+        if ($lockRollback.HasExited) { throw "A rollback did not wait for the running update: exit $($lockRollback.ExitCode), $([IO.File]::ReadAllText($lockRollbackOut)) $([IO.File]::ReadAllText("$lockRollbackOut.err"))" }
+    } finally {
+        [IO.File]::WriteAllText("$lockGate.go", 'x')
+        if (-not $lockUpdate.WaitForExit(60000)) { $lockUpdate.Kill() }
+        if ($lockRollback -and -not $lockRollback.WaitForExit(60000)) { $lockRollback.Kill() }
+    }
+    $lockUpdate.WaitForExit()
+    $lockRollback.WaitForExit()
+    $lockUpdateResult = [IO.File]::ReadAllText($lockUpdateOut).Trim()
+    $lockReceipt = Get-Content -LiteralPath (Join-Path $lockRoot 'installation.json') -Raw | ConvertFrom-Json
+    if ($lockUpdateResult -cne 'updated' -or $lockRollback.ExitCode -ne 0 -or $lockReceipt.ReleaseVersion -cne '2.1.0' -or
+        $lockReceipt.PreviousRuntime.ReleaseVersion -cne '2.2.0' -or $lockReceipt.AutoUpdateEnabled) {
+        throw "A rollback during an update was lost or failed: update '$lockUpdateResult', rollback exit $($lockRollback.ExitCode) '$([IO.File]::ReadAllText($lockRollbackOut)) $([IO.File]::ReadAllText("$lockRollbackOut.err"))', receipt $($lockReceipt | ConvertTo-Json -Compress -Depth 4)"
+    }
+    Write-Output 'PASS: One update lock for the installation: a daily check during an update is busy, and a rollback waits for it.'
 
     # 5c. The Fleet error gate notifies only with a receipt.
     $gateRoot = Join-Path $tmpRoot 'gate-install'
@@ -1264,11 +1343,13 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
         }
     }
     if ($directLoads) { throw "FleetWindow.cs is loaded outside Import-FleetWindowType: $($directLoads -join '; ')" }
-    # A session that loaded an older FleetWindow.cs asks for a new session, instead of failing on a missing method.
+    # A session that loaded another FleetWindow.cs, older or newer, asks for a new session, instead of failing on a missing
+    # or changed method.
     $apiLevel = [FleetWindow]::ApiLevel
     foreach ($oldCase in @(
         @{ Name = 'without ApiLevel'; Source = 'public static class FleetWindow { public static int Old() { return 1; } }'; Refused = $true },
         @{ Name = "at level $($apiLevel - 1)"; Source = "public static class FleetWindow { public const int ApiLevel = $($apiLevel - 1); }"; Refused = $true },
+        @{ Name = "at level $($apiLevel + 1)"; Source = "public static class FleetWindow { public const int ApiLevel = $($apiLevel + 1); }"; Refused = $true },
         @{ Name = "at level $apiLevel"; Source = "public static class FleetWindow { public const int ApiLevel = $apiLevel; }"; Refused = $false })) {
         $oldProbe = Join-Path $tmpRoot ('old-window-' + [Guid]::NewGuid().ToString('n') + '.ps1')
         [IO.File]::WriteAllText($oldProbe, (@(
@@ -1277,7 +1358,7 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
             ('. ''' + (Join-Path $runtimeRoot 'FleetSources.ps1') + ''''),
             'try { Start-FleetTerminal ''C:\no-such-terminal.exe'' @(''new-tab'') } catch { Write-Output $_.Exception.Message }') -join "`r`n"))
         $oldSaid = (& $pwshExe -NoLogo -NoProfile -File $oldProbe 2>&1 | Out-String).Trim()
-        $oldRefused = $oldSaid.Contains('This PowerShell session loaded an older Agent Fleet. Open a new PowerShell window, then run agent-fleet again.')
+        $oldRefused = $oldSaid.Contains('This PowerShell session loaded another version of Agent Fleet. Run the agent-fleet command, which starts a new PowerShell, or open a new PowerShell window.')
         if ($oldRefused -ne $oldCase.Refused) { throw "A session with a FleetWindow type $($oldCase.Name) was refused=$oldRefused, expected $($oldCase.Refused): $oldSaid" }
     }
     # The public surface of FleetWindow.cs at this ApiLevel: the methods of FleetWindow and the properties of FleetWindowObservation,
@@ -1334,6 +1415,25 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     [FleetWindow]::ExpandReferences($expandBlock)
     if ($expandBlock['A'] -cne 'c\x' -or $expandBlock['B'] -cne 'c' -or $expandBlock['Self'] -cne '%Self%') {
         throw "The sign-in environment depends on the order of its references: $($expandBlock | ConvertTo-Json -Compress)"
+    }
+    # A reference to itself never expands, so a Path that holds %Path% does not double on every pass. A chain that needs
+    # three passes expands fully. A cycle stops after 8 passes. The cases run in a child process, because a .NET loop
+    # cannot be stopped inside this one: without the limit the child is killed and the check fails instead of hanging.
+    $expandScript = Join-Path $tmpRoot 'expand-references.ps1'
+    [IO.File]::WriteAllLines($expandScript, @(
+        'param([string]$Source)',
+        'Add-Type -Path $Source',
+        '$block = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)',
+        '$block[''Grow''] = ''%Grow%;x''; $block[''N''] = ''%Z%''; $block[''C''] = ''c''; $block[''P''] = ''%Q%\x''',
+        '$block[''Q''] = ''%c%''; $block[''Z''] = ''%P%''; $block[''G1''] = ''%G2%a''; $block[''G2''] = ''%G1%b''',
+        '[FleetWindow]::ExpandReferences($block)',
+        '$block | ConvertTo-Json -Compress'))
+    $expandOut = Join-Path $tmpRoot 'expand-references.txt'
+    $expandRun = Start-Process -FilePath $pwshExe -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $expandScript, (Join-Path $runtimeRoot 'FleetWindow.cs')) -NoNewWindow -PassThru -RedirectStandardOutput $expandOut
+    if (-not $expandRun.WaitForExit(60000)) { $expandRun.Kill(); $expandRun.WaitForExit(); throw 'ExpandReferences did not stop on a cycle of references.' }
+    $expandBlock = [IO.File]::ReadAllText($expandOut) | ConvertFrom-Json
+    if ($expandRun.ExitCode -ne 0 -or $expandBlock.Grow -cne '%Grow%;x' -or $expandBlock.N -cne 'c\x' -or $expandBlock.G2.Length -ge 64) {
+        throw "The sign-in environment expanded a reference to itself, stopped a chain early, or grew a cycle: $([IO.File]::ReadAllText($expandOut))"
     }
 
     # Placement binds to the C# methods for every layout that Fleet uses. A handle of 0 has no property, so nothing moves.
@@ -1457,34 +1557,81 @@ public static class FleetTestWindows {
     $profileNotice = Format-FleetLaunchNotice ([pscustomobject]@{ Result = 'partial'; Jobs = @([pscustomobject]@{ Id = 'job-1'; Result = 'blocked'; Message = 'x' }) }) 'work'
     if ($profileNotice -notmatch 'agent-fleet -Status -Profile work') { throw 'The launch notice of a profile names the default status command.' }
 
-    # An update waits only for a pending launch that can still run: one of this boot, or one without a boot record.
+    # An update waits only for a pending launch that can still run: one of this boot, one whose boot is unknown, one without
+    # a boot record, and one that cannot be read. A marker of an earlier boot does not hold it back. Only a marker that
+    # parses is cleared by -ResetPending, so only such a marker gets the command.
     $updateRoot = Join-Path $tmpRoot 'update-root'
     $updateState = Join-Path $updateRoot 'state'
     $updateProfileState = Join-Path $updateRoot 'profiles\work\state'
     [void][IO.Directory]::CreateDirectory($updateState)
     [void][IO.Directory]::CreateDirectory($updateProfileState)
-    [IO.File]::WriteAllText((Join-Path $updateState 'job-job-1.pending.json'), (@{ Id = 'job-1'; BootId = "earlier-$currentBoot" } | ConvertTo-Json))
-    [IO.File]::WriteAllText((Join-Path $updateProfileState 'job-job-1.pending.json'), (@{ Id = 'job-1'; BootId = "earlier-$currentBoot" } | ConvertTo-Json))
-    if ($currentBoot -cne 'unknown' -and @(Get-FleetLivePendingLaunch $updateRoot).Count -ne 0) { throw 'A pending launch of an earlier boot held back the update.' }
+    [IO.File]::WriteAllText((Join-Path $updateRoot 'manifest.json'), '{}')
+    [IO.File]::WriteAllText((Join-Path $updateRoot 'profiles\work\manifest.json'), '{}')
+    # Without a readable boot of this machine, no marker can be shown to come from an earlier boot.
+    $bootKnown = $currentBoot -cne 'unknown'
+    if ($bootKnown) {
+        [IO.File]::WriteAllText((Join-Path $updateState 'job-job-1.pending.json'), (@{ Id = 'job-1'; BootId = "earlier-$currentBoot" } | ConvertTo-Json))
+        [IO.File]::WriteAllText((Join-Path $updateProfileState 'job-job-1.pending.json'), (@{ Id = 'job-1'; BootId = "earlier-$currentBoot" } | ConvertTo-Json))
+        if (@(Get-FleetLivePendingLaunch $updateRoot).Count -ne 0) { throw 'A pending launch of an earlier boot held back the update.' }
+    }
     [IO.File]::WriteAllText((Join-Path $updateProfileState 'job-job-2.pending.json'), (@{ Id = 'job-2' } | ConvertTo-Json))
     $livePending = @(Get-FleetLivePendingLaunch $updateRoot)
-    if ($livePending.Count -ne 1 -or $livePending[0].Profile -cne 'work' -or $livePending[0].JobId -cne 'job-2') {
+    if ($livePending.Count -ne 1 -or $livePending[0].Profile -cne 'work' -or $livePending[0].JobId -cne 'job-2' -or -not $livePending[0].Resettable) {
         throw "A pending launch of a profile without a boot record did not hold back the update: $($livePending | ConvertTo-Json -Compress)"
     }
     Remove-Item -LiteralPath (Join-Path $updateProfileState 'job-job-2.pending.json')
-    [IO.File]::WriteAllText((Join-Path $updateState 'job-job-2.pending.json'), (@{ Id = 'job-2' } | ConvertTo-Json))
-    $livePending = @(Get-FleetLivePendingLaunch $updateRoot)
-    if ($livePending.Count -ne 1 -or $livePending[0].Profile -cne '' -or $livePending[0].JobId -cne 'job-2') {
-        throw "A pending launch without a boot record did not hold back the update: $($livePending | ConvertTo-Json -Compress)"
+    [IO.File]::WriteAllText((Join-Path $updateState 'job-job-2.pending.json'), (@{ Id = 'job-2'; BootId = $(if ($bootKnown) { $currentBoot } else { 'unknown' }) } | ConvertTo-Json))
+    [IO.File]::WriteAllText((Join-Path $updateState 'job-job-3.pending.json'), (@{ Id = 'job-3'; BootId = 'unknown' } | ConvertTo-Json))
+    [IO.File]::WriteAllText((Join-Path $updateState 'job-job-4.pending.json'), 'not json')
+    [IO.File]::WriteAllText((Join-Path $updateState 'job-job-5.pending.json'), '"text"')
+    [IO.File]::WriteAllText((Join-Path $updateState 'job-X.pending.json'), '{}')
+    [void][IO.Directory]::CreateDirectory((Join-Path $updateRoot 'profiles\Bad\state'))
+    [IO.File]::WriteAllText((Join-Path $updateRoot 'profiles\Bad\manifest.json'), '{}')
+    [IO.File]::WriteAllText((Join-Path $updateRoot 'profiles\Bad\state\job-job-6.pending.json'), '{}')
+    $livePending = @(Get-FleetLivePendingLaunch $updateRoot | Sort-Object -Property JobId)
+    $liveShape = ($livePending | ForEach-Object { "$($_.Profile)/$($_.JobId)/$($_.Resettable)" }) -join ' '
+    if ($liveShape -cne '//False /job-2/True /job-3/True /job-4/False /job-5/False Bad/job-6/False') {
+        throw "Pending launches of this boot, of an unknown boot, or that cannot be read did not hold back the update as expected: $liveShape"
     }
-    # The message of a deferred update names the command that clears each launch, and the file when no command can.
+    # The message of a deferred update names the command that clears each launch with the file to delete if it refuses,
+    # and only the file when no command can clear it.
     $deferredMessage = Format-FleetDeferredUpdateMessage @(
         [pscustomobject]@{ Profile = ''; JobId = 'job-2'; Path = 'C:\i\state\job-job-2.pending.json'; Resettable = $true },
         [pscustomobject]@{ Profile = 'work'; JobId = 'job-1'; Path = 'C:\i\profiles\work\state\job-job-1.pending.json'; Resettable = $true },
         [pscustomobject]@{ Profile = 'gone'; JobId = 'job-1'; Path = 'C:\i\profiles\gone\state\job-job-1.pending.json'; Resettable = $false })
     $expectedDeferred = 'Fleet update waits for pending launches to finish. When no window or client of a launch is still running, clear it: ' +
-        'agent-fleet -Job job-2 -ResetPending; agent-fleet -Job job-1 -ResetPending -Profile work; delete C:\i\profiles\gone\state\job-job-1.pending.json.'
+        'agent-fleet -Job job-2 -ResetPending, or if that refuses, delete "C:\i\state\job-job-2.pending.json"; ' +
+        'agent-fleet -Job job-1 -ResetPending -Profile work, or if that refuses, delete "C:\i\profiles\work\state\job-job-1.pending.json"; ' +
+        'delete "C:\i\profiles\gone\state\job-job-1.pending.json".'
     if ($deferredMessage -cne $expectedDeferred) { throw "The deferred update message is wrong: $deferredMessage" }
+    # A state folder that cannot be listed stops the check with a message that names it, because a marker in it can be live.
+    $deniedState = Join-Path $tmpRoot 'update-denied\profiles\locked\state'
+    [void][IO.Directory]::CreateDirectory($deniedState)
+    $deniedSid = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls.exe $deniedState /deny "${deniedSid}:(RD)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'icacls could not deny the listing of the test state folder.' }
+    try {
+        $deniedMessage = ''
+        try { [void](Get-FleetLivePendingLaunch (Join-Path $tmpRoot 'update-denied')) } catch { $deniedMessage = $_.Exception.Message }
+        if (-not $deniedMessage.StartsWith("Fleet cannot read the launch state in $deniedState, so it cannot tell whether a launch is still running:", [StringComparison]::Ordinal)) {
+            throw "A state folder that cannot be listed did not stop the check with its name: '$deniedMessage'"
+        }
+    } finally {
+        & icacls.exe $deniedState /remove:d $deniedSid | Out-Null
+    }
+    $deniedProfiles = Join-Path $tmpRoot 'update-denied-profiles\profiles'
+    [void][IO.Directory]::CreateDirectory($deniedProfiles)
+    & icacls.exe $deniedProfiles /deny "${deniedSid}:(RD)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'icacls could not deny the listing of the test profiles folder.' }
+    try {
+        $deniedMessage = ''
+        try { [void](Get-FleetLivePendingLaunch (Join-Path $tmpRoot 'update-denied-profiles')) } catch { $deniedMessage = $_.Exception.Message }
+        if (-not $deniedMessage.StartsWith("Fleet cannot read the profiles folder $deniedProfiles, so it cannot tell whether a launch is still running there:", [StringComparison]::Ordinal)) {
+            throw "A profiles folder that cannot be listed did not stop the check with its name: '$deniedMessage'"
+        }
+    } finally {
+        & icacls.exe $deniedProfiles /remove:d $deniedSid | Out-Null
+    }
     Write-Output 'PASS: Terminal arguments and sign-in environment, command-line quoting, FleetWindow call shapes, placement, earlier-boot markers, and recovery text.'
 
     # Remove-FleetWorktree guards: main repo, configured job, CWD, dirty tree, unmerged commit.

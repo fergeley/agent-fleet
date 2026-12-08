@@ -609,8 +609,9 @@ function Assert-FleetTerminalArgument([string[]]$Arguments) {
     }
 }
 
-# Loads FleetWindow.cs once per PowerShell session. .NET cannot unload a type, so a session that loaded an older
-# FleetWindow.cs, such as a shell that ran Start-Fleet.ps1 itself before an update, has to be replaced by a new one.
+# Loads FleetWindow.cs once per PowerShell session. .NET cannot unload a type, so a session that loaded another
+# FleetWindow.cs, such as a shell that ran Start-Fleet.ps1 itself before an update or a rollback, has to be replaced by a
+# new one. The level must be equal: a newer type can lack or change a method that this runtime calls.
 # The 2 is FleetWindow.ApiLevel of the FleetWindow.cs that this runtime ships with.
 function Import-FleetWindowType {
     $type = 'FleetWindow' -as [type]
@@ -619,8 +620,8 @@ function Import-FleetWindowType {
         return
     }
     $level = $type.GetField('ApiLevel')
-    if (-not $level -or [int]$level.GetValue($null) -lt 2) {
-        throw 'This PowerShell session loaded an older Agent Fleet. Open a new PowerShell window, then run agent-fleet again.'
+    if (-not $level -or [int]$level.GetValue($null) -ne 2) {
+        throw 'This PowerShell session loaded another version of Agent Fleet. Run the agent-fleet command, which starts a new PowerShell, or open a new PowerShell window.'
     }
 }
 

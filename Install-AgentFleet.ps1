@@ -129,10 +129,18 @@ $installRoot = Join-Path $env:LOCALAPPDATA 'AgentFleet'
 $lockHash = Get-FleetLaunchLockHash $installRoot
 $mutex = [Threading.Mutex]::new($false, "Local\AgentFleet.$lockHash.Launch")
 $acquired = $false
+$updateLock = $null
 try {
     try { $acquired = $mutex.WaitOne(45000) }
     catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (-not $acquired) { throw 'Another Fleet launch or installation is still running. Wait before trying again.' }
+    # An update check of a profile writes installation.json too, so the installation also waits for the update lock. A first
+    # installation has no installation.json for an update, a rollback or -AutoUpdate to write, and the name of the lock
+    # needs an existing folder, so it skips the lock. Two installations already wait for each other through the launch lock.
+    if (Test-Path -LiteralPath $installRoot -PathType Container) {
+        $updateLock = Enter-FleetUpdateLock $installRoot 45000
+        if (-not $updateLock) { throw 'A Fleet update is still running. Wait before trying again.' }
+    }
 $commandDirectory = Join-Path $env:USERPROFILE '.local/bin'
 $commandPath = Join-Path $commandDirectory 'agent-fleet.cmd'
 $aliasPath = Join-Path $commandDirectory 'fleet.cmd'
@@ -363,6 +371,7 @@ foreach ($target in $shortcutTargets) {
 }
 $receipt | ConvertTo-Json
 } finally {
+    Exit-FleetUpdateLock $updateLock
     if ($acquired) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }

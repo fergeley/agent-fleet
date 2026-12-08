@@ -111,8 +111,9 @@ $fullLaunch = -not $selectConflicts
 $notice = $null
 $noticeExitCode = 1
 $rollbackHint = $true
-# The message of an update that the daily check made after a launch that stopped with an error.
+# The advice of the notice after a launch that stopped with an error, when another runtime was selected while it ran.
 $updatedNotice = ''
+$updateLock = $null
 $launchChoice = $null
 try {
     . (Join-Path $installRoot 'FleetUpdate.ps1')
@@ -171,6 +172,12 @@ try {
         try { $acquired = $mutex.WaitOne(90000) }
         catch [Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) { throw 'Another Fleet launch or update is still running. Wait before trying again.' }
+        # -AutoUpdate and -Rollback rewrite installation.json, which every profile shares, so they wait for an update of
+        # another profile to finish instead of being overwritten by it.
+        if ($AutoUpdate -or $Rollback) {
+            $updateLock = Enter-FleetUpdateLock $installRoot 60000
+            if (-not $updateLock) { throw 'Another Fleet update or installation is still running. Wait before trying again.' }
+        }
         $receiptPath = Join-Path $installRoot 'installation.json'
         $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
         if ($receipt.InstallRoot -ne $installRoot) { throw 'The Fleet receipt identifies another installation.' }
@@ -215,7 +222,7 @@ try {
         if ($Update) {
             $result = Invoke-FleetUpdate $installRoot -Force
             $result | ConvertTo-Json -Depth 4
-            if ($result.Result -eq 'error') { exit 1 }
+            if ($result.Result -eq 'error' -or $result.Result -eq 'busy') { exit 1 }
             return
         }
         $notificationArgs = @{}
@@ -295,7 +302,8 @@ try {
         if ($launchChoice -and (Get-Command -Name (Join-Path $runtime 'Fleet.ps1') -CommandType ExternalScript).Parameters.ContainsKey('LaunchChoice')) { $launch.LaunchChoice = $launchChoice }
         $global:LASTEXITCODE = 0
         # A partial launch, and a launch that stops with an error, run the daily check too, so that a launch that fails every
-        # day still receives its fix. The error of the launch is reported after the check.
+        # day can still receive its fix. A launch that stopped after it recorded a pending launch holds that update back
+        # until the pending launch is cleared, as the deferred message says. The error of the launch is reported after the check.
         $launchError = $null
         try { & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch } catch { $launchError = $_ }
         $fleetExitCode = $LASTEXITCODE
@@ -303,11 +311,7 @@ try {
             try {
                 $result = Invoke-FleetUpdate $installRoot
                 if ($result.Result -eq 'updated') {
-                    # -Rollback would now select the runtime that ran this launch, so a failed launch asks for another
-                    # launch on the new runtime instead.
-                    $rollbackHint = $false
-                    if ($launchError) { $updatedNotice = "$($result.Message) Run agent-fleet again to use it." }
-                    if (-not $Quiet) { Write-Host $(if ($updatedNotice) { $updatedNotice } else { $result.Message }) }
+                    if (-not $Quiet -and -not $launchError) { Write-Host $result.Message }
                 } elseif (($result.Result -eq 'error' -or $result.Result -eq 'deferred') -and -not $Quiet) {
                     Write-Warning $result.Message
                 }
@@ -315,9 +319,21 @@ try {
                 if (-not $Quiet) { Write-Warning 'The automatic Fleet update check could not finish.' }
             }
         }
-        if ($launchError) { throw $launchError }
+        if ($launchError) {
+            # When the selected runtime changed while this launch ran, by this check or by an update or rollback of another
+            # profile, -Rollback would select the runtime that just failed. The notice asks for another launch instead. The
+            # receipt is read again because an update can write it and still fail afterwards.
+            $receiptNow = try { Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            if ($receiptNow -and [string]$receiptNow.RuntimeDirectory -cne [string]$receipt.RuntimeDirectory) {
+                $rollbackHint = $false
+                $updatedNotice = "Fleet now uses version $($receiptNow.ReleaseVersion). Run agent-fleet again to use it."
+                if (-not $Quiet) { Write-Host $updatedNotice }
+            }
+            throw $launchError
+        }
         if ($fleetExitCode) { exit $fleetExitCode }
     } finally {
+        Exit-FleetUpdateLock $updateLock
         if ($acquired) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }

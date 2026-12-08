@@ -8,9 +8,9 @@ using System.Text;
 public static class FleetWindow
 {
     // .NET cannot unload a type, so a PowerShell session keeps the FleetWindow that it loaded first. Import-FleetWindowType in
-    // FleetSources.ps1 compares this level and asks for a new session, instead of failing later on a missing method. Raise it,
-    // and the level that Import-FleetWindowType needs, whenever a public method of FleetWindow or a public property of
-    // FleetWindowObservation is added or changed. A type without it is level 1.
+    // FleetSources.ps1 requires this exact level and asks for a new session, instead of failing later on a missing or changed
+    // method. Raise it, and the level that Import-FleetWindowType requires, whenever a public method of FleetWindow or a
+    // public property of FleetWindowObservation is added, removed or changed. A type without it is level 1.
     public const int ApiLevel = 2;
     private delegate bool WindowCallback(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
