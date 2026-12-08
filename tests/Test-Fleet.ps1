@@ -1496,6 +1496,42 @@ public static class FleetTestWindows {
             throw "A new choice did not replace the invalid preferences: $($olStatus.Launch | ConvertTo-Json -Compress -Depth 4)"
         }
 
+        # Pass 13: the status reads the saved choice into Launch, so a save while it collects is a concurrent change, as for the manifest.
+        # The wrapper runs the real collection and then saves the preferences, so the files differ between the two stamps.
+        $ccLockHash = Get-FleetLaunchLockHash $olRoot
+        $ccQuiet = Get-FleetLifecycleStatus $olRoot $ccLockHash ''
+        if (@($ccQuiet.Diagnostics | Where-Object Code -ceq 'snapshot-concurrent-change').Count -ne 0) { throw 'The status reported a concurrent change while no file changed.' }
+        $ccCollect = (Get-Command Get-FleetStatusCollection -CommandType Function).ScriptBlock
+        $ccSaves = @{ N = 0 }
+        $ccPath = $olPrefs
+        $ccBefore = [IO.File]::ReadAllText($olPrefs)
+        $ccChanged = & {
+            function Get-FleetStatusCollection([string]$InstallRoot, [string]$LockHash, [string]$JobId = '', [string]$Profile = '') {
+                $collection = & $ccCollect $InstallRoot $LockHash $JobId $Profile
+                $ccSaves.N++
+                [IO.File]::WriteAllText($ccPath, "{`"SchemaVersion`":1,`"Jobs`":{`"job-1`":false},`"Saves`":$($ccSaves.N)}")
+                $collection
+            }
+            Get-FleetLifecycleStatus $olRoot $ccLockHash ''
+        }
+        [IO.File]::WriteAllText($olPrefs, $ccBefore)
+        if ($ccSaves.N -lt 1 -or @($ccChanged.Diagnostics | Where-Object Code -ceq 'snapshot-concurrent-change').Count -ne 1 -or $ccChanged.Result -cne 'degraded' -or $ccChanged.ExitCode -ne 1) {
+            throw "A save of the launch preferences during the status collection was not reported as a concurrent change: saves $($ccSaves.N), $($ccChanged.Diagnostics | ConvertTo-Json -Compress -Depth 4)"
+        }
+        # The files that the collection reads are the files that are stamped: the preferences of each profile, and the marker that
+        # says that a window did not register (the collection reads whether it exists).
+        $ccNonce = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+        $ccHadProfiles = Test-Path -LiteralPath (Join-Path $olRoot 'profiles')
+        $ccState = Get-FleetStateDirectory $olRoot 'work'
+        [void][IO.Directory]::CreateDirectory($ccState)
+        [IO.File]::WriteAllText((Join-Path $ccState 'job-job-1.pending.json'), "{`"LaunchNonce`":`"$ccNonce`"}")
+        $ccSet = @(Get-FleetStatusFileSet $olRoot 'work')
+        foreach ($ccExpected in @((Get-FleetLaunchPreferencesPath $olRoot 'work'), (Get-FleetManifestPath $olRoot 'work'), (Join-Path $olRoot 'installation.json'),
+                (Join-Path $ccState "registration-timeout-$ccNonce.json"), (Join-Path $ccState "launch-context-$ccNonce.json"))) {
+            if ($ccSet -cnotcontains $ccExpected) { throw "The stamped file set of a profile status misses $ccExpected." }
+        }
+        Remove-Item -LiteralPath $(if ($ccHadProfiles) { $ccState } else { Join-Path $olRoot 'profiles' }) -Recurse -Force
+
         # A choice that cannot be saved is an error: the locked launch would otherwise apply an older choice.
         $nsRoot = Join-Path $tmpRoot 'prefs-not-saved'
         [void][IO.Directory]::CreateDirectory((Join-Path $nsRoot 'launch-preferences.json'))

@@ -449,6 +449,22 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError(f"Not strict JSON: {name}")
 
 
+# A launch-preferences.json that nests deeper than this is not valid JSON, as on Windows, where JsonDocumentOptions.MaxDepth is
+# the same number. The outer object counts as 1. Python alone would read about 1000 levels, and the count at which it stops
+# depends on the interpreter, so the limit is stated here.
+LAUNCH_PREFS_MAX_DEPTH = 64
+
+
+def json_depth(value: Any) -> int:
+    """How deep the objects and arrays of a parsed JSON value nest: 0 for a scalar, 1 for a container that holds none."""
+    depth = 0
+    level = [value] if isinstance(value, (dict, list)) else []
+    while level:
+        depth += 1
+        level = [child for item in level for child in (item.values() if isinstance(item, dict) else item) if isinstance(child, (dict, list))]
+    return depth
+
+
 def read_launch_preferences(path: Path) -> dict[str, Any] | None:
     """Return the saved launch preferences, None when nothing exists at path, ValueError when the file is invalid.
 
@@ -480,6 +496,8 @@ def read_launch_preferences(path: Path) -> dict[str, Any] | None:
         # json.loads accepts NaN and Infinity by default, which RFC 8259 does not
         raw = json.loads(raw_text, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError):
+        raise invalid("The launch preferences file is not valid JSON")
+    if json_depth(raw) > LAUNCH_PREFS_MAX_DEPTH:
         raise invalid("The launch preferences file is not valid JSON")
     if not isinstance(raw, dict):
         raise invalid("The launch preferences file must hold a JSON object")
@@ -1165,7 +1183,7 @@ def status_snapshot(manifest: dict[str, Any], install_root: Path, job_id: str = 
         if has_tmux and tmux_has_session(session):
             tmux_state = "observed"
             if layout == "SingleWindow":
-                # The shared session holds only the jobs that were selected when it started.
+                # The shared session holds the jobs that Fleet opened in it: those selected when it started, and those that a later launch added.
                 if session not in held_by_session:
                     held_by_session[session] = tmux_session_jobs(session)
                 held = held_by_session[session]
@@ -1308,16 +1326,19 @@ def known_worktrees(install_root: Path, default_manifest: Path | None = None) ->
             if pm.is_file():
                 manifest_files.append(pm)
     for mp in manifest_files:
+        # As on Windows, a manifest of a profile that cannot be read protects no worktree. The manifest that a command
+        # was given is read first by main, which refuses a broken one, so that its protection is never dropped silently.
         try:
             data = json.loads(mp.read_text(encoding="utf-8"))
-            for job in data.get("Jobs", []):
-                d = str(job.get("Directory", ""))
+            jobs = data.get("Jobs") if isinstance(data, dict) else None
+            for job in jobs if isinstance(jobs, list) else []:
+                d = str(job.get("Directory", "")) if isinstance(job, dict) else ""
                 if d and os.path.isdir(d):
                     dirs.add(resolve_final_dir(d))
                     gd = subprocess.run(["git", "-C", d, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
                     if gd.returncode == 0 and gd.stdout.strip():
                         git_dirs.add(resolve_final_dir(gd.stdout.strip()))
-        except (OSError, json.JSONDecodeError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
     return dirs, git_dirs
 
@@ -1801,8 +1822,17 @@ def tmux_target_exists(target: str) -> bool:
     return subprocess.run(["tmux", "list-panes", "-t", target], capture_output=True, text=True).returncode == 0
 
 
-def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[str | None] | None = None, adding: bool = False) -> dict[str, str] | None:
+def run_session_plan(
+    session: str,
+    commands: list[list[str]],
+    step_jobs: list[str | None] | None = None,
+    adding: bool = False,
+    opened: list[str] | None = None,
+) -> dict[str, str] | None:
     """Run the commands that open a session, or with adding the commands that add windows to a session that runs.
+
+    With opened, each job whose pane has opened is appended to that list at once, so that a caller whose call raises, or
+    is interrupted, still knows which panes exist.
 
     Each step that opens a pane prints the IDs of its window and pane (-P -F), and a later step names its target by them:
     {pane:JOB} and {window:JOB} in the plan stand for the pane that the step of JOB created and the window that holds it.
@@ -1841,6 +1871,8 @@ def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[st
                 # ended and another tmux server has handed out the same IDs.
                 made[pane_placeholder(job)] = f"{tmux_window_target(session)}{window_id}.{pane_id}"
                 made[window_placeholder(job)] = f"{tmux_window_target(session)}{window_id}"
+                if opened is not None:
+                    opened.append(job)
             continue
         if index == 0 and not adding:
             raise TmuxStepError(proc.returncode, proc.args, proc.stdout, proc.stderr)
@@ -1854,7 +1886,10 @@ def run_session_plan(session: str, commands: list[list[str]], step_jobs: list[st
 
 
 def tmux_session_jobs(session: str) -> list[str] | None:
-    """Return the job IDs that Fleet recorded when it created the session, or None when they cannot be read."""
+    """Return the job IDs that Fleet has recorded for the session, or None when they cannot be read.
+
+    A session that Fleet created holds the jobs that it opened, and a later launch adds the jobs that it opened.
+    """
     try:
         proc = subprocess.run(["tmux", "show-options", "-v", "-t", tmux_window_target(session), FLEET_JOBS_OPTION], capture_output=True, text=True)
     except OSError:
@@ -1865,7 +1900,7 @@ def tmux_session_jobs(session: str) -> list[str] | None:
     return [] if recorded == NO_JOBS_RECORDED else recorded.split(",")
 
 
-def open_missing_jobs(session: str, missing: list[dict[str, Any]]) -> dict[str, str] | None:
+def open_missing_jobs(session: str, missing: list[dict[str, Any]], opened: list[str] | None = None) -> dict[str, str] | None:
     """Open the jobs that a running session lacks: one new window for each of their tabs, laid out as in a new session.
 
     The result is that of run_session_plan, which names the jobs that did not open, or None when the session ended.
@@ -1876,7 +1911,36 @@ def open_missing_jobs(session: str, missing: list[dict[str, Any]]) -> dict[str, 
     steps: list[tuple[list[str], str | None]] = []
     for tab_name, jobs in tabs.items():
         steps.extend(_build_tab_split_commands(session, tab_name, jobs, create_session=False))
-    return run_session_plan(session, [command for command, _ in steps], [job_id for _, job_id in steps], adding=True)
+    return run_session_plan(session, [command for command, _ in steps], [job_id for _, job_id in steps], adding=True, opened=opened)
+
+
+def tmux_add_recorded_jobs(session: str, held: list[str], opened: list[str]) -> bool:
+    """Add the jobs that this launch opened to the record of a running session. False when the session is already gone.
+
+    held is the record that the launch read before it opened anything. The record is read again here, so that a job that
+    another launch recorded in the meantime stays in it. Limit: two launches can still write between this read and the
+    write that follows, and the later write wins.
+    """
+    current = tmux_session_jobs(session)
+    base = held if current is None else current
+    return tmux_record_jobs(session, ",".join([*base, *(name for name in opened if name not in base)]) or NO_JOBS_RECORDED)
+
+
+def record_opened_after_failure(session: str, held: list[str] | None, opened: list[str]) -> None:
+    """Record the jobs that opened before a launch failed or was interrupted, so that a later launch does not open them again.
+
+    held is the record of a session that was already running, and None for a session that this launch created. It never
+    raises: the caller is already raising the error that matters, and a record that cannot be made leaves the state as before.
+    """
+    if not opened:
+        return  # no pane opened, so there is nothing that a later launch would open twice
+    try:
+        if held is None:
+            tmux_record_jobs(session, ",".join(opened))
+        else:
+            tmux_add_recorded_jobs(session, held, opened)
+    except Exception:
+        pass
 
 
 def print_session_ready(session: str) -> None:
@@ -1950,7 +2014,12 @@ def launch_tmux(
         session = session_plan["SessionName"]
         planned = [job["Id"] for job in session_plan.get("Jobs", [])]
         if not tmux_has_session(session):
-            unopened = run_session_plan(session, session_plan["TmuxCommands"], session_plan.get("StepJobs"))
+            opened: list[str] = []
+            try:
+                unopened = run_session_plan(session, session_plan["TmuxCommands"], session_plan.get("StepJobs"), opened=opened)
+            except BaseException:  # a failed step, a missing ID or a Ctrl-C: the panes that opened are there, so they are recorded
+                record_opened_after_failure(session, None, opened)
+                raise
             held = [name for name in planned if name not in (unopened or {})]
             # The record holds the jobs that opened, so a later launch opens the others.
             if unopened is not None and (not planned or tmux_record_jobs(session, ",".join(held) or NO_JOBS_RECORDED)):
@@ -1965,10 +2034,15 @@ def launch_tmux(
         missing = [job for job in session_plan.get("Jobs", []) if held is not None and job["Id"] not in held]
         if missing and plan.get("Layout") != "JobWindows":
             missing_ids = [job["Id"] for job in missing]
-            unopened = open_missing_jobs(session, missing)
+            added: list[str] = []
+            try:
+                unopened = open_missing_jobs(session, missing, opened=added)
+            except BaseException:  # as for a new session: the panes that opened are recorded, and the error is the one raised
+                record_opened_after_failure(session, held or [], added)
+                raise
             opened = [name for name in missing_ids if name not in (unopened or {})]
             # The record gains the jobs that opened, as for a new session.
-            if unopened is not None and tmux_record_jobs(session, ",".join([*(held or []), *opened]) or NO_JOBS_RECORDED):
+            if unopened is not None and tmux_add_recorded_jobs(session, held or [], opened):
                 say_unopened(session, missing_ids, unopened)
                 continue
             say(f"tmux session {session} ended before Fleet could add {', '.join(missing_ids)} to it.")
@@ -2245,13 +2319,28 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"Result": "initialized", "Manifest": str(manifest_path), "Jobs": len(manifest["Jobs"])}, indent=2))
         return 0
     if args.new_worktree:
-        manifest_ops = load_manifest(manifest_path) if manifest_path.exists() else None
-        repo = args.repository or os.getcwd()
-        print(json.dumps(new_worktree(repo, args.new_worktree, base_ref=args.base_ref, branch=args.branch, lock=args.lock, manifest=manifest_ops, allow_worktree_include=args.allow_worktree_include), indent=2))
+        try:
+            # As on Windows, no manifest is no copy list, but a manifest that is there and cannot be read is refused.
+            manifest_ops = load_manifest(manifest_path) if manifest_path.is_file() else None
+            repo = args.repository or os.getcwd()
+            created = new_worktree(repo, args.new_worktree, base_ref=args.base_ref, branch=args.branch, lock=args.lock, manifest=manifest_ops, allow_worktree_include=args.allow_worktree_include)
+        except ValueError as exc:
+            # A manifest that cannot be read, or a value that cannot make a worktree, is a user error: one line, no traceback.
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(created, indent=2))
         return 0
     if args.clean_worktree:
         base = args.base_ref if "--base-ref" in (argv or sys.argv[1:]) else ""
-        print(json.dumps(clean_worktree(args.clean_worktree, install_root, base_ref=base, dry_run=args.dry_run, force=args.force, manifest_path=manifest_path), indent=2))
+        try:
+            if manifest_path.is_file():
+                # As on Windows: a manifest that cannot be read would drop the protection of the worktrees that it lists, so it is refused.
+                load_manifest(manifest_path)
+            cleaned = clean_worktree(args.clean_worktree, install_root, base_ref=base, dry_run=args.dry_run, force=args.force, manifest_path=manifest_path)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)  # a refusal is a user error: one line, no traceback
+            return 1
+        print(json.dumps(cleaned, indent=2))
         return 0
     if args.rollback:
         target = install_root / "agent_fleet.py"
@@ -2265,7 +2354,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         manifest = load_manifest(manifest_path)
     except ValueError as exc:
-        # A manifest that is missing or cannot be read is a user fault in every mode: one line, no traceback.
+        # A manifest that is missing or cannot be read is a user fault: one line, no traceback. The modes above read it
+        # themselves (--new-worktree and --clean-worktree take no manifest that is not a file), --init writes it and --rollback does not read it.
         if args.status:
             return report_status_unavailable(str(exc), install_root, status_started, args.json)
         print(str(exc), file=sys.stderr)
@@ -2279,14 +2369,19 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(opened, indent=2))
         return 0
-    if args.update:
-        print(json.dumps(run_self_update(install_root, manifest), indent=2))
-        return 0
-    if args.dispatch:
-        print(json.dumps(dispatch_task(manifest, install_root, args.client, args.directory, args.prompt, args.model, args.name, profile=profile), indent=2))
-        return 0
-    if args.queue:
-        print(json.dumps(queue_message(manifest, args.thread, args.message, resume=args.resume), indent=2))
+    if args.update or args.dispatch or args.queue:
+        try:
+            if args.update:
+                result = run_self_update(install_root, manifest)
+            elif args.dispatch:
+                result = dispatch_task(manifest, install_root, args.client, args.directory, args.prompt, args.model, args.name, profile=profile)
+            else:
+                result = queue_message(manifest, args.thread, args.message, resume=args.resume)
+        except ValueError as exc:
+            # A manifest field or a value that cannot be used, such as a client program that the manifest does not name: one line
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2))
         return 0
     if args.print_plan:
         try:

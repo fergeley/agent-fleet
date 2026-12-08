@@ -232,7 +232,7 @@ class RealTmuxTests(unittest.TestCase):
                 self.assertEqual({pane: pid for pane, pid in self.pane_ids(session).items() if pane in before}, before)
 
     def test_a_missing_job_that_exits_at_once_is_reported_and_the_others_open(self) -> None:
-        # job-3 opens the new window and exits at once. job-5 should open from its pane, and job-4 opens from the first.
+        # job-2 opens the new window and job-3 exits at once. job-5 should open from the pane of job-3, and job-4 opens from job-2.
         manifest = self.tab_manifest([1, 4])
         manifest["Jobs"][2]["Client"] = "Codex"
         session = self.name("single")
@@ -268,6 +268,46 @@ class RealTmuxTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, f"tmux session {session} ended before Fleet could add job-2 to it.\n")
         self.assertFalse(self.session_exists(session))
+
+    def failing_step(self, kind: str, step: str, number: int) -> mock._patch:
+        """Make the number-th run of the tmux command step fail: tmux refuses an option that does not exist, or Ctrl-C arrives."""
+        real_run = subprocess.run
+        seen = [0]
+
+        def run(cmd: list, *args: object, **kwargs: object) -> subprocess.CompletedProcess:
+            if cmd[:2] == ["tmux", step]:
+                seen[0] += 1
+                if seen[0] == number:
+                    if kind == "interrupt":
+                        raise KeyboardInterrupt()
+                    cmd = ["tmux", step, "--no-such-option"]
+            return real_run(cmd, *args, **kwargs)
+
+        return mock.patch.object(af.subprocess, "run", side_effect=run)
+
+    def test_a_launch_that_fails_part_way_records_the_panes_that_opened(self) -> None:
+        # Pass 13: the panes that opened before the failure were not recorded. On a new session there was no record at all,
+        # so a later launch said "started by an older Fleet" and opened nothing; on a running one it opened them twice.
+        manifest = self.manifest("SingleWindow", "Claude", "Claude", "Claude")
+        session = self.name("single")
+        for kind, error in (("step", af.TmuxStepError), ("interrupt", KeyboardInterrupt)):
+            for adding in (False, True):
+                with self.subTest(kind=kind, adding=adding):
+                    self.tmux("kill-server")
+                    if adding:
+                        self.assertEqual(self.launch(manifest, ["job-1"])[0], 0)
+                    # a new session opens job-1 and job-2 and fails at job-3. A running one gets job-2 and fails at job-3.
+                    with self.failing_step(kind, "split-window", 1 if adding else 2), self.assertRaises(error):
+                        self.launch(manifest)
+                    self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-2"])
+                    self.assertEqual(self.states(manifest), ["observed", "observed", "absent"])
+                    panes = self.pane_count(session)
+                    # the next launch opens job-3 only: it neither reopens the others nor calls the session an older one
+                    code, out = self.launch(manifest)
+                    self.assertEqual((code, out), (0, f"tmux session ready: {session} (attach with: tmux attach -t {session})\n"))
+                    self.assertEqual(self.pane_count(session), panes + 1)
+                    self.assertEqual(sorted(af.tmux_session_jobs(session)), ["job-1", "job-2", "job-3"])
+                    self.assertEqual(self.states(manifest), ["observed"] * 3)
 
     def test_a_session_from_an_older_fleet_has_no_record(self) -> None:
         manifest = self.manifest("SingleWindow", "Claude", "Claude")

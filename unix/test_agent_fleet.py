@@ -1542,6 +1542,104 @@ class LaunchSelectorTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines()[0], line)
         self.assertEqual(recorded[-1], ["tmux", "set-option", "-t", "=fleet-a:", "@agent_fleet_jobs", "job-1,job-2"])
 
+    def launch_that_fails_after_opening(self, adding: bool, failure: str, recorded: str = "job-1", also_recorded: str = "") -> tuple:
+        """A launch whose step fails in the way that failure names ("step", "no-ids" or "interrupt"), after panes opened.
+
+        A new session runs the first three steps of PLAN_STEPS: job-1 and job-2 open, and the step of job-3 fails.
+        A running session that holds recorded gets job-2 and job-3 in a new window: job-2 opens, and the split for job-3 fails.
+        also_recorded is what the record holds when it is read again, as when another launch has added a job meanwhile.
+        Returns the error that the launch raised, the tmux calls, and the output.
+        """
+        calls: list = []
+        opened = [0]
+        opens_before_failure = 1 if adding else 2
+        reads = [0]
+        has_session_calls = [0]
+
+        def fake_run(cmd: list, **kwargs: object) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[1] == "show-options":
+                if not adding:
+                    return subprocess.CompletedProcess(cmd, 1, "", "unknown option")
+                reads[0] += 1
+                return subprocess.CompletedProcess(cmd, 0, (also_recorded if reads[0] > 1 and also_recorded else recorded) + "\n", "")
+            if cmd[1] == "list-panes":
+                return subprocess.CompletedProcess(cmd, 0, "", "")  # the target of the failed step is there
+            if "-P" in cmd:
+                if opened[0] == opens_before_failure:
+                    if failure == "interrupt":
+                        raise KeyboardInterrupt()
+                    if failure == "no-ids":
+                        return subprocess.CompletedProcess(cmd, 0, "ready\n", "")
+                    return subprocess.CompletedProcess(cmd, 1, "", "boom")
+                opened[0] += 1
+                return subprocess.CompletedProcess(cmd, 0, f"@1 %{opened[0]}\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def has_session(session: str) -> bool:
+            has_session_calls[0] += 1
+            return adding or has_session_calls[0] > 1  # a new session is made by the first step
+
+        jobs = af.build_launch_plan(self.manifest(), self.install)["Sessions"][0]["Jobs"]
+        plan = {"Sessions": [{"SessionName": "fleet-a", "TmuxCommands": self.PLAN_STEPS[:3], "StepJobs": self.PLAN_JOBS[:3], "Jobs": jobs}]}
+        out = io.StringIO()
+        raised: BaseException | None = None
+        with mock.patch.object(af.shutil, "which", return_value="/usr/bin/tmux"), \
+                mock.patch.object(af, "build_launch_plan", return_value=plan), \
+                mock.patch.object(af, "tmux_has_session", side_effect=has_session), \
+                mock.patch.object(af.subprocess, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out):
+            try:
+                af.launch_tmux(self.manifest(), self.install)
+            except BaseException as exc:  # the test reads which error left
+                raised = exc
+        return raised, calls, out.getvalue()
+
+    def set_options(self, calls: list) -> list:
+        return [c[-1] for c in calls if c[1] == "set-option"]
+
+    def test_a_launch_that_fails_part_way_records_the_panes_that_opened(self) -> None:
+        # Pass 13: a step that failed after a pane opened left that pane unrecorded. On a new session there was no record at
+        # all, so every later launch said "started by an older Fleet", and on a running one the next launch opened it twice.
+        for adding, recorded in ((False, "job-1,job-2"), (True, "job-1,job-2")):
+            for failure, error in (("step", af.TmuxStepError), ("no-ids", RuntimeError), ("interrupt", KeyboardInterrupt)):
+                with self.subTest(adding=adding, failure=failure):
+                    raised, calls, out = self.launch_that_fails_after_opening(adding, failure)
+                    # the error is the one that the step gave, and nothing was printed about the jobs
+                    self.assertIsInstance(raised, error)
+                    self.assertEqual(out, "")
+                    self.assertEqual(self.set_options(calls), [recorded])
+        # a step that fails before any pane opened writes no record
+        opened: list = []
+        with mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "no server")), \
+                mock.patch.object(af, "tmux_has_session", return_value=False):
+            with self.assertRaises(af.TmuxStepError):
+                af.run_session_plan("fleet-a", self.PLAN_STEPS, self.PLAN_JOBS, opened=opened)
+        self.assertEqual(opened, [])
+
+    def test_the_record_of_a_failed_launch_keeps_the_error_that_left(self) -> None:
+        # a record that cannot be made must not replace the error of the step: it is a failure of the same server
+        for failure, error in (("step", af.TmuxStepError), ("interrupt", KeyboardInterrupt)):
+            with self.subTest(failure=failure), mock.patch.object(af, "tmux_record_jobs", side_effect=af.TmuxStepError(1, ["tmux", "set-option"], "", "other")):
+                raised, _, _ = self.launch_that_fails_after_opening(False, failure)
+                self.assertIsInstance(raised, error)
+                self.assertNotIn("other", str(raised))
+
+    def test_a_job_that_another_launch_recorded_meanwhile_stays_in_the_record(self) -> None:
+        # the record is read again just before it is written, so only the last moment is open to a second launch
+        raised, calls, _ = self.launch_that_fails_after_opening(True, "step", recorded="job-1", also_recorded="job-1,job-9")
+        self.assertIsInstance(raised, af.TmuxStepError)
+        self.assertEqual(self.set_options(calls), ["job-1,job-9,job-2"])
+        # a record that cannot be read again is not replaced by less than the launch read
+        with mock.patch.object(af, "tmux_session_jobs", return_value=None), \
+                mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            self.assertTrue(af.tmux_add_recorded_jobs("fleet-a", ["job-1"], ["job-2"]))
+        self.assertEqual(run.call_args.args[0][-1], "job-1,job-2")
+        # a session that ended reports that, and records nothing
+        with mock.patch.object(af, "tmux_session_jobs", return_value=None), mock.patch.object(af, "tmux_has_session", return_value=False), \
+                mock.patch.object(af.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "no session")):
+            self.assertFalse(af.tmux_add_recorded_jobs("fleet-a", ["job-1"], ["job-2"]))
+
     def test_a_status_or_plan_of_a_manifest_that_cannot_be_read_is_one_line(self) -> None:
         # D-3: the read raised before the try, so a manifest that is missing or not JSON ended in a traceback.
         # D-F6: a JSON value that is not an object did the same later. D-F7: the line says why.
@@ -1587,11 +1685,73 @@ class LaunchSelectorTests(unittest.TestCase):
             (broken, f"The Fleet manifest cannot be read: {broken} (Expecting property name enclosed in double quotes: line 1 column 3 (char 2))"),
         ]
         modes = [(), ("--select",), ("--job", "job-1"), ("--open-tab", "--client", "Claude"), ("--update",), ("--dispatch", "--client", "Claude", "--prompt", "x"), ("--queue", "--thread", "t", "--message", "m")]
+        # Pass 13: --new-worktree ended in a traceback and --clean-worktree went on without the manifest. Neither reads a
+        # manifest that is not a file, as on Windows, so only the broken one is a case for them.
+        file_modes = [("--new-worktree", str(self.work / "new-worktree")), ("--clean-worktree", str(self.worktrees[0]), "--dry-run")]
         for path, message in cases:
-            for extra in modes:
+            for extra in modes + (file_modes if path.is_file() else []):
                 with self.subTest(path=path.name, extra=extra):
                     code, out, err = self.run_main(["--manifest", str(path), "--install-root", str(self.install), *extra])
                     self.assertEqual((code, out, err), (1, "", message + "\n"))
+        self.assertFalse((self.work / "new-worktree").exists())
+
+    def test_a_manifest_of_the_wrong_shape_is_one_line_in_every_mode_that_uses_it(self) -> None:
+        # The JSON is valid, but a field is not what the mode needs: dispatch, queue and the worktree commands said so in a traceback.
+        shapes = {
+            "no client": ({}, ("--dispatch", "--client", "Claude", "--directory", "{wt}", "--prompt", "x"), "Claude must be an absolute path."),
+            "no codex": ({}, ("--queue", "--thread", "t", "--message", "m"), "Codex must be an absolute path."),
+            "copy list": ({"WorktreeCopyFiles": 5}, ("--new-worktree", "{new}", "--repository", "{repo}"), "WorktreeCopyFiles must be an array of relative file paths."),
+        }
+        for label, (content, extra, message) in shapes.items():
+            with self.subTest(label):
+                path = self.work / "shape.json"
+                path.write_text(json.dumps(content), encoding="utf-8")
+                words = [word.format(wt=self.worktrees[0], new=self.work / "shaped", repo=self.repo) for word in extra]
+                code, out, err = self.run_main(["--manifest", str(path), "--install-root", str(self.install), *words])
+                self.assertEqual((code, out, err), (1, "", message + "\n"))
+        self.assertFalse((self.work / "shaped").exists())
+        # a refusal of the worktree commands is one line too
+        code, out, err = self.run_main(["--manifest", str(self.work / "none.json"), "--install-root", str(self.install), "--clean-worktree", str(self.repo)])
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err.startswith("Refusing to remove the main Git repository checkout: "), err)
+        self.assertEqual(len(err.splitlines()), 1)
+
+    def test_clean_worktree_does_not_drop_the_protection_of_a_manifest_that_it_cannot_read(self) -> None:
+        # Pass 13: a manifest that was not JSON was skipped, so --clean-worktree removed a worktree that the manifest configures.
+        adhoc = self.work / "adhoc"
+        af.new_worktree(str(self.repo), str(adhoc), base_ref="HEAD", branch="feat/protected")
+        manifest = self.manifest()
+        manifest["Jobs"][0]["Directory"] = str(adhoc)
+        path = self.write_manifest(manifest)
+        args = ["--install-root", str(self.install), "--clean-worktree", str(adhoc), "--dry-run"]
+        code, out, err = self.run_main(["--manifest", str(path), *args])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("Refusing to remove a worktree configured in Agent Fleet", err)
+        # the same manifest, broken: refused as a manifest, not read as no manifest
+        path.write_text(path.read_text(encoding="utf-8") + " x", encoding="utf-8")
+        code, out, err = self.run_main(["--manifest", str(path), *args])
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err.startswith(f"The Fleet manifest cannot be read: {path} ("), err)
+        self.assertEqual(len(err.splitlines()), 1)
+        # no manifest at all protects nothing and is not an error, as on Windows
+        code, out, err = self.run_main(["--manifest", str(self.work / "none.json"), *args])
+        self.assertEqual((code, json.loads(out)["Result"], err), (0, "dry-run", ""))
+
+    def test_known_worktrees_skips_a_manifest_of_a_profile_whose_shape_is_wrong(self) -> None:
+        # a profile's manifest that is not an object, or whose Jobs are not objects, protects nothing and ends no command
+        profiles = self.install / "profiles"
+        for name, text in (("array", "[]"), ("jobs-text", '{"Jobs": "x"}'), ("job-null", '{"Jobs": [null, 5, {"Directory": 7}]}'), ("deep", "[" * 100000), ("bytes", None)):
+            folder = profiles / name
+            folder.mkdir(parents=True)
+            if text is None:
+                (folder / "manifest.json").write_bytes(bytes([0x7B, 0xFF, 0x7D]))
+            else:
+                (folder / "manifest.json").write_text(text, encoding="utf-8")
+        good = profiles / "good"
+        good.mkdir()
+        (good / "manifest.json").write_text(json.dumps(self.manifest()), encoding="utf-8")
+        dirs, _ = af.known_worktrees(self.install, self.work / "none.json")
+        self.assertEqual(dirs, {af.resolve_final_dir(str(wt)) for wt in self.worktrees})
 
     def test_a_launch_without_stdin_does_not_look_for_a_terminal(self) -> None:
         # D-2: sys.stdin is None when file descriptor 0 is closed.
@@ -1965,6 +2125,21 @@ class LaunchSelectorTests(unittest.TestCase):
                     prefs = af.read_launch_preferences(self.prefs_path())
                     self.assertEqual(summary["Problem"], "")
                     self.assertEqual((prefs["DontAskAgain"], prefs["Jobs"], prefs["Services"]["Ollama"]), (expect["DontAskAgain"], expect["Jobs"], expect["Ollama"]))
+
+    def test_the_depth_of_a_json_value_counts_its_objects_and_arrays(self) -> None:
+        # Pass 13: Python read a file nested 1000 levels and Windows refused it past 64, against a comment that said they agree.
+        self.assertEqual([af.json_depth(v) for v in (1, "x", None, [], {}, [1], {"a": 1}, [[]], {"a": [{"b": []}]}, [[], [[[]]]], {"a": 1, "b": [1, {}]})], [0, 0, 0, 1, 1, 1, 1, 2, 4, 4, 3])
+        self.assertEqual(af.LAUNCH_PREFS_MAX_DEPTH, 64)
+        # between the limit and what Python's parser reads, and past it, the file is invalid in the same words
+        self.install.mkdir(parents=True)
+        for levels, valid in ((63, True), (64, False), (200, False), (100000, False)):
+            with self.subTest(levels=levels):
+                self.prefs_path().write_text('{"SchemaVersion":1,"x":' + "[" * levels + "]" * levels + "}", encoding="utf-8")
+                if valid:
+                    self.assertEqual(af.read_launch_preferences(self.prefs_path())["SchemaVersion"], 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, "is not valid JSON"):
+                        af.read_launch_preferences(self.prefs_path())
 
     def test_a_file_with_a_byte_order_mark_is_honored(self) -> None:
         self.install.mkdir(parents=True)

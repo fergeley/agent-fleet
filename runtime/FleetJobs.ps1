@@ -37,6 +37,8 @@ function Get-FleetStatusFileSet([string]$InstallRoot, [string]$Profile = '') {
     $paths = [Collections.Generic.List[string]]::new()
     $paths.Add((Get-FleetManifestPath $InstallRoot $Profile))
     $paths.Add((Join-Path $InstallRoot 'installation.json'))
+    # The status reads the saved launch choice into Launch, so a save while it collects is a change of its input.
+    $paths.Add((Get-FleetLaunchPreferencesPath $InstallRoot $Profile))
     $bindings = @(Get-ChildItem -LiteralPath $state -Filter 'job-*.json' -File -ErrorAction Stop | Sort-Object Name)
     $paths.Add("@count|bindings|$($bindings.Count)")
     foreach ($file in @($bindings | Select-Object -First 128)) {
@@ -47,6 +49,8 @@ function Get-FleetStatusFileSet([string]$InstallRoot, [string]$Profile = '') {
             $nonce = Get-FleetEvidenceNonce $binding
             if (-not $nonce) { continue }
             $paths.Add((Join-Path $state "launch-context-$nonce.json"))
+            # Get-FleetStatusBinding reads whether this marker exists, as RegistrationTimedOut.
+            $paths.Add((Join-Path $state "registration-timeout-$nonce.json"))
             $invocations = @(Get-ChildItem -LiteralPath $state -Filter "invocation-$nonce-*.json" -File | Sort-Object Name)
             $paths.Add("@count|invocations|$nonce|$($invocations.Count)")
             foreach ($invocation in @($invocations | Select-Object -First 64)) {
@@ -937,9 +941,11 @@ function Read-FleetLaunchPreferences([string]$Path) {
     $invalid = { param([string]$Reason) "${Reason}: $Path" }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw (& $invalid 'The launch preferences file cannot be read') }
     $text = try { Read-FleetSharedText $Path -Utf8Only } catch { throw (& $invalid 'The launch preferences file cannot be read') }
-    # ConvertFrom-Json accepts comments, trailing commas, single quotes and NaN. The preferences are strict JSON.
+    # ConvertFrom-Json accepts comments, trailing commas, single quotes and NaN. The preferences are strict JSON, and a document
+    # nested deeper than 64 levels is not valid, as in the Unix launcher (LAUNCH_PREFS_MAX_DEPTH): JsonDocument refuses it, and
+    # the number is named here so that the limit does not hang on a default.
     $raw = try {
-        [Text.Json.JsonDocument]::Parse($text).Dispose()
+        [Text.Json.JsonDocument]::Parse($text, [Text.Json.JsonDocumentOptions]@{ MaxDepth = 64 }).Dispose()
         $text | ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
     } catch { throw (& $invalid 'The launch preferences file is not valid JSON') }
     if ($raw -isnot [Collections.IDictionary]) { throw (& $invalid 'The launch preferences file must hold a JSON object') }
