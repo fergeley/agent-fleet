@@ -889,8 +889,10 @@ def ollama_endpoint(host_value: str | None) -> dict[str, Any]:
             host = hostport
     number = _go_port(port, default_port)
     # A zone is not part of the address for the wildcard test: [::%1] listens on every interface. Only an IPv6
-    # literal has a zone, so zoned IPv4 text such as 0.0.0.0%1 stays as written.
-    base = host.split("%", 1)[0] if ":" in host else host
+    # literal has a zone, so zoned IPv4 text such as 0.0.0.0%1 stays as written, and so does 0.0.0.0%a:b, whose colons are
+    # in the zone: the part before the % must hold one.
+    before_zone = host.split("%", 1)[0]
+    base = before_zone if ":" in before_zone else host
     if host == "" or _parse_ip(base) in ("0.0.0.0", "::"):
         host = DEFAULT_OLLAMA_HOST
     else:
@@ -1206,13 +1208,17 @@ def status_snapshot(manifest: dict[str, Any], install_root: Path, job_id: str = 
                 held = held_by_session[session]
                 if held is not None and jid not in held:
                     tmux_state = "absent"
+        # As the Windows status: a text tab trimmed, "fleet" when it is missing or blank, and any other value as it is
+        # (0 and false included). A launch refuses a tab that is not a non-empty string.
+        tab = entry.get("Tab")
+        if isinstance(tab, str):
+            tab = tab.strip()
         rows.append(
             {
                 "Id": jid,
                 "Configured": {
                     "Client": entry.get("Client"),
-                    # trimmed, and "fleet" when blank, as on Windows and in the launch
-                    "Tab": (entry.get("Tab").strip() if isinstance(entry.get("Tab"), str) else entry.get("Tab")) or "fleet",
+                    "Tab": "fleet" if tab is None or tab == "" else tab,
                     "Directory": entry.get("Directory"),
                 },
                 "Session": {"Name": session, "State": tmux_state},

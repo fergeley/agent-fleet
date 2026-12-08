@@ -8,6 +8,31 @@
  ],
  "cases": [
   {
+   "in": "\u001chttp://h",
+   "host": "h",
+   "port": 11434
+  },
+  {
+   "in": "ollama\u00ad.com",
+   "host": "ollama\u00ad.com",
+   "port": 11434
+  },
+  {
+   "in": "0.0.0.0\u00ad:7",
+   "host": "0.0.0.0\u00ad",
+   "port": 7
+  },
+  {
+   "in": "0%a:b:80",
+   "host": "0%a:b:80",
+   "port": 11434
+  },
+  {
+   "in": "0.0.0.0%a:b:80",
+   "host": "0.0.0.0%a:b:80",
+   "port": 11434
+  },
+  {
    "in": null,
    "host": "127.0.0.1",
    "port": 11434

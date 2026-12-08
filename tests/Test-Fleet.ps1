@@ -2667,7 +2667,9 @@ function Start-FleetOllamaServer(`$Manifest) {
         Test-Parity 'A13 CI is trimmed and compared without case' {
             $nbsp = [string][char]0xA0
             foreach ($ciCase in @(@(' 0 ', $false), @(' false', $false), @('FALSE ', $false), @('', $false), @('   ', $false), @($null, $false), @("${nbsp}0${nbsp}", $false),
-                @('1', $true), @('true', $true), @(' yes ', $true), @('0 0', $true))) {
+                @('1', $true), @('true', $true), @(' yes ', $true), @('0 0', $true),
+                # Pass 18: culture rules ignored these format characters, so Windows read them as unset; Python does not.
+                @([string][char]0x200B, $true), @("0$([char]0xAD)", $true), @("fal$([char]0xAD)se", $true))) {
                 if ((Test-FleetCiRun $ciCase[0]) -ne $ciCase[1]) { throw "Test-FleetCiRun '$($ciCase[0])' was not $($ciCase[1])." }
             }
         }

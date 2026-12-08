@@ -470,8 +470,10 @@ function Get-FleetOllamaEndpoint([string]$HostValue, [switch]$AllowPortZero) {
     if ($schemeEnd -ge 0) {
         $scheme = $text.Substring(0, $schemeEnd)
         $hostPort = $text.Substring($schemeEnd + 3)
-        if ($scheme -ceq 'http') { $defaultPort = 80 } elseif ($scheme -ceq 'https') { $defaultPort = 443 }
-    } elseif ($text -ceq 'ollama.com') {
+        # Ordinal, as Go compares: -ceq follows culture rules, which ignore control and format characters such as U+00AD.
+        if ([string]::Equals($scheme, 'http', [StringComparison]::Ordinal)) { $defaultPort = 80 }
+        elseif ([string]::Equals($scheme, 'https', [StringComparison]::Ordinal)) { $defaultPort = 443 }
+    } elseif ([string]::Equals($text, 'ollama.com', [StringComparison]::Ordinal)) {
         $hostPort = 'ollama.com:443'
     }
     $slash = $hostPort.IndexOf([char]'/')
@@ -518,16 +520,18 @@ function Get-FleetOllamaEndpoint([string]$HostValue, [switch]$AllowPortZero) {
 
     # The host that Fleet probes. A zone ("%1") is cut only for the wildcard test: ollama serve listens everywhere then.
     # A zone is any text after the first %, line breaks included: Python cuts it at the first % and reads nothing after it.
-    if ($hostName.Contains(':') -and $hostName -cmatch '^[0-9A-Fa-f:.]+(%[\s\S]*)?\z') {
-        $zone = $hostName.IndexOf([char]'%')
+    # Only an IPv6 literal has a zone, so the part before the % must hold a colon: 0%a:b is text, not the address 0.
+    $zone = $hostName.IndexOf([char]'%')
+    $beforeZone = if ($zone -ge 0) { $hostName.Substring(0, $zone) } else { $hostName }
+    if ($beforeZone.Contains(':') -and $beforeZone -cmatch '^[0-9A-Fa-f:.]+\z') {
         $address = $null
-        if ([Net.IPAddress]::TryParse($(if ($zone -ge 0) { $hostName.Substring(0, $zone) } else { $hostName }), [ref]$address)) {
+        if ([Net.IPAddress]::TryParse($beforeZone, [ref]$address)) {
             if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
             if ($address.Equals([Net.IPAddress]::IPv6Any) -or $address.Equals([Net.IPAddress]::Any)) { $hostName = '127.0.0.1' }
             elseif ($zone -lt 0) { $hostName = Format-FleetIPAddressText $address }
         }
     }
-    if ($hostName -ceq '' -or $hostName -ceq '0.0.0.0') { $hostName = '127.0.0.1' }
+    if ($hostName.Length -eq 0 -or [string]::Equals($hostName, '0.0.0.0', [StringComparison]::Ordinal)) { $hostName = '127.0.0.1' }
     $display = if ($hostName.Contains(':')) { "[$hostName]:$port" } else { "${hostName}:$port" }
     [pscustomobject]@{ Host = $hostName; Port = $port; Display = $display }
 }

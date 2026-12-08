@@ -2047,6 +2047,12 @@ class LaunchSelectorTests(unittest.TestCase):
         manifest["Jobs"][1]["Tab"] = "   "
         tabs = [row["Configured"]["Tab"] for row in af.status_snapshot(manifest, self.install)["Jobs"]]
         self.assertEqual(tabs[:2], ["agy", "fleet"])
+        # Pass 18: 0 and false showed as "fleet", where Windows shows 0 and False; only a missing or blank tab is "fleet"
+        manifest["Jobs"][0]["Tab"] = 0
+        manifest["Jobs"][1]["Tab"] = False
+        manifest["Jobs"][2].pop("Tab", None)
+        tabs = [row["Configured"]["Tab"] for row in af.status_snapshot(manifest, self.install)["Jobs"]]
+        self.assertEqual(tabs, [0, False, "fleet"])
 
     def test_a_status_that_cannot_be_collected_is_unavailable_in_every_view(self) -> None:
         # Diogenes F1: the README says -Status exits 2 with one line, or one failure document with --json. Only a ValueError did.

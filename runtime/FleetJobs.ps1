@@ -1095,7 +1095,9 @@ function Get-FleetSavedLaunchSelection($Manifest, [string]$InstallRoot, [string]
 # A CI run is one where CI is set to anything but empty, 0 or false, ignoring white space and case.
 function Test-FleetCiRun([string]$Value) {
     $ci = "$Value".Trim()
-    $ci -ne '' -and $ci -notin @('0', 'false')
+    # Ordinal, as Python compares: -ne and -notin follow culture rules, which ignore control and format characters.
+    $ci.Length -gt 0 -and -not [string]::Equals($ci, '0', [StringComparison]::Ordinal) -and
+        -not [string]::Equals($ci, 'false', [StringComparison]::OrdinalIgnoreCase)
 }
 
 # True when -NonInteractive is among the parameters of pwsh itself. Both pwsh 7 and Windows PowerShell 5.1 trim each
