@@ -343,8 +343,9 @@ class AgentFleetUnixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires either --directory"):
             af.open_tab(m, install, "Antigravity", repository=str(self.repo), branch=chr(0xA0), manifest_path=mp, plan_only=True)
         detached = self.root / "wt-detached"
-        af.new_worktree(str(self.repo), str(detached), base_ref="HEAD", branch=chr(0x3000))
-        self.assertTrue(detached.is_dir())
+        created = af.new_worktree(str(self.repo), str(detached), base_ref="HEAD", branch=chr(0x3000))
+        self.assertEqual(created["Branch"], "(detached)")
+        self.assertNotEqual(subprocess.run(["git", "-C", str(detached), "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode, 0, "HEAD is detached")
         # U+001C is not white space for Windows, so "<U+001C>-x" does not start with a dash and goes to Git as a branch name
         with self.assertRaisesRegex(RuntimeError, "git worktree add failed"):
             af.new_worktree(str(self.repo), str(self.root / "wt-dash"), base_ref="HEAD", branch=chr(0x1C) + "-x")
@@ -390,6 +391,60 @@ class AgentFleetUnixTests(unittest.TestCase):
             af.update_source({"UpdateRepo": chr(0x1C) + "owner/repo"})
         with self.assertRaisesRegex(ValueError, "UpdateTransport"):
             af.update_source({"UpdateTransport": chr(0x1C) + "gh"})
+
+    # Pass 22: blank text, case folding and output text, read as Windows reads them.
+
+    def test_an_open_tab_directory_or_repository_of_white_space_is_not_given(self) -> None:
+        m = self.base_manifest()
+        install = self.root / "install"
+        install.mkdir(parents=True, exist_ok=True)
+        mp = self.root / "manifest.json"
+        mp.write_text(json.dumps(m), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "requires either --directory"):
+            af.open_tab(m, install, "Antigravity", directory=" ", manifest_path=mp, plan_only=True)
+        seen: list = []
+        with mock.patch.object(af, "new_worktree", side_effect=lambda repo, *args, **kwargs: seen.append(repo) or {"Result": "created"}), mock.patch.object(af, "load_manifest", return_value=m):
+            for blank_text in (" ", chr(0xA0), chr(0x3000)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    af.main(["--manifest", str(mp), "--install-root", str(install), "--new-worktree", str(self.root / "wt-main"), "--repository", blank_text])
+        self.assertEqual(seen, [os.getcwd()] * 3)
+
+    def test_the_copy_list_removes_duplicates_and_the_tab_folder_is_named_as_windows_does(self) -> None:
+        # .NET OrdinalIgnoreCase folds each character to its simple uppercase, but keeps U+0131 and U+017F and the Kelvin sign.
+        # str.lower() merged the Kelvin sign with k, and kept the final sigma apart from sigma.
+        entries = ["k.txt", chr(0x212A) + ".txt", chr(0x3C3) + ".txt", chr(0x3C2) + ".txt", "I.txt", "i.txt", chr(0x131) + ".txt", "S.txt", chr(0x17F) + ".txt", chr(0x1F80) + ".txt", chr(0x1F88) + ".txt"]
+        self.assertEqual(
+            af.get_relative_copy_paths(self.repo, {"WorktreeCopyFiles": entries}),
+            ["k.txt", chr(0x212A) + ".txt", chr(0x3C3) + ".txt", "I.txt", chr(0x131) + ".txt", "S.txt", chr(0x17F) + ".txt", chr(0x1F80) + ".txt"],
+        )
+        # the folder name of a new tab: the PowerShell -replace ignores case, so the Kelvin sign stays in it
+        m = self.base_manifest()
+        install = self.root / "install"
+        install.mkdir(parents=True, exist_ok=True)
+        mp = self.root / "manifest.json"
+        mp.write_text(json.dumps(m), encoding="utf-8")
+        plan = af.open_tab(m, install, "Antigravity", repository=str(self.repo), branch="feat/" + chr(0x212A) + chr(0x17F) + "x", manifest_path=mp, plan_only=True)
+        self.assertEqual(os.path.basename(plan["Directory"]), "repo-feat-" + chr(0x212A) + "-x")
+
+    def test_a_worktreeinclude_with_a_byte_order_mark_loses_it_as_on_windows(self) -> None:
+        include_root = Path(tempfile.mkdtemp(dir=self.root))
+        (include_root / ".worktreeinclude").write_bytes(chr(0xFEFF).encode("utf-8") + "a.txt".encode("utf-8") + chr(10).encode("ascii"))
+        self.assertEqual(af.get_relative_copy_paths(include_root, None, allow_include=True), ["a.txt"])
+
+    def test_the_output_of_a_client_and_of_git_is_trimmed_by_the_white_space_of_windows(self) -> None:
+        # Windows Trim keeps U+001C to U+001F in the output of a client and of git
+        m = self.base_manifest()
+        install = self.root / "install"
+        framed = chr(0x1C) + "bg-1" + chr(0x1D)
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.return_value = mock.Mock(returncode=0, stdout=framed + chr(10), stderr="")
+            self.assertEqual(af.dispatch_task(m, install, "Claude", str(self.wt2), "fix")["Output"], framed)
+            self.assertEqual(af.queue_message(m, "thread", "message")["Output"], framed)
+            mock_run.return_value = mock.Mock(returncode=1, stdout=framed, stderr=chr(0x1F) + "failed")
+            with self.assertRaisesRegex(RuntimeError, chr(0x1F) + "failed " + chr(0x1C) + "bg-1" + chr(0x1D) + "$"):
+                af.dispatch_task(m, install, "Claude", str(self.wt2), "fix")
+        with mock.patch.object(af.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="# branch.oid " + chr(0x1C) + "abc" + chr(10) + "# branch.head main" + chr(10))):
+            self.assertEqual(af.git_status(str(self.wt1))["Head"], chr(0x1C) + "abc")
 
     CODEX_PROMPTS = ("--help", "review", "resume", 'say "hi"\nsecond line', "-m other", "r\u00e9sum\u00e9 \u2713")
 
@@ -775,6 +830,44 @@ class LaunchSelectorTests(unittest.TestCase):
             with self.subTest(blank=hex(ord(blank[0]))):
                 with self.assertRaisesRegex(ValueError, "non-empty keys"):
                     af.parse_job_env({"Env": {blank: "x"}}, "job-1")
+
+    def test_a_null_jobs_layout_is_single_window_and_other_values_that_are_not_text_are_refused(self) -> None:
+        # Pass 22: manifest.get("JobsLayout", ...) returns None for an explicit null, which was refused. Windows reads null as SingleWindow.
+        manifest = self.manifest()
+        manifest["JobsLayout"] = None
+        self.assertEqual(af.build_launch_plan(manifest, self.install)["Layout"], "SingleWindow")
+        sessions = {row["Session"]["Name"] for row in af.status_snapshot(manifest, self.install)["Jobs"]}
+        self.assertEqual(sessions, {af.tmux_session_name(self.install, "single")})
+        for bad in (False, 0, 5, [], "single"):
+            with self.subTest(bad=bad):
+                manifest["JobsLayout"] = bad
+                with self.assertRaisesRegex(ValueError, "The Jobs layout is invalid"):
+                    af.build_launch_plan(manifest, self.install)
+
+    def test_the_update_source_reads_null_false_and_numbers_as_windows_does(self) -> None:
+        # Pass 22: str(None) was "None" for the repository, and false or 0 for the transport was https.
+        self.assertEqual(af.update_source({"UpdateRepo": None, "UpdateTransport": None, "UpdatePathPrefix": None}), ("fergeley/agent-fleet", "https", ""))
+        self.assertEqual(af.update_source({"UpdateRepo": "  ", "UpdateTransport": ""}), ("fergeley/agent-fleet", "https", ""))
+        for field in ("UpdateRepo", "UpdateTransport"):
+            for bad in (False, True, 0, 5, 1.5):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaisesRegex(ValueError, f"The {field} manifest field is invalid"):
+                        af.update_source({field: bad})
+
+    def test_a_plan_of_a_choice_that_selects_no_job_checks_no_job_as_the_launch_does(self) -> None:
+        # Pass 22: the launch returns before it checks a job, but --print-plan refused two skipped jobs that share a directory.
+        manifest = self.manifest()
+        manifest["Jobs"][1]["Directory"] = manifest["Jobs"][0]["Directory"]
+        self.save_prefs({"job-1": False, "job-2": False, "job-3": False})
+        code, out, err = self.run_main(self.main_args(manifest, "--print-plan"))
+        self.assertEqual((code, err), (0, ""))
+        plan = json.loads(out)
+        self.assertEqual((plan["Sessions"], plan["Launch"]["SelectedJobs"]), ([], []))
+        self.assertEqual(af.build_launch_plan(manifest, self.install, job_ids=[])["Sessions"], [])
+        # the checks that the launch makes before it reads the selection still apply
+        manifest["JobsLayout"] = "Both"
+        with self.assertRaisesRegex(ValueError, "The Jobs layout is invalid"):
+            af.build_launch_plan(manifest, self.install, job_ids=[])
 
     def test_go_space_is_the_white_space_of_net_trim(self) -> None:
         # Pass 21: every text that Windows trims is stripped with GO_SPACE here, so the set must stay Python's white space less

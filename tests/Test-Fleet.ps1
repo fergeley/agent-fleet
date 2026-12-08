@@ -2749,8 +2749,12 @@ function Start-FleetOllamaServer(`$Manifest) {
             $idOpenFleet = Join-Path $runtimeRoot 'Open-Fleet.ps1'
             & $expectRefusal 'Get-FleetJobs -Job' { Get-FleetJobs $idManifest $olRoot $idOpenFleet $badId } "The Jobs ID is not configured: $badId"
             & $expectRefusal 'Invoke-FleetJobBatch -Job' { Invoke-FleetJobBatch $idManifest $badId $true $false (Get-FleetStateDirectory $olRoot) (Get-FleetLaunchLockHash $olRoot) $olRoot '' } "The Jobs ID is not configured: $badId"
-            [IO.File]::WriteAllText($mfPath, ($idManifest | ConvertTo-Json -Depth 7))
-            & $expectRefusal 'Get-FleetStatusCollection -Job' { Get-FleetStatusCollection $lrRoot (Get-FleetLaunchLockHash $lrRoot) $badId } "The Jobs ID is not configured: $badId"
+            try {
+                [IO.File]::WriteAllText($mfPath, ($idManifest | ConvertTo-Json -Depth 7))
+                & $expectRefusal 'Get-FleetStatusCollection -Job' { Get-FleetStatusCollection $lrRoot (Get-FleetLaunchLockHash $lrRoot) $badId } "The Jobs ID is not configured: $badId"
+            } finally {
+                [IO.File]::WriteAllText($mfPath, $mfValid)
+            }
             $clientJobs = @(@{ Id = 'job-1'; Client = "Co${shy}dex"; Directory = $workers[0] })
             & $expectRefusal 'a job client' { Get-FleetJobs (New-TestLaunchManifest $clientJobs $stubExe $lrPort) $olRoot $idOpenFleet } "The Jobs client is unsupported: Co${shy}dex"
             $layoutManifest = New-TestLaunchManifest $olJobs $stubExe $lrPort
@@ -2762,7 +2766,6 @@ function Start-FleetOllamaServer(`$Manifest) {
             [void][IO.Directory]::CreateDirectory($transportRoot)
             [IO.File]::WriteAllText((Join-Path $transportRoot 'manifest.json'), "{`"UpdateTransport`":`"g${shy}h`"}")
             & $expectRefusal 'an update transport' { Get-FleetUpdateSource $transportRoot } 'The UpdateTransport manifest field is invalid.'
-            [IO.File]::WriteAllText($mfPath, $mfValid)
         }
         Test-Parity 'A35 a Git source variable is matched by ASCII case only, as the Unix launcher matches it' {
             $shy = [string][char]0xAD
@@ -2770,6 +2773,53 @@ function Start-FleetOllamaServer(`$Manifest) {
                 $envRefused = $false
                 try { [void](Parse-FleetJobEnv ([pscustomobject]@{ Env = [pscustomobject]@{ $envCase[0] = 'x' } }) 'job-1') } catch { $envRefused = $_.Exception.Message -cmatch '^The Jobs Env cannot override Git source variables: ' }
                 if ($envRefused -ne $envCase[1]) { throw "The Env name '$($envCase[0])' was refused: $envRefused, expected $($envCase[1])." }
+            }
+        }
+        Test-Parity 'A36 a worktree copy path is read by ordinal rules' {
+            # Pass 22: StartsWith(string) and -eq followed culture rules, which ignore U+00AD and U+200B, so "<U+00AD>/x" was a rooted
+            # path here and "<U+200B>.." was the segment .., where the Unix launcher reads neither.
+            $shy = [string][char]0xAD
+            $zw = [string][char]0x200B
+            foreach ($copyCase in @(@("$shy/x.txt", "$shy$([IO.Path]::DirectorySeparatorChar)x.txt"), @("a/$zw..", "a$([IO.Path]::DirectorySeparatorChar)$zw.."), @("$zw.", "$zw."))) {
+                $copyResult = ''
+                try { $copyResult = Assert-FleetSafeRelativeCopyPath $copyCase[0] } catch { $copyResult = $_.Exception.Message }
+                if (-not [string]::Equals($copyResult, $copyCase[1], [StringComparison]::Ordinal)) { throw "The copy path '$($copyCase[0])' gave '$copyResult'." }
+            }
+            foreach ($refused in @('/x.txt', '\x.txt', 'a/..', 'a/.', 'a/.git', 'a/.GIT')) {
+                $refusedMessage = ''
+                try { [void](Assert-FleetSafeRelativeCopyPath $refused) } catch { $refusedMessage = $_.Exception.Message }
+                if (-not $refusedMessage) { throw "The copy path '$refused' was accepted." }
+            }
+        }
+        Test-Parity 'A37 a Jobs field that is not a list and a TabColors field that is a number or a boolean are refused as on Unix' {
+            foreach ($jobsValue in @(@{ Id = 'job-1'; Client = 'Codex'; Directory = $workers[0] }, 'job-1', 5, $null)) {
+                $jobsMessage = ''
+                try { [void](Get-FleetJobIds ([pscustomobject]@{ Jobs = $jobsValue })) } catch { $jobsMessage = $_.Exception.Message }
+                if (-not [string]::Equals($jobsMessage, 'Configure 1 to 16 Jobs entries.', [StringComparison]::Ordinal)) { throw "A Jobs value of '$jobsValue' gave '$jobsMessage'." }
+            }
+            foreach ($colorsValue in @(5, $true, $false, 0, 1.5)) {
+                $colorsRefused = $false
+                try { [void](Get-FleetTabColors ([pscustomobject]@{ TabColors = $colorsValue })) } catch { $colorsRefused = $_.Exception.Message -cmatch '^The TabColors manifest field must be an object' }
+                if (-not $colorsRefused) { throw "A TabColors value of $colorsValue was accepted." }
+            }
+        }
+        Test-Parity 'A38 null reads as the default and false or 0 as invalid in JobsLayout, UpdateRepo and UpdateTransport' {
+            if ((Get-FleetJobsLayout ([pscustomobject]@{ JobsLayout = $null })) -cne 'SingleWindow') { throw 'A null JobsLayout was not SingleWindow.' }
+            foreach ($layoutValue in @($false, 0, 5, @())) {
+                $layoutMessage = ''
+                try { [void](Get-FleetJobsLayout ([pscustomobject]@{ JobsLayout = $layoutValue })) } catch { $layoutMessage = $_.Exception.Message }
+                if ($layoutMessage -cne 'The Jobs layout is invalid.') { throw "A JobsLayout of $layoutValue gave '$layoutMessage'." }
+            }
+            $sourceRoot = Join-Path $tmpRoot 'null-source-install'
+            [void][IO.Directory]::CreateDirectory($sourceRoot)
+            [IO.File]::WriteAllText((Join-Path $sourceRoot 'manifest.json'), '{"UpdateRepo":null,"UpdateTransport":null}')
+            $nullSource = Get-FleetUpdateSource $sourceRoot
+            if ($nullSource.Repo -cne 'fergeley/agent-fleet' -or $nullSource.Transport -cne 'https') { throw "A null UpdateRepo and UpdateTransport gave $($nullSource | ConvertTo-Json -Compress)." }
+            foreach ($badSource in @('{"UpdateRepo":false}', '{"UpdateRepo":0}', '{"UpdateTransport":false}', '{"UpdateTransport":0}')) {
+                [IO.File]::WriteAllText((Join-Path $sourceRoot 'manifest.json'), $badSource)
+                $sourceMessage = ''
+                try { [void](Get-FleetUpdateSource $sourceRoot) } catch { $sourceMessage = $_.Exception.Message }
+                if ($sourceMessage -cnotmatch '^The Update(Repo|Transport) manifest field is invalid\.$') { throw "$badSource gave '$sourceMessage'." }
             }
         }
         Test-Parity 'A22 an invalid OllamaEnv makes the ollama box unavailable with the OllamaEnv note' {

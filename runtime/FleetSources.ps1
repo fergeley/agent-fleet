@@ -182,7 +182,8 @@ function Get-FleetTabColors($Manifest) {
         return $colors
     }
     $raw = $Manifest.TabColors
-    if ($raw -is [string] -or $raw -is [Array]) {
+    # A number or a boolean has no properties, so it would read as an object with no colors, where the Unix launcher refuses it.
+    if ($raw -is [string] -or $raw -is [Array] -or $raw -is [ValueType]) {
         throw 'The TabColors manifest field must be an object mapping tab names to #RRGGBB hex colors.'
     }
     $pairs = if ($raw -is [Collections.IDictionary]) {
@@ -205,7 +206,9 @@ function Get-FleetTabColors($Manifest) {
 }
 
 function Get-FleetJobIds($Manifest) {
-    if ($null -eq $Manifest.Jobs) { throw 'Configure 1 to 16 Jobs entries in the manifest.' }
+    # A missing or null field, and @() would wrap an object, a string or a number as one entry: the Unix launcher refuses all of them
+    # with this one line.
+    if ($Manifest.Jobs -isnot [Array]) { throw 'Configure 1 to 16 Jobs entries.' }
     $entries = @($Manifest.Jobs)
     if ($entries.Count -lt 1 -or $entries.Count -gt 16) { throw 'Configure 1 to 16 Jobs entries.' }
     $ids = [Collections.Generic.List[string]]::new()

@@ -102,7 +102,7 @@ def resolve_state_dir(install_root: Path, profile: str = "") -> Path:
 
 
 def ensure_absolute_path(value: str, label: str = "Path") -> str:
-    if not isinstance(value, str) or not value.strip() or not os.path.isabs(value):
+    if not isinstance(value, str) or blank(value) or not os.path.isabs(value):
         raise ValueError(f"{label} must be an absolute path.")
     return os.path.normpath(value)
 
@@ -211,12 +211,27 @@ def assert_distinct_directories(raw_jobs: list[dict[str, Any]], job_ids: list[st
                 raise ValueError(f"Jobs {first['Id']} and {second['Id']} use the same worktree: {os.path.normpath(dirs[0])}")
 
 
+def manifest_layout(manifest: dict[str, Any]) -> Any:
+    """JobsLayout as Windows reads it: missing or null is SingleWindow. Any other value is returned as it is, for the caller to check."""
+    layout = manifest.get("JobsLayout")
+    return "SingleWindow" if layout is None else layout
+
+
 def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[str] | None = None) -> tuple[str, list[dict[str, Any]]]:
+    if job_ids is not None and not job_ids:
+        # No job is selected. The launch starts and checks no job, and Windows reads no job of the plan either, so the plan checks
+        # only what that launch reads: the job IDs, the layout and the tab colors. Two skipped jobs may share a directory.
+        configured_jobs(manifest)
+        layout = manifest_layout(manifest)
+        if layout not in ("SingleWindow", "JobWindows"):
+            raise ValueError("The Jobs layout is invalid.")
+        validate_tab_colors(manifest)
+        return layout, []
     assert_no_git_overrides()
     default_mode = manifest.get("DefaultMode", "Jobs")
     if default_mode != "Jobs":
         raise ValueError("Unix Agent Fleet supports DefaultMode 'Jobs' only.")
-    layout = manifest.get("JobsLayout", "SingleWindow")
+    layout = manifest_layout(manifest)
     if layout not in ("SingleWindow", "JobWindows"):
         raise ValueError("The Jobs layout is invalid.")
     validate_tab_colors(manifest)
@@ -238,7 +253,7 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
             continue
         client = entry.get("Client")
         if client not in SUPPORTED_CLIENTS:
-            raise ValueError(f"The Jobs client is unsupported: {client}")
+            raise ValueError(f"The Jobs client is unsupported: {'' if client is None else client}")
         raw_directory = str(entry.get("Directory", ""))
         # The NUL check comes first, so that its one line is the answer whatever else is wrong with the directory.
         if "\x00" in raw_directory:
@@ -289,9 +304,9 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
             capture_output=True,
             text=True,
         )
-        if git_proc.returncode != 0 or not git_proc.stdout.strip():
+        if git_proc.returncode != 0 or not git_proc.stdout.strip(GO_SPACE):
             raise ValueError(f"The configured worker is not a Git worktree: {job['Directory']}")
-        canonical_git = resolve_final_dir(git_proc.stdout.strip())
+        canonical_git = resolve_final_dir(git_proc.stdout.strip(GO_SPACE))
         if canonical_git in seen_git_dirs:
             raise ValueError("Jobs must identify distinct Git worktrees.")
         seen_git_dirs.add(canonical_git)
@@ -300,10 +315,10 @@ def validate_manifest(manifest: dict[str, Any], job_id: str = "", job_ids: list[
             capture_output=True,
             text=True,
         )
-        if head_proc.returncode != 0 or not head_proc.stdout.strip():
+        if head_proc.returncode != 0 or not head_proc.stdout.strip(GO_SPACE):
             raise ValueError(f"The Jobs Git HEAD is unavailable: {job['Directory']}")
         job["GitDirectory"] = canonical_git
-        job["ObservedHead"] = head_proc.stdout.strip()
+        job["ObservedHead"] = head_proc.stdout.strip(GO_SPACE)
 
     return layout, definitions
 
@@ -776,7 +791,7 @@ def _ollama_path_follows_the_rule(path: Any) -> bool:
     """The rule for a path that Fleet puts in a command: absolute, printable ASCII, no double quote or percent sign."""
     return (
         isinstance(path, str)
-        and bool(path.strip())
+        and not blank(path)
         and os.path.isabs(path)
         and not any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in path)
         and '"' not in path
@@ -848,8 +863,36 @@ def _parse_ip(text: str) -> str | None:
 
 
 # Go unicode.IsSpace, which is also the white space of .NET Trim, TrimStart and IsNullOrWhiteSpace. Python str.strip() also
-# removes U+001C..U+001F, which they keep, so every text that Windows trims is stripped with this set.
+# removes U+001C..U+001F, which they keep, so every text that Windows trims is stripped with this set: the manifest, the
+# command line, git and client output. Limit: the XDG paths, the output of tmux and who, and the typed answers of the prompt are
+# Unix only, and keep a bare strip().
 GO_SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def powershell_text(value: Any) -> str:
+    """[string]$value in PowerShell for a JSON value: null is empty, a boolean is True or False, a number or text is its text."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    return str(value)
+
+
+def fold_ordinal_ignore_case(text: str) -> str:
+    """A key that is equal for two texts exactly when .NET OrdinalIgnoreCase finds them equal (checked for every character of the
+    Basic Multilingual Plane): the simple uppercase of each character. str.upper() differs in two ways, which this undoes: it
+    maps U+0131 and U+017F to I and S, where .NET keeps them, and it gives two or more characters for a few such as U+1F80, where
+    .NET maps by the one character of the titlecase."""
+    folded = []
+    for char in text:
+        upper = char.upper()
+        if char in "\u0131\u017f":
+            upper = char
+        elif len(upper) != 1:
+            title = char.title()
+            upper = title if len(title) == 1 else char
+        folded.append(upper)
+    return "".join(folded)
 
 
 def blank(text: str) -> bool:
@@ -1170,7 +1213,7 @@ def claude_sessions(claude_exe: str) -> dict[str, Any]:
             return empty
         # Output that is not UTF-8 is read with replacement characters, as git's is, so it cannot stop the whole status.
         proc = subprocess.run([claude_exe, "agents", "--json", "--all"], capture_output=True, encoding="utf-8", errors="replace", timeout=5)
-        if proc.returncode != 0 or not proc.stdout.strip():
+        if proc.returncode != 0 or not proc.stdout.strip(GO_SPACE):
             return empty
         parsed = json.loads(proc.stdout)
         return {"State": "observed", "Sessions": parsed if isinstance(parsed, list) else [parsed]}
@@ -1202,7 +1245,7 @@ def tmux_has_session(session: str) -> bool:
 
 
 def status_snapshot(manifest: dict[str, Any], install_root: Path, job_id: str = "", profile: str = "") -> dict[str, Any]:
-    layout = manifest.get("JobsLayout", "SingleWindow")
+    layout = manifest_layout(manifest)
     has_tmux = bool(shutil.which("tmux"))
     held_by_session: dict[str, list[str] | None] = {}
     rows = []
@@ -1277,7 +1320,7 @@ def get_relative_copy_paths(repo_root: Path, manifest: dict[str, Any] | None = N
                 raise ValueError(".worktreeinclude cannot be a symlink.")
             if not inc_path.is_file() or inc_path.stat().st_size > MAX_INCLUDE_BYTES:
                 raise ValueError(".worktreeinclude is invalid or exceeds 64 KiB.")
-            for line in inc_path.read_text(encoding="utf-8").split(chr(10)):  # not splitlines(): it also breaks at U+001C, U+0085, U+2028
+            for line in inc_path.read_text(encoding="utf-8-sig").split(chr(10)):  # not splitlines(): it also breaks at U+001C, U+0085, U+2028
                 trimmed = line.strip(GO_SPACE)
                 if not trimmed or trimmed.startswith("#"):
                     continue
@@ -1286,7 +1329,7 @@ def get_relative_copy_paths(repo_root: Path, manifest: dict[str, Any] | None = N
     result: list[str] = []
     for entry in raw_entries:
         rel = _assert_safe_rel_copy_path(entry)
-        key = rel.lower()
+        key = fold_ordinal_ignore_case(rel)
         if key not in seen:
             seen.add(key)
             result.append(rel)
@@ -1373,8 +1416,8 @@ def known_worktrees(install_root: Path, default_manifest: Path | None = None) ->
                 if d and os.path.isdir(d):
                     dirs.add(resolve_final_dir(d))
                     gd = subprocess.run(["git", "-C", d, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
-                    if gd.returncode == 0 and gd.stdout.strip():
-                        git_dirs.add(resolve_final_dir(gd.stdout.strip()))
+                    if gd.returncode == 0 and gd.stdout.strip(GO_SPACE):
+                        git_dirs.add(resolve_final_dir(gd.stdout.strip(GO_SPACE)))
         except (OSError, ValueError, RecursionError):
             pass
     return dirs, git_dirs
@@ -1398,17 +1441,17 @@ def new_worktree(
     if os.path.exists(target_abs):
         raise ValueError(f"The target worktree path already exists: {target_abs}")
     top_proc = subprocess.run(["git", "-C", repo_abs, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if top_proc.returncode != 0 or not top_proc.stdout.strip():
+    if top_proc.returncode != 0 or not top_proc.stdout.strip(GO_SPACE):
         raise ValueError(f"The path is not a Git repository: {repo_abs}")
-    top_real = resolve_final_dir(top_proc.stdout.strip())
+    top_real = resolve_final_dir(top_proc.stdout.strip(GO_SPACE))
     target_real = resolve_final_dir(target_abs)
     if target_real == top_real or target_real.startswith(top_real + os.sep):
         raise ValueError(f"Worktree path must be outside the repository: {target_abs}")
 
     copy_root = Path(top_real)
     common_proc = subprocess.run(["git", "-C", repo_abs, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
-    if common_proc.returncode == 0 and common_proc.stdout.strip():
-        cdir = common_proc.stdout.strip()
+    if common_proc.returncode == 0 and common_proc.stdout.strip(GO_SPACE):
+        cdir = common_proc.stdout.strip(GO_SPACE)
         if not os.path.isabs(cdir):
             cdir = os.path.abspath(os.path.join(repo_abs, cdir))
         cparent = os.path.dirname(os.path.normpath(cdir))
@@ -1425,12 +1468,12 @@ def new_worktree(
     cmd.extend(["-b", branch, target_abs, base_ref] if not blank(branch) else ["--detach", target_abs, base_ref])
     add_proc = subprocess.run(cmd, capture_output=True, text=True)
     if add_proc.returncode != 0:
-        raise RuntimeError(f"git worktree add failed: {add_proc.stderr.strip()}")
+        raise RuntimeError(f"git worktree add failed: {add_proc.stderr.strip(GO_SPACE)}")
     copied, skipped = copy_worktree_files(copy_root, Path(target_abs), rel_copy_paths)
     return {
         "Result": "created",
         "Path": target_abs,
-        "Branch": branch or "(detached)",
+        "Branch": "(detached)" if blank(branch) else branch,
         "BaseRef": base_ref,
         "Locked": lock,
         "CopiedFiles": copied,
@@ -1456,10 +1499,10 @@ def clean_worktree(
 
     gd_proc = subprocess.run(["git", "-C", canon_target, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
     cd_proc = subprocess.run(["git", "-C", canon_target, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
-    if gd_proc.returncode != 0 or cd_proc.returncode != 0 or not gd_proc.stdout.strip():
+    if gd_proc.returncode != 0 or cd_proc.returncode != 0 or not gd_proc.stdout.strip(GO_SPACE):
         raise ValueError(f"The path is not a Git worktree: {canon_target}")
-    canon_git = resolve_final_dir(gd_proc.stdout.strip())
-    raw_common = cd_proc.stdout.strip()
+    canon_git = resolve_final_dir(gd_proc.stdout.strip(GO_SPACE))
+    raw_common = cd_proc.stdout.strip(GO_SPACE)
     if not os.path.isabs(raw_common):
         raw_common = os.path.join(canon_target, raw_common)
     canon_common = resolve_final_dir(raw_common)
@@ -1495,20 +1538,20 @@ def clean_worktree(
     porcelain = subprocess.run(["git", "-C", canon_target, "status", "--porcelain"], capture_output=True, text=True)
     if porcelain.returncode != 0:
         raise RuntimeError(f"Could not inspect Git status for {canon_target}")
-    dirty = bool(porcelain.stdout.strip())
+    dirty = bool(porcelain.stdout.strip(GO_SPACE))
     if dirty and not force:
         raise ValueError("Worktree has uncommitted changes. Commit/discard or pass --force.")
 
     head_proc = subprocess.run(["git", "-C", canon_target, "rev-parse", "HEAD"], capture_output=True, text=True)
-    wt_head = head_proc.stdout.strip()
+    wt_head = head_proc.stdout.strip(GO_SPACE)
     up_proc = subprocess.run(["git", "-C", canon_target, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], capture_output=True, text=True)
     unpushed = 0
-    if up_proc.returncode == 0 and up_proc.stdout.strip():
+    if up_proc.returncode == 0 and up_proc.stdout.strip(GO_SPACE):
         cnt_proc = subprocess.run(["git", "-C", canon_target, "rev-list", "--count", "@{u}..HEAD"], capture_output=True, text=True)
-        if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
-            unpushed = int(cnt_proc.stdout.strip())
+        if cnt_proc.returncode == 0 and cnt_proc.stdout.strip(GO_SPACE).isdigit():
+            unpushed = int(cnt_proc.stdout.strip(GO_SPACE))
         if unpushed > 0 and not force:
-            raise ValueError(f"Worktree has {unpushed} unpushed commit(s) ahead of {up_proc.stdout.strip()}.")
+            raise ValueError(f"Worktree has {unpushed} unpushed commit(s) ahead of {up_proc.stdout.strip(GO_SPACE)}.")
 
     merge_target = ""
     if not blank(base_ref):
@@ -1551,7 +1594,7 @@ def clean_worktree(
     for cmd in commands:
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
-            raise RuntimeError(f"Worktree cleanup failed: {res.stderr.strip()}")
+            raise RuntimeError(f"Worktree cleanup failed: {res.stderr.strip(GO_SPACE)}")
     return {"Result": "removed", "Path": canon_target, "WasLocked": is_locked, "Forced": force, "MergedInto": merge_target if merged else None}
 
 
@@ -1591,15 +1634,16 @@ def open_tab(
     created_wt = None
     new_candidate: tuple[str, str] | None = None
     target_dir = directory
-    if not target_dir:
+    if blank(target_dir):
         if blank(branch) or blank(repository):
             raise ValueError("--open-tab requires either --directory or both --repository and --branch.")
         repo_abs = ensure_absolute_path(repository, "Repository")
         top_proc = subprocess.run(["git", "-C", repo_abs, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-        if top_proc.returncode != 0 or not top_proc.stdout.strip():
+        if top_proc.returncode != 0 or not top_proc.stdout.strip(GO_SPACE):
             raise ValueError(f"The path is not a Git repository: {repo_abs}")
-        repo_top = top_proc.stdout.strip()
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-")
+        repo_top = top_proc.stdout.strip(GO_SPACE)
+        # The PowerShell -replace ignores case, which puts U+212A (Kelvin sign, equal to k) in the class of letters and keeps it.
+        slug = re.sub("[^A-Za-z0-9._\u212a-]+", "-", branch).strip("-")
         if not slug:
             raise ValueError(f"Could not derive folder name from branch: {branch}")
         target_dir = os.path.join(os.path.dirname(repo_top), f"{os.path.basename(repo_top)}-{slug}")
@@ -1622,10 +1666,10 @@ def open_tab(
 
     if os.path.isdir(target_dir):
         gd = subprocess.run(["git", "-C", target_dir, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
-        if gd.returncode != 0 or not gd.stdout.strip():
+        if gd.returncode != 0 or not gd.stdout.strip(GO_SPACE):
             raise ValueError(f"Directory is not a Git worktree: {target_dir}")
         _, known_gits = known_worktrees(install_root, manifest_path)
-        if resolve_final_dir(gd.stdout.strip()) in known_gits:
+        if resolve_final_dir(gd.stdout.strip(GO_SPACE)) in known_gits:
             raise ValueError(f"The worktree is already owned by a configured Agent Fleet job: {target_dir}")
 
     session = tmux_session_name(install_root, "single", profile=profile)
@@ -1675,8 +1719,8 @@ def dispatch_task(manifest: dict[str, Any], install_root: Path, client: str, dir
         cmd.append(prompt)
         proc = subprocess.run(cmd, cwd=dir_abs, capture_output=True, text=True)
         if proc.returncode != 0:
-            raise RuntimeError(f"Claude background dispatch failed: {proc.stderr.strip()} {proc.stdout.strip()}".strip())
-        return {"Result": "dispatched", "Client": "Claude", "Directory": dir_abs, "Output": proc.stdout.strip()}
+            raise RuntimeError(f"Claude background dispatch failed: {proc.stderr.strip(GO_SPACE)} {proc.stdout.strip(GO_SPACE)}".strip(GO_SPACE))
+        return {"Result": "dispatched", "Client": "Claude", "Directory": dir_abs, "Output": proc.stdout.strip(GO_SPACE)}
 
     state_dir = resolve_state_dir(install_root, profile)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -1705,8 +1749,8 @@ def queue_message(manifest: dict[str, Any], thread: str, message: str, resume: b
         cmd.append("--resume")
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"Codex queue failed: {proc.stderr.strip()} {proc.stdout.strip()}".strip())
-    return {"Result": "queued", "Client": "Codex", "Thread": thread, "Output": proc.stdout.strip()}
+        raise RuntimeError(f"Codex queue failed: {proc.stderr.strip(GO_SPACE)} {proc.stdout.strip(GO_SPACE)}".strip(GO_SPACE))
+    return {"Result": "queued", "Client": "Codex", "Thread": thread, "Output": proc.stdout.strip(GO_SPACE)}
 
 
 def discover_clients() -> dict[str, str]:
@@ -1756,14 +1800,17 @@ def init_manifest(manifest_path: Path, worktrees: list[str], layout: str = "Sing
 
 
 def update_source(manifest: dict[str, Any]) -> tuple[str, str, str]:
-    repo = str(manifest.get("UpdateRepo", DEFAULT_UPDATE_REPO)).strip(GO_SPACE) or DEFAULT_UPDATE_REPO
+    # As Windows reads them ([string] of the field, then Trim): null, empty and white space mean the default. Any other value is
+    # its text, so false is "False" and 0 is "0", and both are invalid.
+    repo = powershell_text(manifest.get("UpdateRepo")).strip(GO_SPACE) or DEFAULT_UPDATE_REPO
     if not REPO_SLUG_RE.match(repo):
         raise ValueError("The UpdateRepo manifest field is invalid.")
-    transport = str(manifest.get("UpdateTransport") or "").strip(GO_SPACE) or "https"
-    if str(transport) not in ("https", "gh"):
+    transport = powershell_text(manifest.get("UpdateTransport")).strip(GO_SPACE) or "https"
+    if transport not in ("https", "gh"):
         raise ValueError("The UpdateTransport manifest field is invalid.")
-    prefix = str(manifest.get("UpdatePathPrefix", ""))
-    return repo, str(transport), prefix
+    # Windows has no UpdatePathPrefix and reads none, so only text is a prefix here, and null is none.
+    prefix = manifest.get("UpdatePathPrefix")
+    return repo, transport, prefix if isinstance(prefix, str) else ""
 
 
 def fetch_text(url: str, accept: str = "application/vnd.github+json") -> str:
@@ -2416,7 +2463,7 @@ def run_main(argv: list[str] | None = None) -> int:
     if args.new_worktree:
         # As on Windows, no manifest is no copy list, but a manifest that is there and cannot be read is refused.
         manifest_ops = load_manifest(manifest_path) if manifest_path.is_file() else None
-        repo = args.repository or os.getcwd()
+        repo = os.getcwd() if blank(args.repository) else args.repository
         created = new_worktree(repo, args.new_worktree, base_ref=base_ref, branch=args.branch, lock=args.lock, manifest=manifest_ops, allow_worktree_include=args.allow_worktree_include)
         print(json.dumps(created, indent=2))
         return 0

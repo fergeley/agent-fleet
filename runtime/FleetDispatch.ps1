@@ -134,7 +134,8 @@ function Assert-FleetNoReparseAncestors([string]$Path, [string]$StopAt = '') {
 function Assert-FleetSafeRelativeCopyPath([string]$RelativePath) {
     if ([string]::IsNullOrWhiteSpace($RelativePath)) { throw 'Worktree copy path cannot be empty.' }
     $trimmed = $RelativePath.Trim()
-    if ([IO.Path]::IsPathRooted($trimmed) -or $trimmed.StartsWith('\') -or $trimmed.StartsWith('/') -or $trimmed.Contains(':')) {
+    # StartsWith(string) and -eq follow culture rules, which ignore control and format characters, so these compares are ordinal.
+    if ([IO.Path]::IsPathRooted($trimmed) -or $trimmed.StartsWith('\', [StringComparison]::Ordinal) -or $trimmed.StartsWith('/', [StringComparison]::Ordinal) -or $trimmed.Contains(':')) {
         throw "Worktree copy path must be relative to the repository root: $trimmed"
     }
     if ($trimmed.Contains('*') -or $trimmed.Contains('?')) {
@@ -142,7 +143,7 @@ function Assert-FleetSafeRelativeCopyPath([string]$RelativePath) {
     }
     $segments = $trimmed -split '[/\\]'
     foreach ($seg in $segments) {
-        if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..' -or $seg.Equals('.git', [StringComparison]::OrdinalIgnoreCase)) {
+        if ([string]::IsNullOrEmpty($seg) -or [string]::Equals($seg, '.', [StringComparison]::Ordinal) -or [string]::Equals($seg, '..', [StringComparison]::Ordinal) -or $seg.Equals('.git', [StringComparison]::OrdinalIgnoreCase)) {
             throw "Worktree copy path contains a blocked segment: $trimmed"
         }
     }
