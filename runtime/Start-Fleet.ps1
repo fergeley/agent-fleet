@@ -111,6 +111,9 @@ $fullLaunch = -not $selectConflicts
 $notice = $null
 $noticeExitCode = 1
 $rollbackHint = $true
+# The advice of the notice after a launch that stopped with an error, when another runtime was selected while it ran.
+$updatedNotice = ''
+$updateLock = $null
 $launchChoice = $null
 try {
     . (Join-Path $installRoot 'FleetUpdate.ps1')
@@ -169,6 +172,12 @@ try {
         try { $acquired = $mutex.WaitOne(90000) }
         catch [Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) { throw 'Another Fleet launch or update is still running. Wait before trying again.' }
+        # -AutoUpdate and -Rollback rewrite installation.json, which every profile shares, so they wait for an update of
+        # another profile to finish instead of being overwritten by it.
+        if ($AutoUpdate -or $Rollback) {
+            $updateLock = Enter-FleetUpdateLock $installRoot 60000
+            if (-not $updateLock) { throw 'Another Fleet update, rollback or installation is still running. Wait before trying again.' }
+        }
         $receiptPath = Join-Path $installRoot 'installation.json'
         $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
         if ($receipt.InstallRoot -ne $installRoot) { throw 'The Fleet receipt identifies another installation.' }
@@ -213,7 +222,7 @@ try {
         if ($Update) {
             $result = Invoke-FleetUpdate $installRoot -Force
             $result | ConvertTo-Json -Depth 4
-            if ($result.Result -eq 'error') { exit 1 }
+            if ($result.Result -eq 'error' -or $result.Result -eq 'busy') { exit 1 }
             return
         }
         $notificationArgs = @{}
@@ -292,27 +301,58 @@ try {
         # Only an older runtime that -Rollback chose can lack -LaunchChoice. It has no launch selection either, so it opens every job.
         if ($launchChoice -and (Get-Command -Name (Join-Path $runtime 'Fleet.ps1') -CommandType ExternalScript).Parameters.ContainsKey('LaunchChoice')) { $launch.LaunchChoice = $launchChoice }
         $global:LASTEXITCODE = 0
-        & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch
+        # A partial launch, and a launch that stops with an error, run the daily check too, so that a launch that fails every
+        # day can still receive its fix. A launch that stopped after it recorded a pending launch holds that update back
+        # until the pending launch is cleared, as the deferred message says. The error of the launch is reported after the check.
+        $launchError = $null
+        $updateResult = ''
+        try { & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch } catch { $launchError = $_ }
         $fleetExitCode = $LASTEXITCODE
-        # A partial launch runs the daily check too, so that a launch that is partial every day still receives its fix.
         if (-not ($PrintPlan -or $ResetPending -or $Arrange -or $NoUpdate)) {
             try {
                 $result = Invoke-FleetUpdate $installRoot
-                if ($result.Result -eq 'error' -and -not $Quiet) { Write-Warning $result.Message }
-                elseif ($result.Result -eq 'updated' -and -not $Quiet) { Write-Host $result.Message }
+                $updateResult = [string]$result.Result
+                if ($result.Result -eq 'updated') {
+                    if (-not $Quiet -and -not $launchError) { Write-Host $result.Message }
+                } elseif (($result.Result -eq 'error' -or $result.Result -eq 'deferred') -and -not $Quiet) {
+                    Write-Warning $result.Message
+                }
             } catch {
-                if (-not $Quiet) { Write-Warning 'Fleet opened, but its automatic update check could not finish.' }
+                if (-not $Quiet) { Write-Warning 'The automatic Fleet update check could not finish.' }
             }
+        }
+        if ($launchError) {
+            # When the selected runtime changed while this launch ran, by this check or by an update or rollback of another
+            # profile, -Rollback would select the runtime that just failed. The notice asks for another launch instead. The
+            # receipt is read again because an update can write it and still fail afterwards. When the check did not run
+            # because another process held the update lock, that process can still select another version, so the notice
+            # asks for another launch after it instead of a rollback.
+            $receiptNow = try { Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            $profileArgument = if ($Profile) { " -Profile $Profile" } else { '' }
+            if ($receiptNow -and [string]$receiptNow.RuntimeDirectory -cne [string]$receipt.RuntimeDirectory) {
+                $rollbackHint = $false
+                $updatedNotice = "Fleet now uses version $($receiptNow.ReleaseVersion). Run agent-fleet$profileArgument again to use it."
+                if (-not $Quiet) { Write-Host $updatedNotice }
+            } elseif ($updateResult -ceq 'busy') {
+                $rollbackHint = $false
+                $updatedNotice = "Another Fleet update, rollback or installation was running. Run agent-fleet$profileArgument again when it has finished."
+                if (-not $Quiet) { Write-Host $updatedNotice }
+            }
+            throw $launchError
         }
         if ($fleetExitCode) { exit $fleetExitCode }
     } finally {
-        if ($acquired) { $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        try { Exit-FleetUpdateLock $updateLock }
+        finally {
+            if ($acquired) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
     }
 } catch {
     if (-not $Quiet) { throw }
     $notice = "Agent Fleet could not start: $($_.Exception.Message)"
-    if ($rollbackHint) { $notice += "`n`nIf an update damaged this version, run agent-fleet -Rollback." }
+    if ($updatedNotice) { $notice += "`n`n$updatedNotice" }
+    elseif ($rollbackHint) { $notice += "`n`nIf an update damaged this version, run agent-fleet -Rollback." }
 }
 if ($notice) {
     $shell = New-Object -ComObject WScript.Shell

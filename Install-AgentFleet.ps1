@@ -129,6 +129,7 @@ $installRoot = Join-Path $env:LOCALAPPDATA 'AgentFleet'
 $lockHash = Get-FleetLaunchLockHash $installRoot
 $mutex = [Threading.Mutex]::new($false, "Local\AgentFleet.$lockHash.Launch")
 $acquired = $false
+$updateLock = $null
 try {
     try { $acquired = $mutex.WaitOne(45000) }
     catch [Threading.AbandonedMutexException] { $acquired = $true }
@@ -265,6 +266,20 @@ foreach ($target in $shortcutTargets) {
         }
     }
 }
+# An update check of a profile, -Rollback and -AutoUpdate write installation.json too, so the installation waits for the
+# update lock before it reads the receipt that it writes back, and not earlier: the questions of -Init can wait for a long
+# time. A first installation has no installation.json for them to write, and the name of the lock needs an existing
+# folder, so it skips the lock. Two installations already wait for each other through the launch lock.
+if (Test-Path -LiteralPath $installRoot -PathType Container) {
+    $updateLock = Enter-FleetUpdateLock $installRoot 45000
+    if (-not $updateLock) { throw 'Another Fleet update, rollback or installation is still running. Wait before trying again.' }
+}
+if ($ownedInstall) {
+    $previous = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+    if ($previous.ReleaseVersion -and ([Version]$release.Version -lt [Version]$previous.ReleaseVersion)) {
+        throw 'This checkout release is older than the selected runtime. Use a newer checkout, or use agent-fleet -Rollback explicitly.'
+    }
+}
 $receipt = [ordered]@{
     InstalledAtUtc = [DateTime]::UtcNow.ToString('o')
     InstallRoot = $installRoot
@@ -363,6 +378,9 @@ foreach ($target in $shortcutTargets) {
 }
 $receipt | ConvertTo-Json
 } finally {
-    if ($acquired) { $mutex.ReleaseMutex() }
-    $mutex.Dispose()
+    try { Exit-FleetUpdateLock $updateLock }
+    finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }

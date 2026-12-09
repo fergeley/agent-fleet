@@ -336,41 +336,168 @@ function Get-FleetUpdateSource([string]$InstallRoot) {
     [pscustomobject]@{ Repo = $repo; Transport = $transport; PathPrefix = '' }
 }
 
-# True when a pending launch can still be running. A marker that records another known boot comes from before a
-# restart, which ended its window, so it does not hold back an update. A marker without a boot record, or one that
-# cannot be read, still does.
-function Test-FleetLivePendingLaunch([string]$StateDirectory) {
+# One lock for the whole installation, around each read and write of installation.json and status.json that decides a
+# change: the update check, -Rollback, -AutoUpdate and the installer. A launch and -UpdateStatus read the files without
+# it, so they can see the provisional status of a check that is still running. The launch lock of each profile does not cover them, because every
+# profile shares those files. Take it after the launch lock, and never wait for a launch lock while holding it.
+# Returns the held mutex, or $null when another process holds it for longer than the timeout.
+function Enter-FleetUpdateLock([string]$InstallRoot, [int]$TimeoutMilliseconds) {
+    $mutex = [Threading.Mutex]::new($false, "Local\AgentFleet.$(Get-FleetEntryLockHash $InstallRoot).Update")
+    $acquired = $false
+    try { $acquired = $mutex.WaitOne($TimeoutMilliseconds) }
+    catch [Threading.AbandonedMutexException] { $acquired = $true }
+    if ($acquired) { return $mutex }
+    $mutex.Dispose()
+    $null
+}
+
+# The message of an exception that a .NET method threw, without the "Exception calling" wrapper of PowerShell.
+function Get-FleetInnerMessage($ErrorRecord) {
+    $exception = $ErrorRecord.Exception
+    if ($exception -is [Management.Automation.MethodInvocationException] -and $exception.InnerException) { $exception = $exception.InnerException }
+    $exception.Message
+}
+
+function Exit-FleetUpdateLock($Mutex) {
+    if (-not $Mutex) { return }
+    try { $Mutex.ReleaseMutex() }
+    finally { $Mutex.Dispose() }
+}
+
+# The error of a state or profiles folder that cannot be listed. The update check defers on it, and reports any other
+# error of the listing as an error.
+function New-FleetStateReadError([string]$Message) {
+    $exception = [InvalidOperationException]::new($Message)
+    $exception.Data['FleetStateUnreadable'] = $true
+    $exception
+}
+
+# The pending launches of the installation and of its profiles that can still be running. Every profile runs the runtime
+# that an update replaces. A marker that records another known boot comes from before a restart, which ended its window,
+# so it does not hold back an update. A marker without a boot record, or one that cannot be read, still does.
+# Each profile has its own launch lock, so a launch of another profile can write its marker just after this check. That
+# launch keeps running: an update only adds a folder under versions, which nothing removes, and the panes of a launch load
+# the files of the folder that started them. What changes under it is installation.json and the shared notifications folder.
+# A state or profiles folder that cannot be listed stops the listing with the error of New-FleetStateReadError, because a
+# marker in it can be live. A folder that does not exist, or a file in its place, is skipped. Test-Path cannot tell a
+# folder that it cannot read from a missing one: it answers no, or raises an error that does not name the folder, so the
+# listing itself decides.
+function Get-FleetLivePendingLaunch([string]$InstallRoot) {
     $currentBoot = try {
         [string](Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name BootId -ErrorAction Stop)
     } catch { '' }
-    foreach ($file in @(Get-ChildItem -LiteralPath $StateDirectory -Filter 'job-*.pending.json' -File)) {
-        $bootId = try { [string]([IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -ErrorAction Stop).BootId } catch { '' }
-        if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) { return $true }
+    $stateDirectories = [Collections.Generic.List[object]]::new()
+    $stateDirectories.Add([pscustomobject]@{ Profile = ''; Root = $InstallRoot })
+    $profiles = Join-Path $InstallRoot 'profiles'
+    $profileDirectories = @()
+    try { $profileDirectories = [IO.DirectoryInfo]::new($profiles).GetDirectories() } catch [IO.DirectoryNotFoundException] {
+    } catch {
+        if ([IO.File]::Exists($profiles)) { $profileDirectories = @() } else { throw (New-FleetStateReadError "Fleet cannot read the profiles folder $profiles, so it cannot tell whether a launch is still running there: $(Get-FleetInnerMessage $_) Fix the permissions of the folder.") }
     }
-    $false
+    foreach ($profileDirectory in $profileDirectories) {
+        $stateDirectories.Add([pscustomobject]@{ Profile = $profileDirectory.Name; Root = $profileDirectory.FullName })
+    }
+    $live = [Collections.Generic.List[object]]::new()
+    foreach ($stateDirectory in $stateDirectories) {
+        $statePath = Join-Path $stateDirectory.Root 'state'
+        $files = $null
+        try { $files = [IO.DirectoryInfo]::new($statePath).GetFiles('job-*.pending.json') } catch [IO.DirectoryNotFoundException] {
+        } catch {
+            if (-not [IO.File]::Exists($statePath)) { throw (New-FleetStateReadError "Fleet cannot read the launch state in $statePath, so it cannot tell whether a launch is still running: $(Get-FleetInnerMessage $_) Fix the permissions of the folder, or remove the folder of a profile that you no longer use.") }
+        }
+        if ($null -eq $files) { continue }
+        # -ResetPending reads the manifest of its profile first, so it cannot clear a launch of a profile whose manifest is gone.
+        $resettable = (Test-Path -LiteralPath (Join-Path $stateDirectory.Root 'manifest.json') -PathType Leaf) -and
+            (-not $stateDirectory.Profile -or $stateDirectory.Profile -cmatch '^[a-z][a-z0-9-]{0,31}\z')
+        foreach ($file in $files) {
+            # A marker that its launch removed after the listing holds nothing back. One that cannot be read counts as live.
+            $markerText = $null
+            try { $markerText = [IO.File]::ReadAllText($file.FullName) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { continue } catch { }
+            $marker = try { $markerText | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            $bootId = if ($marker -is [Management.Automation.PSCustomObject]) { [string]$marker.BootId } else { '' }
+            if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) {
+                $jobId = if ($file.Name -cmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.pending\.json\z') { $Matches.id } else { '' }
+                # -ResetPending cannot clear a marker that does not parse, so only a marker that parses gets the command. It can
+                # still refuse one that parses, for example one with an incomplete record, so each step also names the file.
+                $live.Add([pscustomobject]@{
+                    Profile = $stateDirectory.Profile; JobId = $jobId; Path = $file.FullName
+                    Resettable = ($resettable -and [bool]$jobId -and $marker -is [Management.Automation.PSCustomObject])
+                })
+            }
+        }
+    }
+    $live.ToArray()
 }
 
-function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
-    $receiptPath = Join-Path $InstallRoot 'installation.json'
-    $statusPath = Join-Path $InstallRoot 'status.json'
-    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-    $now = [DateTime]::UtcNow
-    if (-not $Force -and -not $receipt.AutoUpdateEnabled) {
+# The message of a deferred update: for each pending launch, the command that clears it and the file to delete if the
+# command refuses, or only the file when no command can clear it. -ResetPending also refuses a marker with an incomplete
+# record, and while any state file of its profile is uncertain, which this check does not test. A refusal because a window
+# of the launch is still open is not a reason to delete the file.
+function Format-FleetDeferredUpdateMessage([object[]]$Pending) {
+    $steps = foreach ($launch in $Pending) {
+        if ($launch.Resettable) {
+            $profileArgument = if ($launch.Profile) { " -Profile $($launch.Profile)" } else { '' }
+            "agent-fleet -Job $($launch.JobId) -ResetPending$profileArgument, or if that refuses for a reason other than an open window, delete `"$($launch.Path)`""
+        } else {
+            "delete `"$($launch.Path)`""
+        }
+    }
+    'Fleet update waits for pending launches to finish. When no window or client of a launch is still running, clear it: ' + ($steps -join '; ') + '.'
+}
+
+# The result of a daily check that does not run, because automatic updates are off or the check is not due, or $null.
+# A deferred check is due again after an hour, not a day, so that an update follows within an hour after the pending
+# launch is cleared, without a GitHub request at every launch while a marker stays behind. -Force always runs.
+function Get-FleetUpdateSkip([string]$InstallRoot, [switch]$Force) {
+    if ($Force) { return $null }
+    $receipt = Get-Content -LiteralPath (Join-Path $InstallRoot 'installation.json') -Raw | ConvertFrom-Json
+    if (-not $receipt.AutoUpdateEnabled) {
         return [pscustomobject]@{ Result = 'disabled'; Message = 'Automatic Fleet updates are off.' }
     }
-    if (-not $Force -and (Test-Path -LiteralPath $statusPath)) {
+    $statusPath = Join-Path $InstallRoot 'status.json'
+    if (Test-Path -LiteralPath $statusPath) {
         try {
+            $now = [DateTime]::UtcNow
             $previous = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
             $last = if ($previous.LastAttemptUtc -is [DateTime]) {
                 $previous.LastAttemptUtc.ToUniversalTime()
             } else {
                 [DateTimeOffset]::Parse([string]$previous.LastAttemptUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
             }
-            if ($last -le $now -and ($now - $last).TotalHours -lt 24) {
+            $dueHours = if ([string]$previous.Result -ceq 'deferred') { 1 } else { 24 }
+            if ($last -le $now -and ($now - $last).TotalHours -lt $dueHours) {
                 return [pscustomobject]@{ Result = 'not-due'; Message = 'The daily Fleet update check is not due.' }
             }
         } catch { }
     }
+    $null
+}
+
+# The update check holds the update lock, and decides under it whether it is due. It does not ask before the lock: a
+# check that holds the lock first writes a status of now, so a check that asked first would answer 'not-due' while an
+# update runs. The daily check does not wait for the lock: while another process updates, rolls back or installs, it
+# returns 'busy' and leaves status.json alone, so the next launch checks again. -Update (-Force) waits up to a minute.
+# When the lock cannot be taken at all, the check returns 'error' and also leaves status.json alone, because only the
+# holder of the lock writes it.
+function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
+    try { $lock = Enter-FleetUpdateLock $InstallRoot $(if ($Force) { 60000 } else { 0 }) }
+    catch {
+        return [pscustomobject]@{ Result = 'error'; Message = "Fleet could not take the update lock of $InstallRoot`: $(Get-FleetInnerMessage $_)" }
+    }
+    if (-not $lock) {
+        return [pscustomobject]@{ Result = 'busy'; Message = 'Another Fleet update, rollback or installation is running, so this update check did not run.' }
+    }
+    try { Invoke-FleetUpdateLocked $InstallRoot -Force:$Force }
+    finally { Exit-FleetUpdateLock $lock }
+}
+
+function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
+    $receiptPath = Join-Path $InstallRoot 'installation.json'
+    $statusPath = Join-Path $InstallRoot 'status.json'
+    $skip = Get-FleetUpdateSkip $InstallRoot -Force:$Force
+    if ($skip) { return $skip }
+    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+    $now = [DateTime]::UtcNow
     $status = [ordered]@{ LastAttemptUtc = $now.ToString('o'); Result = 'error'; Message = 'Fleet update check failed.'; SourceCommit = $null }
     Write-FleetUpdateJson $statusPath $status
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -404,16 +531,28 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
         $release = Read-FleetRelease (Join-Path $download 'release.json')
         $current = [Version]$receipt.ReleaseVersion
         $candidate = [Version]$release.Version
+        # A state or profiles folder that cannot be listed defers the update as a pending launch does, because a marker in
+        # it can be live, so the check is due again after an hour. Any other error of the listing ends the check as an error.
+        $pending = @()
+        $pendingUnreadable = $false
+        $pendingError = ''
+        if ($candidate -gt $current) {
+            try { $pending = @(Get-FleetLivePendingLaunch $InstallRoot) } catch {
+                if (-not $_.Exception.Data['FleetStateUnreadable']) { throw }
+                $pendingUnreadable = $true
+                $pendingError = $_.Exception.Message
+            }
+        }
         if ($candidate -le $current) {
             $status.Result = 'current'
             $status.Message = 'Fleet is current; no newer compatible release is available.'
+        } elseif ($pendingUnreadable) {
+            $status.Result = 'deferred'
+            $status.Message = "Fleet update waits. $pendingError"
+        } elseif ($pending.Count -gt 0) {
+            $status.Result = 'deferred'
+            $status.Message = Format-FleetDeferredUpdateMessage $pending
         } else {
-            $state = Join-Path $InstallRoot 'state'
-            if ((Test-Path -LiteralPath $state) -and (Test-FleetLivePendingLaunch $state)) {
-                $status.Result = 'deferred'
-                $status.Message = 'Fleet update waits for pending launches to finish.'
-                return [pscustomobject]$status
-            }
             foreach ($file in Get-FleetUpdateFiles ([int]$release.Protocol)) {
                 if ($updateSource.Transport -ceq 'gh') {
                     $content = Invoke-FleetGhApi @('api', '--hostname', 'github.com', ($prefix + 'runtime/' + $file + '?ref=' + $head), '-H', 'Accept:application/vnd.github.raw+json') $clock
@@ -447,7 +586,11 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
         $status.Result = 'error'
         $status.Message = $_.Exception.Message
     } finally {
-        if ($download -and (Test-Path -LiteralPath $download)) { Remove-FleetPackageFiles $download }
+        # A download folder that cannot be removed does not change the result: the receipt can already name the new version,
+        # and nothing reads that folder. The status names it, and is written in any case.
+        try { if ($download -and (Test-Path -LiteralPath $download)) { Remove-FleetPackageFiles $download } } catch {
+            $status.Message = "$($status.Message) Fleet could not remove the download folder $download`: $(Get-FleetInnerMessage $_)"
+        }
         Write-FleetUpdateJson $statusPath $status
     }
     return [pscustomobject]$status

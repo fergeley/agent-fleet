@@ -7,6 +7,11 @@ using System.Text;
 
 public static class FleetWindow
 {
+    // .NET cannot unload a type, so a PowerShell session keeps the FleetWindow that it loaded first. Import-FleetWindowType in
+    // FleetSources.ps1 requires this exact level and asks for a new session, instead of failing later on a missing or changed
+    // method. Raise it, and the level that Import-FleetWindowType requires, whenever a public method of FleetWindow or a
+    // public property of FleetWindowObservation is added, removed or changed. A type without it is level 1.
+    public const int ApiLevel = 2;
     private delegate bool WindowCallback(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
@@ -245,29 +250,101 @@ public static class FleetWindow
                 }
                 if (variables.Count == 0) throw new InvalidOperationException("The sign-in environment is empty.");
                 // CreateEnvironmentBlock leaves some system values unexpanded, such as %ProgramFiles% in PSModulePath.
-                // Expand them from the block itself, as Explorer does for a new process.
-                foreach (var name in new List<string>(variables.Keys)) {
-                    string value = variables[name];
-                    if (value.IndexOf('%') < 0) continue;
-                    foreach (var reference in variables) {
-                        if (!String.Equals(reference.Key, name, StringComparison.OrdinalIgnoreCase))
-                            value = ReplaceIgnoreCase(value, "%" + reference.Key + "%", reference.Value);
-                    }
-                    variables[name] = value;
-                }
+                ExpandReferences(variables);
                 return variables;
             } finally { DestroyEnvironmentBlock(block); }
         } finally { CloseHandle(token); }
     }
 
-    private static string ReplaceIgnoreCase(string text, string find, string replacement)
+    // Replaces each %NAME% in a value with the expanded value of the variable NAME of the same block, whatever the order of
+    // the block. Text that a reference brings in is not read again, and a reference to a variable that is being expanded
+    // stays as it is: a variable keeps a reference to itself, such as Path=%Path%;C:\x, and a variable that refers to
+    // it gets that value once. A loop of references stops at the variable where it started. Names compare as the dictionary
+    // compares them. A value that did not stop at a loop does not depend on where its expansion started, so it is kept and
+    // reused: a variable whose expansion meets no loop expands once. A variable keeps its text as written when its value
+    // would pass 32767 characters, the limit of Windows for one variable, or when its expansion would take more than a
+    // million steps (a step copies one character, or follows or keeps one reference), which only references that loop many
+    // times can need, or when it would follow references through more than 512 values that hold references, which keeps
+    // the stack small. A sign-in block
+    // does not reach these limits; for one that does, which of its variables keep their text can depend on its order.
+    private const int MaxExpandedLength = 32767;
+    private const int MaxExpansionSteps = 1000000;
+    private const int MaxExpansionDepth = 512;
+
+    private sealed class ExpansionTooLongException : Exception { }
+
+    // What the expansion of one variable has used: the characters of its value, and its steps.
+    private sealed class ExpansionBudget
     {
-        int start = text.IndexOf(find, StringComparison.OrdinalIgnoreCase);
-        while (start >= 0) {
-            text = text.Substring(0, start) + replacement + text.Substring(start + find.Length);
-            start = text.IndexOf(find, start + replacement.Length, StringComparison.OrdinalIgnoreCase);
+        public int Length;
+        public int Steps;
+    }
+
+    public static void ExpandReferences(Dictionary<string, string> variables)
+    {
+        var done = new Dictionary<string, string>(variables.Comparer);
+        var results = new List<KeyValuePair<string, string>>();
+        foreach (var name in variables.Keys) {
+            string value;
+            try {
+                bool stopped;
+                value = Expand(variables, name, new HashSet<string>(variables.Comparer), done, new ExpansionBudget(), out stopped);
+            } catch (ExpansionTooLongException) {
+                value = variables[name];
+            }
+            results.Add(new KeyValuePair<string, string>(name, value));
         }
-        return text;
+        foreach (var pair in results) variables[pair.Key] = pair.Value;
+    }
+
+    // Counts the characters of the expanded value of the variable that started the expansion.
+    private static void CountExpanded(ExpansionBudget budget, int added)
+    {
+        budget.Length += added;
+        if (budget.Length > MaxExpandedLength) throw new ExpansionTooLongException();
+    }
+
+    private static string Expand(Dictionary<string, string> variables, string name, HashSet<string> path, Dictionary<string, string> done, ExpansionBudget budget, out bool stopped)
+    {
+        stopped = false;
+        string known;
+        if (done.TryGetValue(name, out known)) { CountExpanded(budget, known.Length); return known; }
+        string value = variables[name];
+        if (value.IndexOf('%') < 0) { CountExpanded(budget, value.Length); return value; }
+        if (path.Count >= MaxExpansionDepth) throw new ExpansionTooLongException();
+        path.Add(name);
+        var result = new StringBuilder(value.Length);
+        int index = 0;
+        while (index < value.Length) {
+            if (++budget.Steps > MaxExpansionSteps) throw new ExpansionTooLongException();
+            if (value[index] == '%') {
+                int close = value.IndexOf('%', index + 1);
+                if (close > index + 1) {
+                    string reference = value.Substring(index + 1, close - index - 1);
+                    if (variables.ContainsKey(reference)) {
+                        if (!path.Contains(reference)) {
+                            bool inner;
+                            result.Append(Expand(variables, reference, path, done, budget, out inner));
+                            stopped |= inner;
+                        } else {
+                            // The whole reference stays, so that its closing % does not open the next reference.
+                            CountExpanded(budget, close - index + 1);
+                            result.Append(value, index, close - index + 1);
+                            stopped = true;
+                        }
+                        index = close + 1;
+                        continue;
+                    }
+                }
+            }
+            CountExpanded(budget, 1);
+            result.Append(value[index]);
+            index++;
+        }
+        path.Remove(name);
+        string expanded = result.ToString();
+        if (!stopped) done[name] = expanded;
+        return expanded;
     }
 
     public static bool Register(long handle, string property)
