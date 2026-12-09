@@ -262,14 +262,15 @@ public static class FleetWindow
     // it gets that value once. A loop of references stops at the variable where it started. Names compare as the dictionary
     // compares them. A value that did not stop at a loop does not depend on where its expansion started, so it is kept and
     // reused: a variable whose expansion meets no loop expands once. A variable keeps its text as written when its value
-    // would pass 32767 characters, the limit of Windows for one variable, or when its expansion would read more than a
-    // million characters, which only references that loop many times can need.
+    // would pass 32767 characters, the limit of Windows for one variable, or when its expansion would take more than a
+    // million steps (a step copies one character or follows one reference), which only references that loop many times
+    // can need.
     private const int MaxExpandedLength = 32767;
     private const int MaxExpansionSteps = 1000000;
 
     private sealed class ExpansionTooLongException : Exception { }
 
-    // What the expansion of one variable has used: the characters of its value, and the characters that it read.
+    // What the expansion of one variable has used: the characters of its value, and its steps.
     private sealed class ExpansionBudget
     {
         public int Length;

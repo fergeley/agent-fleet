@@ -935,6 +935,20 @@ fi
             throw "A download folder that could not be removed was not reported as a note: $($cleanupUpdate | ConvertTo-Json -Compress), status $($cleanupStatus | ConvertTo-Json -Compress)"
         }
     }
+    # A lock that cannot be taken gives the result 'error' with the reason, and does not write status.json.
+    $statusBeforeLockError = [IO.File]::ReadAllText($profileStatusPath)
+    $savedLockHash = ${function:Get-FleetEntryLockHash}
+    ${function:Get-FleetEntryLockHash} = { param([string]$InstallRoot, [string]$Profile = '') [IO.File]::ReadAllText((Join-Path $InstallRoot 'no-such-file')) }
+    try { $lockErrorUpdate = Invoke-FleetUpdate $profileRoot -Force } finally { ${function:Get-FleetEntryLockHash} = $savedLockHash }
+    if ($lockErrorUpdate.Result -cne 'error' -or -not $lockErrorUpdate.Message.Contains('Fleet could not take the update lock') -or -not $lockErrorUpdate.Message.Contains('no-such-file') -or $lockErrorUpdate.Message.Contains('Exception calling') -or [IO.File]::ReadAllText($profileStatusPath) -cne $statusBeforeLockError) {
+        throw "An update lock that could not be taken was not reported as an error: $($lockErrorUpdate | ConvertTo-Json -Compress)"
+    }
+    # Releasing the lock disposes it even when the release throws, as it does for a mutex that this thread does not hold.
+    $unheldLock = [Threading.Mutex]::new($false)
+    $unheldHandle = $unheldLock.SafeWaitHandle
+    $releaseError = $null
+    try { Exit-FleetUpdateLock $unheldLock } catch { $releaseError = $_ }
+    if (-not $releaseError -or -not $unheldHandle.IsClosed) { throw "A lock whose release failed was not disposed: error '$releaseError', closed $($unheldHandle.IsClosed)" }
 
     $dueRoot = New-TestUpdateInstall 'defer-due-install'
     $dueState = Join-Path $dueRoot 'state'
@@ -1008,11 +1022,14 @@ fi
     # The second case writes the new receipt and then fails in the cleanup of the update. The notice follows the receipt,
     # and the status still records the update.
     $failingCleanup = @('function Remove-FleetPackageFiles([string]$Directory, [int]$Protocol = 3) { throw ''The test cleanup failed.'' }')
+    # The busy case: another process holds the update lock, so the check does not run and the receipt does not change yet.
+    $busyCheck = @('function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) { [pscustomobject]@{ Result = ''busy''; Message = ''busy'' } }')
     foreach ($quietCase in @(
         @{ Name = 'quiet-updated'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = @() },
         @{ Name = 'quiet-updated-then-failed'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = $failingCleanup },
         @{ Name = 'quiet-updated-profile'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = @(); Profile = 'work' },
-        @{ Name = 'quiet-not-updated'; Repo = 'not a repository'; Updated = $false; MoreMock = @() })) {
+        @{ Name = 'quiet-not-updated'; Repo = 'not a repository'; Updated = $false; MoreMock = @() },
+        @{ Name = 'quiet-busy'; Repo = 'fergeley/agent-fleet'; Updated = $false; Busy = $true; MoreMock = $busyCheck; Profile = 'work' })) {
         $quietRoot = New-TestStartInstall $quietCase.Name $throwingFleet $quietCase.Repo $quietCase.MoreMock
         $quietProfile = [string]$quietCase.Profile
         if ($quietProfile) {
@@ -1037,6 +1054,11 @@ fi
             # report an error and the next check would wait a day.
             $quietStatus = Get-Content -LiteralPath (Join-Path $quietRoot 'status.json') -Raw | ConvertFrom-Json
             if ($quietStatus.Result -cne 'updated') { throw "The status of an update did not record it ($($quietCase.Name)): $($quietStatus | ConvertTo-Json -Compress)" }
+        } elseif ($quietCase.Busy) {
+            # The process that holds the lock can still select another version, and -Rollback would then select this one.
+            if ($quietNotice.Contains('-Rollback') -or -not $quietNotice.Contains('Another Fleet update, rollback or installation was running. Run agent-fleet -Profile work again when it has finished.')) {
+                throw "A quiet launch that failed while another update ran gave the wrong advice: '$quietNotice'"
+            }
         } elseif ($quietVersion -cne '2.1.0' -or -not $quietNotice.Contains('If an update damaged this version, run agent-fleet -Rollback.')) {
             throw "A quiet launch that failed without an update lost its rollback advice (version $quietVersion): '$quietNotice'"
         }
@@ -1047,7 +1069,7 @@ fi
     [IO.File]::WriteAllText((Join-Path $deferRoot 'state\job-job-1.pending.json'), (@{ Id = 'job-1' } | ConvertTo-Json))
     $deferOut = ($null | & $pwshExe -NoLogo -NoProfile -File (Join-Path $deferRoot 'Start-Fleet.ps1') 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0 -or -not $deferOut.Contains('agent-fleet -Job job-1 -ResetPending')) { throw "A deferred update was not reported: exit $LASTEXITCODE, $deferOut" }
-    Write-Output 'PASS: After a failed quiet launch the notice advises a rollback only when no update ran, and a deferred update is reported.'
+    Write-Output 'PASS: After a failed quiet launch the notice advises a rollback only when no update ran or could run, and a deferred update is reported.'
 
     # 5b5. One lock for the whole installation. An -Update holds it while its download waits on a gate. Meanwhile the daily
     # check of another process returns 'busy' without touching status.json, and a -Rollback waits for the update instead of
@@ -1447,8 +1469,8 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     # gets its value once. A chain of four references expands fully. A loop of references stops where it started, also
     # when each side doubles the other, and a reference that stays keeps its closing %. A value past 32767 characters
     # keeps its text, also when it is built from values that are already expanded, which also ends a chain of loops that
-    # double. A loop that reads its references to an empty variable again and again keeps its text after a million read
-    # characters. The cases run in a child process, because a .NET loop
+    # double. A loop that follows its references to an empty variable again and again keeps its text after a million
+    # steps. The cases run in a child process, because a .NET loop
     # cannot be stopped inside this one: a loop that does not stop is killed and the check fails instead of hanging.
     $expandScript = Join-Path $tmpRoot 'expand-references.ps1'
     [IO.File]::WriteAllLines($expandScript, @(

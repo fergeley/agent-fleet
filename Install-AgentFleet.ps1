@@ -378,7 +378,9 @@ foreach ($target in $shortcutTargets) {
 }
 $receipt | ConvertTo-Json
 } finally {
-    Exit-FleetUpdateLock $updateLock
-    if ($acquired) { $mutex.ReleaseMutex() }
-    $mutex.Dispose()
+    try { Exit-FleetUpdateLock $updateLock }
+    finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }

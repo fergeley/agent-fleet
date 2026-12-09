@@ -360,8 +360,8 @@ function Get-FleetInnerMessage($ErrorRecord) {
 
 function Exit-FleetUpdateLock($Mutex) {
     if (-not $Mutex) { return }
-    $Mutex.ReleaseMutex()
-    $Mutex.Dispose()
+    try { $Mutex.ReleaseMutex() }
+    finally { $Mutex.Dispose() }
 }
 
 # The pending launches of the installation and of its profiles that can still be running. Every profile runs the runtime
@@ -435,9 +435,13 @@ function Format-FleetDeferredUpdateMessage([object[]]$Pending) {
 
 # The update check holds the update lock. The daily check does not wait for it: while another process updates, rolls
 # back or installs, it returns 'busy' and leaves status.json alone, so the next launch checks again. -Update (-Force)
-# waits up to a minute.
+# waits up to a minute. When the lock cannot be taken at all, the check returns 'error' and also leaves status.json
+# alone, because only the holder of the lock writes it.
 function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
-    $lock = Enter-FleetUpdateLock $InstallRoot $(if ($Force) { 60000 } else { 0 })
+    try { $lock = Enter-FleetUpdateLock $InstallRoot $(if ($Force) { 60000 } else { 0 }) }
+    catch {
+        return [pscustomobject]@{ Result = 'error'; Message = "Fleet could not take the update lock of $InstallRoot`: $(Get-FleetInnerMessage $_)" }
+    }
     if (-not $lock) {
         return [pscustomobject]@{ Result = 'busy'; Message = 'Another Fleet update, rollback or installation is running, so this update check did not run.' }
     }

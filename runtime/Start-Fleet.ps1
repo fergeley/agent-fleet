@@ -305,11 +305,13 @@ try {
         # day can still receive its fix. A launch that stopped after it recorded a pending launch holds that update back
         # until the pending launch is cleared, as the deferred message says. The error of the launch is reported after the check.
         $launchError = $null
+        $updateResult = ''
         try { & (Join-Path $runtime 'Fleet.ps1') -InstallRoot $installRoot @launch } catch { $launchError = $_ }
         $fleetExitCode = $LASTEXITCODE
         if (-not ($PrintPlan -or $ResetPending -or $Arrange -or $NoUpdate)) {
             try {
                 $result = Invoke-FleetUpdate $installRoot
+                $updateResult = [string]$result.Result
                 if ($result.Result -eq 'updated') {
                     if (-not $Quiet -and -not $launchError) { Write-Host $result.Message }
                 } elseif (($result.Result -eq 'error' -or $result.Result -eq 'deferred') -and -not $Quiet) {
@@ -322,21 +324,29 @@ try {
         if ($launchError) {
             # When the selected runtime changed while this launch ran, by this check or by an update or rollback of another
             # profile, -Rollback would select the runtime that just failed. The notice asks for another launch instead. The
-            # receipt is read again because an update can write it and still fail afterwards.
+            # receipt is read again because an update can write it and still fail afterwards. When the check did not run
+            # because another process held the update lock, that process can still select another version, so the notice
+            # asks for another launch after it instead of a rollback.
             $receiptNow = try { Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            $profileArgument = if ($Profile) { " -Profile $Profile" } else { '' }
             if ($receiptNow -and [string]$receiptNow.RuntimeDirectory -cne [string]$receipt.RuntimeDirectory) {
                 $rollbackHint = $false
-                $profileArgument = if ($Profile) { " -Profile $Profile" } else { '' }
                 $updatedNotice = "Fleet now uses version $($receiptNow.ReleaseVersion). Run agent-fleet$profileArgument again to use it."
+                if (-not $Quiet) { Write-Host $updatedNotice }
+            } elseif ($updateResult -ceq 'busy') {
+                $rollbackHint = $false
+                $updatedNotice = "Another Fleet update, rollback or installation was running. Run agent-fleet$profileArgument again when it has finished."
                 if (-not $Quiet) { Write-Host $updatedNotice }
             }
             throw $launchError
         }
         if ($fleetExitCode) { exit $fleetExitCode }
     } finally {
-        Exit-FleetUpdateLock $updateLock
-        if ($acquired) { $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        try { Exit-FleetUpdateLock $updateLock }
+        finally {
+            if ($acquired) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
     }
 } catch {
     if (-not $Quiet) { throw }
