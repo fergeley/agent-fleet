@@ -943,6 +943,14 @@ fi
     if ($lockErrorUpdate.Result -cne 'error' -or -not $lockErrorUpdate.Message.Contains('Fleet could not take the update lock') -or -not $lockErrorUpdate.Message.Contains('no-such-file') -or $lockErrorUpdate.Message.Contains('Exception calling') -or [IO.File]::ReadAllText($profileStatusPath) -cne $statusBeforeLockError) {
         throw "An update lock that could not be taken was not reported as an error: $($lockErrorUpdate | ConvertTo-Json -Compress)"
     }
+    # A state folder that cannot be listed defers the update, so the check is due again after an hour, and names the folder.
+    $savedLive = ${function:Get-FleetLivePendingLaunch}
+    ${function:Get-FleetLivePendingLaunch} = { param([string]$InstallRoot) throw 'Fleet cannot read the launch state in C:\x\state, so it cannot tell whether a launch is still running.' }
+    try { $unlistedUpdate = Invoke-FleetUpdate $profileRoot -Force } finally { ${function:Get-FleetLivePendingLaunch} = $savedLive }
+    $unlistedStatus = Get-Content -LiteralPath $profileStatusPath -Raw | ConvertFrom-Json
+    if ($unlistedUpdate.Result -cne 'deferred' -or $unlistedStatus.Result -cne 'deferred' -or $unlistedUpdate.Message -cne 'Fleet update waits. Fleet cannot read the launch state in C:\x\state, so it cannot tell whether a launch is still running.') {
+        throw "A state folder that could not be listed did not defer the update: $($unlistedUpdate | ConvertTo-Json -Compress)"
+    }
     # Releasing the lock disposes it even when the release throws, as it does for a mutex that this thread does not hold.
     $unheldLock = [Threading.Mutex]::new($false)
     $unheldHandle = $unheldLock.SafeWaitHandle
@@ -1095,8 +1103,13 @@ fi
             if ($lockUpdate.HasExited -or $lockWait.ElapsedMilliseconds -gt 30000) { throw "The gated update did not start: $([IO.File]::ReadAllText($lockUpdateOut))" }
             Start-Sleep -Milliseconds 100
         }
-        # An attempt two days ago makes the daily check due, so only the lock keeps it from running.
+        # A daily check that is not due answers so without the lock, so a check of another profile at this moment does
+        # not report 'busy'.
         $lockStatusPath = Join-Path $lockRoot 'status.json'
+        [IO.File]::WriteAllText($lockStatusPath, ([ordered]@{ LastAttemptUtc = [DateTime]::UtcNow.AddHours(-2).ToString('o'); Result = 'current'; Message = 'x'; SourceCommit = $null } | ConvertTo-Json))
+        $lockNotDue = Invoke-FleetUpdate $lockRoot
+        if ($lockNotDue.Result -cne 'not-due') { throw "A daily check that was not due did not say so while another process updated: $($lockNotDue | ConvertTo-Json -Compress)" }
+        # An attempt two days ago makes the daily check due, so only the lock keeps it from running.
         $lockStatusText = [ordered]@{ LastAttemptUtc = [DateTime]::UtcNow.AddDays(-2).ToString('o'); Result = 'current'; Message = 'x'; SourceCommit = $null } | ConvertTo-Json
         [IO.File]::WriteAllText($lockStatusPath, $lockStatusText)
         $lockDailyWait = [Diagnostics.Stopwatch]::StartNew()
@@ -1470,7 +1483,8 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     # when each side doubles the other, and a reference that stays keeps its closing %. A value past 32767 characters
     # keeps its text, also when it is built from values that are already expanded, which also ends a chain of loops that
     # double. A loop that follows its references to an empty variable again and again keeps its text after a million
-    # steps. The cases run in a child process, because a .NET loop
+    # steps. A chain of 600 references keeps the text of its first variable, because it is deeper than 512, and the end
+    # of the chain expands. The cases run in a child process, because a .NET loop
     # cannot be stopped inside this one: a loop that does not stop is killed and the check fails instead of hanging.
     $expandScript = Join-Path $tmpRoot 'expand-references.ps1'
     [IO.File]::WriteAllLines($expandScript, @(
@@ -1486,6 +1500,7 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
         '$block[''H1''] = ''%H2%%H2%''; for ($i = 2; $i -lt 40; $i++) { $block["H$i"] = "%H$($i + 1)%%H$($i + 1)%" }; $block[''H40''] = ''%C%''',
         '$block[''Empty''] = ''''; $block[''K1''] = ''%K2%'' * 1000; for ($i = 2; $i -le 11; $i++) { $block["K$i"] = (''%Empty%'' * 10000) + "%K$($i + 1)%" }; $block[''K12''] = ''%K1%''',
         '$block[''E1''] = ''%E2%%E2%''; for ($i = 2; $i -lt 40; $i++) { $block["E$i"] = "%E$($i + 1)%%E$($i + 1)%" }; $block[''E40''] = ''''',
+        'for ($i = 1; $i -lt 600; $i++) { $block["D$i"] = "%D$($i + 1)%" }; $block[''D600''] = ''d''',
         '$sensitive = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)',
         '$sensitive[''Path''] = ''%x%;1''; $sensitive[''PATH''] = ''%x%;2''; $sensitive[''x''] = ''X''',
         '[FleetWindow]::ExpandReferences($sensitive)',
@@ -1500,7 +1515,8 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
         $expandBlock.G1 -cne '%G1%ba' -or $expandBlock.G2 -cne '%G2%ab' -or $expandBlock.DA -cne '%DA%%DA%%DA%%DA%' -or
         $expandBlock.Self -cne '%Self%' -or $expandBlock.L1 -cne '%L1%' -or $expandBlock.E1 -cne '' -or $expandBlock.Sensitive -cne 'X;1|X;2' -or
         $expandBlock.Tail -cne '%Tail%C%' -or $expandBlock.Big.Length -ne 20000 -or $expandBlock.TwiceBig -cne '%Big%%Big%' -or $expandBlock.F1 -cne '%F2%%F2%' -or
-        $expandBlock.H1 -cne '%H2%%H2%' -or $expandBlock.H30 -cne ('c' * 1024) -or $expandBlock.K1 -cne ('%K2%' * 1000)) {
+        $expandBlock.H1 -cne '%H2%%H2%' -or $expandBlock.H30 -cne ('c' * 1024) -or $expandBlock.K1 -cne ('%K2%' * 1000) -or
+        $expandBlock.D1 -cne '%D2%' -or $expandBlock.D599 -cne 'd') {
         throw "The sign-in environment expanded a reference to itself, stopped a chain early, or grew a cycle: $([IO.File]::ReadAllText($expandOut))"
     }
 
@@ -1717,6 +1733,13 @@ public static class FleetTestWindows {
     [IO.File]::WriteAllText((Join-Path $fileRoot 'state'), 'x')
     [IO.File]::WriteAllText((Join-Path $fileRoot 'profiles'), 'x')
     if (@(Get-FleetLivePendingLaunch $fileRoot).Count -ne 0) { throw 'A file named state or profiles held back the update.' }
+    # A marker that its launch removed after the listing holds nothing back. A link to a missing file is listed and then
+    # cannot be found, as such a marker is.
+    $goneRoot = Join-Path $tmpRoot 'update-gone-marker'
+    [void][IO.Directory]::CreateDirectory((Join-Path $goneRoot 'state'))
+    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $goneRoot 'state\job-job-1.pending.json') -Target (Join-Path $goneRoot 'missing.json') -ErrorAction Stop)
+    $goneLive = @(Get-FleetLivePendingLaunch $goneRoot)
+    if ($goneLive.Count -ne 0) { throw "A marker that was removed after the listing held back the update: $($goneLive | ConvertTo-Json -Compress)" }
     $deniedProfiles = Join-Path $tmpRoot 'update-denied-profiles\profiles'
     [void][IO.Directory]::CreateDirectory($deniedProfiles)
     & icacls.exe $deniedProfiles /deny "${deniedSid}:(RD)" | Out-Null

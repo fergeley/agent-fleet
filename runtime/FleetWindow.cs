@@ -263,10 +263,12 @@ public static class FleetWindow
     // compares them. A value that did not stop at a loop does not depend on where its expansion started, so it is kept and
     // reused: a variable whose expansion meets no loop expands once. A variable keeps its text as written when its value
     // would pass 32767 characters, the limit of Windows for one variable, or when its expansion would take more than a
-    // million steps (a step copies one character or follows one reference), which only references that loop many times
-    // can need.
+    // million steps (a step copies one character, or follows or keeps one reference), which only references that loop many
+    // times can need, or when it follows a chain of more than 512 references, which keeps the stack small. A sign-in block
+    // does not reach these limits; for one that does, which of its variables keep their text can depend on its order.
     private const int MaxExpandedLength = 32767;
     private const int MaxExpansionSteps = 1000000;
+    private const int MaxExpansionDepth = 512;
 
     private sealed class ExpansionTooLongException : Exception { }
 
@@ -308,6 +310,7 @@ public static class FleetWindow
         if (done.TryGetValue(name, out known)) { CountExpanded(budget, known.Length); return known; }
         string value = variables[name];
         if (value.IndexOf('%') < 0) { CountExpanded(budget, value.Length); return value; }
+        if (path.Count >= MaxExpansionDepth) throw new ExpansionTooLongException();
         path.Add(name);
         var result = new StringBuilder(value.Length);
         int index = 0;

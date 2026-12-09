@@ -401,7 +401,10 @@ function Get-FleetLivePendingLaunch([string]$InstallRoot) {
         $resettable = (Test-Path -LiteralPath (Join-Path $stateDirectory.Root 'manifest.json') -PathType Leaf) -and
             (-not $stateDirectory.Profile -or $stateDirectory.Profile -cmatch '^[a-z][a-z0-9-]{0,31}\z')
         foreach ($file in $files) {
-            $marker = try { [IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            # A marker that its launch removed after the listing holds nothing back. One that cannot be read counts as live.
+            $markerText = $null
+            try { $markerText = [IO.File]::ReadAllText($file.FullName) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { continue } catch { }
+            $marker = try { $markerText | ConvertFrom-Json -ErrorAction Stop } catch { $null }
             $bootId = if ($marker -is [Management.Automation.PSCustomObject]) { [string]$marker.BootId } else { '' }
             if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) {
                 $jobId = if ($file.Name -cmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.pending\.json\z') { $Matches.id } else { '' }
@@ -433,11 +436,42 @@ function Format-FleetDeferredUpdateMessage([object[]]$Pending) {
     'Fleet update waits for pending launches to finish. When no window or client of a launch is still running, clear it: ' + ($steps -join '; ') + '.'
 }
 
-# The update check holds the update lock. The daily check does not wait for it: while another process updates, rolls
-# back or installs, it returns 'busy' and leaves status.json alone, so the next launch checks again. -Update (-Force)
-# waits up to a minute. When the lock cannot be taken at all, the check returns 'error' and also leaves status.json
-# alone, because only the holder of the lock writes it.
+# The result of a daily check that does not run, because automatic updates are off or the check is not due, or $null.
+# A deferred check is due again after an hour, not a day, so that an update follows within an hour after the pending
+# launch is cleared, without a GitHub request at every launch while a marker stays behind. -Force always runs.
+function Get-FleetUpdateSkip([string]$InstallRoot, [switch]$Force) {
+    if ($Force) { return $null }
+    $receipt = Get-Content -LiteralPath (Join-Path $InstallRoot 'installation.json') -Raw | ConvertFrom-Json
+    if (-not $receipt.AutoUpdateEnabled) {
+        return [pscustomobject]@{ Result = 'disabled'; Message = 'Automatic Fleet updates are off.' }
+    }
+    $statusPath = Join-Path $InstallRoot 'status.json'
+    if (Test-Path -LiteralPath $statusPath) {
+        try {
+            $now = [DateTime]::UtcNow
+            $previous = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            $last = if ($previous.LastAttemptUtc -is [DateTime]) {
+                $previous.LastAttemptUtc.ToUniversalTime()
+            } else {
+                [DateTimeOffset]::Parse([string]$previous.LastAttemptUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+            }
+            $dueHours = if ([string]$previous.Result -ceq 'deferred') { 1 } else { 24 }
+            if ($last -le $now -and ($now - $last).TotalHours -lt $dueHours) {
+                return [pscustomobject]@{ Result = 'not-due'; Message = 'The daily Fleet update check is not due.' }
+            }
+        } catch { }
+    }
+    $null
+}
+
+# The update check holds the update lock. A daily check that would not run answers before it takes the lock, so that it
+# does not hold the lock, even for a moment, and asks again under it. The daily check does not wait for the lock: while
+# another process updates, rolls back or installs, it returns 'busy' and leaves status.json alone, so the next launch
+# checks again. -Update (-Force) waits up to a minute. When the lock cannot be taken at all, the check returns 'error' and
+# also leaves status.json alone, because only the holder of the lock writes it.
 function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
+    $skip = Get-FleetUpdateSkip $InstallRoot -Force:$Force
+    if ($skip) { return $skip }
     try { $lock = Enter-FleetUpdateLock $InstallRoot $(if ($Force) { 60000 } else { 0 }) }
     catch {
         return [pscustomobject]@{ Result = 'error'; Message = "Fleet could not take the update lock of $InstallRoot`: $(Get-FleetInnerMessage $_)" }
@@ -452,27 +486,10 @@ function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
 function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
     $receiptPath = Join-Path $InstallRoot 'installation.json'
     $statusPath = Join-Path $InstallRoot 'status.json'
+    $skip = Get-FleetUpdateSkip $InstallRoot -Force:$Force
+    if ($skip) { return $skip }
     $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
     $now = [DateTime]::UtcNow
-    if (-not $Force -and -not $receipt.AutoUpdateEnabled) {
-        return [pscustomobject]@{ Result = 'disabled'; Message = 'Automatic Fleet updates are off.' }
-    }
-    # A deferred check is due again after an hour, not a day, so that an update follows within an hour after the pending
-    # launch is cleared, without a GitHub request at every launch while a marker stays behind.
-    if (Test-Path -LiteralPath $statusPath) {
-        try {
-            $previous = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
-            $last = if ($previous.LastAttemptUtc -is [DateTime]) {
-                $previous.LastAttemptUtc.ToUniversalTime()
-            } else {
-                [DateTimeOffset]::Parse([string]$previous.LastAttemptUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
-            }
-            $dueHours = if ([string]$previous.Result -ceq 'deferred') { 1 } else { 24 }
-            if (-not $Force -and $last -le $now -and ($now - $last).TotalHours -lt $dueHours) {
-                return [pscustomobject]@{ Result = 'not-due'; Message = 'The daily Fleet update check is not due.' }
-            }
-        } catch { }
-    }
     $status = [ordered]@{ LastAttemptUtc = $now.ToString('o'); Result = 'error'; Message = 'Fleet update check failed.'; SourceCommit = $null }
     Write-FleetUpdateJson $statusPath $status
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -506,10 +523,20 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
         $release = Read-FleetRelease (Join-Path $download 'release.json')
         $current = [Version]$receipt.ReleaseVersion
         $candidate = [Version]$release.Version
+        # A state folder that cannot be listed defers the update as a pending launch does, because a marker in it can be
+        # live, so the check is due again after an hour.
+        $pending = @()
+        $pendingError = ''
+        if ($candidate -gt $current) {
+            try { $pending = @(Get-FleetLivePendingLaunch $InstallRoot) } catch { $pendingError = $_.Exception.Message }
+        }
         if ($candidate -le $current) {
             $status.Result = 'current'
             $status.Message = 'Fleet is current; no newer compatible release is available.'
-        } elseif (($pending = @(Get-FleetLivePendingLaunch $InstallRoot)).Count -gt 0) {
+        } elseif ($pendingError) {
+            $status.Result = 'deferred'
+            $status.Message = "Fleet update waits. $pendingError"
+        } elseif ($pending.Count -gt 0) {
             $status.Result = 'deferred'
             $status.Message = Format-FleetDeferredUpdateMessage $pending
         } else {
