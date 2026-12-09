@@ -261,29 +261,57 @@ public static class FleetWindow
     // stays as it is: a variable keeps a reference to itself, such as Path=%Path%;C:\x, and a variable that refers to
     // it gets that value once. A loop of references stops at the variable where it started. Names compare as the dictionary
     // compares them. A value that did not stop at a loop does not depend on where its expansion started, so it is kept and
-    // reused: each variable then expands once, also when many references reach it.
+    // reused: a variable whose expansion meets no loop expands once. A variable keeps its text as written when its value
+    // would pass 32767 characters, the limit of Windows for one variable, or when its expansion would read more than a
+    // million characters, which only references that loop many times can need.
+    private const int MaxExpandedLength = 32767;
+    private const int MaxExpansionSteps = 1000000;
+
+    private sealed class ExpansionTooLongException : Exception { }
+
+    // What the expansion of one variable has used: the characters of its value, and the characters that it read.
+    private sealed class ExpansionBudget
+    {
+        public int Length;
+        public int Steps;
+    }
+
     public static void ExpandReferences(Dictionary<string, string> variables)
     {
         var done = new Dictionary<string, string>(variables.Comparer);
         var results = new List<KeyValuePair<string, string>>();
         foreach (var name in variables.Keys) {
-            bool stopped;
-            results.Add(new KeyValuePair<string, string>(name, Expand(variables, name, new HashSet<string>(variables.Comparer), done, out stopped)));
+            string value;
+            try {
+                bool stopped;
+                value = Expand(variables, name, new HashSet<string>(variables.Comparer), done, new ExpansionBudget(), out stopped);
+            } catch (ExpansionTooLongException) {
+                value = variables[name];
+            }
+            results.Add(new KeyValuePair<string, string>(name, value));
         }
         foreach (var pair in results) variables[pair.Key] = pair.Value;
     }
 
-    private static string Expand(Dictionary<string, string> variables, string name, HashSet<string> path, Dictionary<string, string> done, out bool stopped)
+    // Counts the characters of the expanded value of the variable that started the expansion.
+    private static void CountExpanded(ExpansionBudget budget, int added)
+    {
+        budget.Length += added;
+        if (budget.Length > MaxExpandedLength) throw new ExpansionTooLongException();
+    }
+
+    private static string Expand(Dictionary<string, string> variables, string name, HashSet<string> path, Dictionary<string, string> done, ExpansionBudget budget, out bool stopped)
     {
         stopped = false;
         string known;
-        if (done.TryGetValue(name, out known)) return known;
+        if (done.TryGetValue(name, out known)) { CountExpanded(budget, known.Length); return known; }
         string value = variables[name];
-        if (value.IndexOf('%') < 0) return value;
+        if (value.IndexOf('%') < 0) { CountExpanded(budget, value.Length); return value; }
         path.Add(name);
         var result = new StringBuilder(value.Length);
         int index = 0;
         while (index < value.Length) {
+            if (++budget.Steps > MaxExpansionSteps) throw new ExpansionTooLongException();
             if (value[index] == '%') {
                 int close = value.IndexOf('%', index + 1);
                 if (close > index + 1) {
@@ -291,15 +319,20 @@ public static class FleetWindow
                     if (variables.ContainsKey(reference)) {
                         if (!path.Contains(reference)) {
                             bool inner;
-                            result.Append(Expand(variables, reference, path, done, out inner));
+                            result.Append(Expand(variables, reference, path, done, budget, out inner));
                             stopped |= inner;
-                            index = close + 1;
-                            continue;
+                        } else {
+                            // The whole reference stays, so that its closing % does not open the next reference.
+                            CountExpanded(budget, close - index + 1);
+                            result.Append(value, index, close - index + 1);
+                            stopped = true;
                         }
-                        stopped = true;
+                        index = close + 1;
+                        continue;
                     }
                 }
             }
+            CountExpanded(budget, 1);
             result.Append(value[index]);
             index++;
         }

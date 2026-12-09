@@ -453,8 +453,8 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
     if (-not $Force -and -not $receipt.AutoUpdateEnabled) {
         return [pscustomobject]@{ Result = 'disabled'; Message = 'Automatic Fleet updates are off.' }
     }
-    # A deferred check writes back the time of the check before it, so that the next launch tries again.
-    $previousAttempt = $null
+    # A deferred check is due again after an hour, not a day, so that an update follows within an hour after the pending
+    # launch is cleared, without a GitHub request at every launch while a marker stays behind.
     if (Test-Path -LiteralPath $statusPath) {
         try {
             $previous = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
@@ -463,8 +463,8 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
             } else {
                 [DateTimeOffset]::Parse([string]$previous.LastAttemptUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
             }
-            $previousAttempt = $last.ToString('o')
-            if (-not $Force -and $last -le $now -and ($now - $last).TotalHours -lt 24) {
+            $dueHours = if ([string]$previous.Result -ceq 'deferred') { 1 } else { 24 }
+            if (-not $Force -and $last -le $now -and ($now - $last).TotalHours -lt $dueHours) {
                 return [pscustomobject]@{ Result = 'not-due'; Message = 'The daily Fleet update check is not due.' }
             }
         } catch { }
@@ -505,14 +505,10 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
         if ($candidate -le $current) {
             $status.Result = 'current'
             $status.Message = 'Fleet is current; no newer compatible release is available.'
+        } elseif (($pending = @(Get-FleetLivePendingLaunch $InstallRoot)).Count -gt 0) {
+            $status.Result = 'deferred'
+            $status.Message = Format-FleetDeferredUpdateMessage $pending
         } else {
-            $pending = @(Get-FleetLivePendingLaunch $InstallRoot)
-            if ($pending.Count -gt 0) {
-                $status.Result = 'deferred'
-                $status.Message = Format-FleetDeferredUpdateMessage $pending
-                $status.LastAttemptUtc = $previousAttempt
-                return [pscustomobject]$status
-            }
             foreach ($file in Get-FleetUpdateFiles ([int]$release.Protocol)) {
                 if ($updateSource.Transport -ceq 'gh') {
                     $content = Invoke-FleetGhApi @('api', '--hostname', 'github.com', ($prefix + 'runtime/' + $file + '?ref=' + $head), '-H', 'Accept:application/vnd.github.raw+json') $clock
@@ -549,7 +545,7 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
         # A download folder that cannot be removed does not change the result: the receipt can already name the new version,
         # and nothing reads that folder. The status names it, and is written in any case.
         try { if ($download -and (Test-Path -LiteralPath $download)) { Remove-FleetPackageFiles $download } } catch {
-            $status.Message = "$($status.Message) Fleet could not remove the download folder $download`: $($_.Exception.Message)"
+            $status.Message = "$($status.Message) Fleet could not remove the download folder $download`: $(Get-FleetInnerMessage $_)"
         }
         Write-FleetUpdateJson $statusPath $status
     }

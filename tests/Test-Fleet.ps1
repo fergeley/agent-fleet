@@ -885,8 +885,8 @@ fi
     if (-not $throwOut.Contains('The UpdateRepo manifest field is invalid.')) { throw "A launch that is not quiet did not warn about the failed update check: $throwOut" }
     Write-Output 'PASS: A launch that stops with an error still runs the daily update check, then reports its error.'
 
-    # 5b3. An update waits for a pending launch of the installation and of every profile. A deferred check is not the daily
-    # check, so the next launch checks again. Each install starts at 2.1.0, and the mocked API of section 5 offers 2.2.0.
+    # 5b3. An update waits for a pending launch of the installation and of every profile. A deferred check is due again
+    # after an hour, not a day. Each install starts at 2.1.0, and the mocked API of section 5 offers 2.2.0.
     function New-TestUpdateInstall([string]$Name) {
         $root = Join-Path $tmpRoot $Name
         [void][IO.Directory]::CreateDirectory($root)
@@ -911,12 +911,30 @@ fi
     if ($profileUpdate.Result -cne 'deferred' -or -not $profileUpdate.Message.Contains('agent-fleet -Job job-1 -ResetPending -Profile work, or if that refuses for a reason other than an open window, delete "')) {
         throw "The deferred update does not name the command that clears it: $($profileUpdate.Message)"
     }
-    # A deferred -Update (-Force) is not the daily check either: no check counted before it, so none is recorded, and the
-    # daily check that follows tries again.
-    $profileStatus = Get-Content -LiteralPath (Join-Path $profileRoot 'status.json') -Raw | ConvertFrom-Json
-    if ($null -ne $profileStatus.LastAttemptUtc) { throw "A deferred -Update counted as the daily check: $($profileStatus | ConvertTo-Json -Compress)" }
+    # A deferred check is due again after an hour, not a day: the daily check just after it waits, and one an hour later
+    # runs again. A check that is not deferred keeps the day.
+    $profileStatusPath = Join-Path $profileRoot 'status.json'
+    $profileStatus = Get-Content -LiteralPath $profileStatusPath -Raw | ConvertFrom-Json
+    if ($profileStatus.Result -cne 'deferred' -or $null -eq $profileStatus.LastAttemptUtc) { throw "A deferred -Update was not recorded: $($profileStatus | ConvertTo-Json -Compress)" }
     $profileDaily = Invoke-FleetUpdate $profileRoot
-    if ($profileDaily.Result -cne 'deferred') { throw "The daily check after a deferred -Update did not run: $($profileDaily.Result)" }
+    if ($profileDaily.Result -cne 'not-due') { throw "The daily check just after a deferred check ran again: $($profileDaily.Result)" }
+    Write-FleetUpdateJson $profileStatusPath @{ LastAttemptUtc = [DateTime]::UtcNow.AddMinutes(-61).ToString('o'); Result = 'deferred'; Message = 'x'; SourceCommit = $null }
+    $profileDaily = Invoke-FleetUpdate $profileRoot
+    if ($profileDaily.Result -cne 'deferred') { throw "The daily check an hour after a deferred check did not run: $($profileDaily.Result)" }
+    Write-FleetUpdateJson $profileStatusPath @{ LastAttemptUtc = [DateTime]::UtcNow.AddMinutes(-61).ToString('o'); Result = 'current'; Message = 'x'; SourceCommit = $null }
+    $profileDaily = Invoke-FleetUpdate $profileRoot
+    if ($profileDaily.Result -cne 'not-due') { throw "The daily check an hour after a check that was not deferred ran: $($profileDaily.Result)" }
+    # A download folder that cannot be removed is named in the result and in status.json, without the wrapper of PowerShell,
+    # and does not change the result.
+    $savedCleanup = ${function:Remove-FleetPackageFiles}
+    ${function:Remove-FleetPackageFiles} = { param([string]$Directory, [int]$Protocol = 3) [IO.Directory]::Delete((Join-Path $Directory 'no-such-folder'), $true) }
+    try { $cleanupUpdate = Invoke-FleetUpdate $profileRoot -Force } finally { ${function:Remove-FleetPackageFiles} = $savedCleanup }
+    $cleanupStatus = Get-Content -LiteralPath $profileStatusPath -Raw | ConvertFrom-Json
+    foreach ($cleanupMessage in @($cleanupUpdate.Message, $cleanupStatus.Message)) {
+        if ($cleanupUpdate.Result -cne 'deferred' -or $cleanupStatus.Result -cne 'deferred' -or -not $cleanupMessage.Contains('Fleet could not remove the download folder') -or $cleanupMessage.Contains('Exception calling')) {
+            throw "A download folder that could not be removed was not reported as a note: $($cleanupUpdate | ConvertTo-Json -Compress), status $($cleanupStatus | ConvertTo-Json -Compress)"
+        }
+    }
 
     $dueRoot = New-TestUpdateInstall 'defer-due-install'
     $dueState = Join-Path $dueRoot 'state'
@@ -929,16 +947,17 @@ fi
         elseif (Test-Path -LiteralPath $dueStatusPath) { Remove-Item -LiteralPath $dueStatusPath }
         $dueFirst = Invoke-FleetUpdate $dueRoot
         $dueSecond = Invoke-FleetUpdate $dueRoot
-        if ($dueFirst.Result -cne 'deferred' -or $dueSecond.Result -cne 'deferred') {
-            throw "A deferred update check counted as the daily check (earlier check '$earlier'): $($dueFirst.Result), then $($dueSecond.Result)."
+        if ($dueFirst.Result -cne 'deferred' -or $dueSecond.Result -cne 'not-due') {
+            throw "A deferred update check was not due again after an hour (earlier check '$earlier'): $($dueFirst.Result), then $($dueSecond.Result)."
         }
     }
     # A check that is not deferred still counts as the daily check.
+    Write-FleetUpdateJson $dueStatusPath @{ LastAttemptUtc = [DateTime]::UtcNow.AddMinutes(-61).ToString('o'); Result = 'deferred'; Message = 'x'; SourceCommit = $null }
     Remove-Item -LiteralPath $duePending
     $dueUpdated = Invoke-FleetUpdate $dueRoot
     $dueAfter = Invoke-FleetUpdate $dueRoot
     if ($dueUpdated.Result -cne 'updated' -or $dueAfter.Result -cne 'not-due') { throw "The daily check after a deferral did not count: $($dueUpdated.Result), then $($dueAfter.Result)." }
-    Write-Output 'PASS: An update waits for pending launches of every profile, and a deferred check is not the daily check.'
+    Write-Output 'PASS: An update waits for pending launches of every profile, and a deferred check is due again after an hour.'
 
     # 5b4. What Start-Fleet tells the user after its daily check. The installation runs a stub Fleet.ps1 at 2.1.0. Its
     # FleetUpdate.ps1 is the real one with the mocked API of section 5 appended, so that the check finds 2.2.0 without a network.
@@ -975,7 +994,7 @@ fi
     # with the daily check on.
     $quietUpdateScript = Join-Path $tmpRoot 'quiet-update-popup.ps1'
     [IO.File]::WriteAllLines($quietUpdateScript, @(
-        'param([string]$StartCommand, [string]$Record)',
+        'param([string]$StartCommand, [string]$Record, [string]$Profile = '''')',
         '$global:PopupRecord = $Record',
         'function New-Object {',
         '    param([string]$ComObject)',
@@ -983,7 +1002,7 @@ fi
         '    $popup | Add-Member -MemberType ScriptMethod -Name Popup -Value { param($Text) [IO.File]::WriteAllText($global:PopupRecord, [string]$Text); 0 }',
         '    $popup',
         '}',
-        '& $StartCommand -Quiet',
+        'if ($Profile) { & $StartCommand -Quiet -Profile $Profile } else { & $StartCommand -Quiet }',
         'exit $LASTEXITCODE'))
     $throwingFleet = "throw 'The test launch failed.'`n"
     # The second case writes the new receipt and then fails in the cleanup of the update. The notice follows the receipt,
@@ -992,10 +1011,16 @@ fi
     foreach ($quietCase in @(
         @{ Name = 'quiet-updated'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = @() },
         @{ Name = 'quiet-updated-then-failed'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = $failingCleanup },
+        @{ Name = 'quiet-updated-profile'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = @(); Profile = 'work' },
         @{ Name = 'quiet-not-updated'; Repo = 'not a repository'; Updated = $false; MoreMock = @() })) {
         $quietRoot = New-TestStartInstall $quietCase.Name $throwingFleet $quietCase.Repo $quietCase.MoreMock
+        $quietProfile = [string]$quietCase.Profile
+        if ($quietProfile) {
+            [void][IO.Directory]::CreateDirectory((Join-Path $quietRoot "profiles\$quietProfile"))
+            Copy-Item -LiteralPath (Join-Path $quietRoot 'manifest.json') -Destination (Join-Path $quietRoot "profiles\$quietProfile\manifest.json")
+        }
         $quietRecord = Join-Path $tmpRoot "$($quietCase.Name).popup.txt"
-        $null | & $pwshExe -NoLogo -NoProfile -NonInteractive -File $quietUpdateScript (Join-Path $quietRoot 'Start-Fleet.ps1') $quietRecord 2>&1 | Out-Null
+        $null | & $pwshExe -NoLogo -NoProfile -NonInteractive -File $quietUpdateScript (Join-Path $quietRoot 'Start-Fleet.ps1') $quietRecord $quietProfile 2>&1 | Out-Null
         $quietCode = $LASTEXITCODE
         $quietNotice = if (Test-Path -LiteralPath $quietRecord) { [IO.File]::ReadAllText($quietRecord) } else { '' }
         $quietVersion = (Get-Content -LiteralPath (Join-Path $quietRoot 'installation.json') -Raw | ConvertFrom-Json).ReleaseVersion
@@ -1004,7 +1029,8 @@ fi
         }
         if ($quietCase.Updated) {
             # -Rollback would now select the runtime that just failed, so the notice asks for another launch instead.
-            if ($quietVersion -cne '2.2.0' -or $quietNotice.Contains('-Rollback') -or -not $quietNotice.Contains('Fleet now uses version 2.2.0. Run agent-fleet again to use it.')) {
+            $quietCommand = if ($quietProfile) { "agent-fleet -Profile $quietProfile" } else { 'agent-fleet' }
+            if ($quietVersion -cne '2.2.0' -or $quietNotice.Contains('-Rollback') -or -not $quietNotice.Contains("Fleet now uses version 2.2.0. Run $quietCommand again to use it.")) {
                 throw "A quiet launch that failed and then updated gave the wrong advice ($($quietCase.Name), version $quietVersion): '$quietNotice'"
             }
             # A cleanup that fails after the receipt names the new version still records the update, or -UpdateStatus would
@@ -1419,8 +1445,11 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     }
     # A reference to itself never expands, so a Path that holds %Path% keeps it, and a variable that refers to that Path
     # gets its value once. A chain of four references expands fully. A loop of references stops where it started, also
-    # when each side doubles the other. The cases run in a child process, because a .NET loop cannot be stopped inside
-    # this one: a loop that does not stop is killed and the check fails instead of hanging.
+    # when each side doubles the other, and a reference that stays keeps its closing %. A value past 32767 characters
+    # keeps its text, also when it is built from values that are already expanded, which also ends a chain of loops that
+    # double. A loop that reads its references to an empty variable again and again keeps its text after a million read
+    # characters. The cases run in a child process, because a .NET loop
+    # cannot be stopped inside this one: a loop that does not stop is killed and the check fails instead of hanging.
     $expandScript = Join-Path $tmpRoot 'expand-references.ps1'
     [IO.File]::WriteAllLines($expandScript, @(
         'param([string]$Source)',
@@ -1430,6 +1459,10 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
         '$block[''Q''] = ''%c%''; $block[''Z''] = ''%P%''; $block[''G1''] = ''%G2%a''; $block[''G2''] = ''%G1%b''',
         '$block[''FromGrow''] = ''%grow%''; $block[''DA''] = ''%DB%%DB%''; $block[''DB''] = ''%DA%%DA%''',
         '$block[''Self''] = ''%Self%''; $block[''L1''] = ''%L2%''; $block[''L2''] = ''%L1%''',
+        '$block[''Tail''] = ''%Tail%C%''; $block[''Big''] = ''b'' * 20000; $block[''TwiceBig''] = ''%Big%%Big%''',
+        '$block[''F1''] = ''%F2%%F2%''; for ($i = 2; $i -lt 40; $i++) { $block["F$i"] = "%F$($i + 1)%%F$($i + 1)%" }; $block[''F40''] = ''%F1%''',
+        '$block[''H1''] = ''%H2%%H2%''; for ($i = 2; $i -lt 40; $i++) { $block["H$i"] = "%H$($i + 1)%%H$($i + 1)%" }; $block[''H40''] = ''%C%''',
+        '$block[''Empty''] = ''''; $block[''K1''] = ''%K2%'' * 1000; for ($i = 2; $i -le 11; $i++) { $block["K$i"] = (''%Empty%'' * 10000) + "%K$($i + 1)%" }; $block[''K12''] = ''%K1%''',
         '$block[''E1''] = ''%E2%%E2%''; for ($i = 2; $i -lt 40; $i++) { $block["E$i"] = "%E$($i + 1)%%E$($i + 1)%" }; $block[''E40''] = ''''',
         '$sensitive = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)',
         '$sensitive[''Path''] = ''%x%;1''; $sensitive[''PATH''] = ''%x%;2''; $sensitive[''x''] = ''X''',
@@ -1443,7 +1476,9 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     $expandBlock = [IO.File]::ReadAllText($expandOut) | ConvertFrom-Json
     if ($expandRun.ExitCode -ne 0 -or $expandBlock.Grow -cne '%Grow%;x' -or $expandBlock.FromGrow -cne '%Grow%;x' -or $expandBlock.N -cne 'c\x' -or
         $expandBlock.G1 -cne '%G1%ba' -or $expandBlock.G2 -cne '%G2%ab' -or $expandBlock.DA -cne '%DA%%DA%%DA%%DA%' -or
-        $expandBlock.Self -cne '%Self%' -or $expandBlock.L1 -cne '%L1%' -or $expandBlock.E1 -cne '' -or $expandBlock.Sensitive -cne 'X;1|X;2') {
+        $expandBlock.Self -cne '%Self%' -or $expandBlock.L1 -cne '%L1%' -or $expandBlock.E1 -cne '' -or $expandBlock.Sensitive -cne 'X;1|X;2' -or
+        $expandBlock.Tail -cne '%Tail%C%' -or $expandBlock.Big.Length -ne 20000 -or $expandBlock.TwiceBig -cne '%Big%%Big%' -or $expandBlock.F1 -cne '%F2%%F2%' -or
+        $expandBlock.H1 -cne '%H2%%H2%' -or $expandBlock.H30 -cne ('c' * 1024) -or $expandBlock.K1 -cne ('%K2%' * 1000)) {
         throw "The sign-in environment expanded a reference to itself, stopped a chain early, or grew a cycle: $([IO.File]::ReadAllText($expandOut))"
     }
 

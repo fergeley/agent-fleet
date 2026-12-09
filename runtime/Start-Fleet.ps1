@@ -326,7 +326,8 @@ try {
             $receiptNow = try { Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -ErrorAction Stop } catch { $null }
             if ($receiptNow -and [string]$receiptNow.RuntimeDirectory -cne [string]$receipt.RuntimeDirectory) {
                 $rollbackHint = $false
-                $updatedNotice = "Fleet now uses version $($receiptNow.ReleaseVersion). Run agent-fleet again to use it."
+                $profileArgument = if ($Profile) { " -Profile $Profile" } else { '' }
+                $updatedNotice = "Fleet now uses version $($receiptNow.ReleaseVersion). Run agent-fleet$profileArgument again to use it."
                 if (-not $Quiet) { Write-Host $updatedNotice }
             }
             throw $launchError
