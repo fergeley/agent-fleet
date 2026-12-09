@@ -176,7 +176,7 @@ try {
         # another profile to finish instead of being overwritten by it.
         if ($AutoUpdate -or $Rollback) {
             $updateLock = Enter-FleetUpdateLock $installRoot 60000
-            if (-not $updateLock) { throw 'Another Fleet update or installation is still running. Wait before trying again.' }
+            if (-not $updateLock) { throw 'Another Fleet update, rollback or installation is still running. Wait before trying again.' }
         }
         $receiptPath = Join-Path $installRoot 'installation.json'
         $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json

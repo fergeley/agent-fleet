@@ -364,15 +364,6 @@ function Exit-FleetUpdateLock($Mutex) {
     finally { $Mutex.Dispose() }
 }
 
-# The pending launches of the installation and of its profiles that can still be running. Every profile runs the runtime
-# that an update replaces. A marker that records another known boot comes from before a restart, which ended its window,
-# so it does not hold back an update. A marker without a boot record, or one that cannot be read, still does.
-# Each profile has its own launch lock, so a launch of another profile can write its marker just after this check. That
-# launch keeps running: an update only adds a folder under versions, which nothing removes, and the panes of a launch load
-# the files of the folder that started them. What changes under it is installation.json and the shared notifications folder.
-# A state or profiles folder that cannot be listed stops the check, because a marker in it can be live. A folder that does
-# not exist, or a file in its place, is skipped. Test-Path cannot tell a folder that it cannot read from a missing one: it
-# answers no, or raises an error that does not name the folder, so the listing itself decides.
 # The error of a state or profiles folder that cannot be listed. The update check defers on it, and reports any other
 # error of the listing as an error.
 function New-FleetStateReadError([string]$Message) {
@@ -381,6 +372,16 @@ function New-FleetStateReadError([string]$Message) {
     $exception
 }
 
+# The pending launches of the installation and of its profiles that can still be running. Every profile runs the runtime
+# that an update replaces. A marker that records another known boot comes from before a restart, which ended its window,
+# so it does not hold back an update. A marker without a boot record, or one that cannot be read, still does.
+# Each profile has its own launch lock, so a launch of another profile can write its marker just after this check. That
+# launch keeps running: an update only adds a folder under versions, which nothing removes, and the panes of a launch load
+# the files of the folder that started them. What changes under it is installation.json and the shared notifications folder.
+# A state or profiles folder that cannot be listed stops the listing with the error of New-FleetStateReadError, because a
+# marker in it can be live. A folder that does not exist, or a file in its place, is skipped. Test-Path cannot tell a
+# folder that it cannot read from a missing one: it answers no, or raises an error that does not name the folder, so the
+# listing itself decides.
 function Get-FleetLivePendingLaunch([string]$InstallRoot) {
     $currentBoot = try {
         [string](Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name BootId -ErrorAction Stop)
@@ -530,8 +531,8 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
         $release = Read-FleetRelease (Join-Path $download 'release.json')
         $current = [Version]$receipt.ReleaseVersion
         $candidate = [Version]$release.Version
-        # A state folder that cannot be listed defers the update as a pending launch does, because a marker in it can be
-        # live, so the check is due again after an hour.
+        # A state or profiles folder that cannot be listed defers the update as a pending launch does, because a marker in
+        # it can be live, so the check is due again after an hour. Any other error of the listing ends the check as an error.
         $pending = @()
         $pendingUnreadable = $false
         $pendingError = ''

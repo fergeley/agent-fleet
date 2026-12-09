@@ -1697,6 +1697,7 @@ public static class FleetTestWindows {
         'delete "C:\i\profiles\gone\state\job-job-1.pending.json".'
     if ($deferredMessage -cne $expectedDeferred) { throw "The deferred update message is wrong: $deferredMessage" }
     # A state folder that cannot be listed stops the check with a message that names it, because a marker in it can be live.
+    # Each error of a folder that cannot be listed is marked, so that the update check defers on it.
     $deniedState = Join-Path $tmpRoot 'update-denied\profiles\locked\state'
     [void][IO.Directory]::CreateDirectory($deniedState)
     $deniedSid = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -1704,7 +1705,7 @@ public static class FleetTestWindows {
     if ($LASTEXITCODE -ne 0) { throw 'icacls could not deny the listing of the test state folder.' }
     try {
         $deniedMessage = ''
-        try { [void](Get-FleetLivePendingLaunch (Join-Path $tmpRoot 'update-denied')) } catch { $deniedMessage = $_.Exception.Message }
+        try { [void](Get-FleetLivePendingLaunch (Join-Path $tmpRoot 'update-denied')) } catch { $deniedMessage = $_.Exception.Message; if (-not $_.Exception.Data['FleetStateUnreadable']) { $deniedMessage = "Not marked FleetStateUnreadable: $deniedMessage" } }
         if (-not $deniedMessage.StartsWith("Fleet cannot read the launch state in $deniedState, so it cannot tell whether a launch is still running:", [StringComparison]::Ordinal)) {
             throw "A state folder that cannot be listed did not stop the check with its name: '$deniedMessage'"
         }
@@ -1727,7 +1728,7 @@ public static class FleetTestWindows {
             & icacls.exe $hiddenParent /deny "${deniedSid}:(RD)" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls could not deny the listing of $hiddenParent." }
             $deniedMessage = ''
-            try { [void](Get-FleetLivePendingLaunch $hiddenRoot) } catch { $deniedMessage = $_.Exception.Message }
+            try { [void](Get-FleetLivePendingLaunch $hiddenRoot) } catch { $deniedMessage = $_.Exception.Message; if (-not $_.Exception.Data['FleetStateUnreadable']) { $deniedMessage = "Not marked FleetStateUnreadable: $deniedMessage" } }
             if (-not $deniedMessage.StartsWith(($hidden.Prefix -f $hiddenFolder), [StringComparison]::Ordinal) -or $deniedMessage.Contains('Exception calling')) {
                 throw "A folder whose attributes cannot be read did not stop the check with its name: '$deniedMessage'"
             }
@@ -1760,7 +1761,7 @@ public static class FleetTestWindows {
     if ($LASTEXITCODE -ne 0) { throw 'icacls could not deny the listing of the test profiles folder.' }
     try {
         $deniedMessage = ''
-        try { [void](Get-FleetLivePendingLaunch (Join-Path $tmpRoot 'update-denied-profiles')) } catch { $deniedMessage = $_.Exception.Message }
+        try { [void](Get-FleetLivePendingLaunch (Join-Path $tmpRoot 'update-denied-profiles')) } catch { $deniedMessage = $_.Exception.Message; if (-not $_.Exception.Data['FleetStateUnreadable']) { $deniedMessage = "Not marked FleetStateUnreadable: $deniedMessage" } }
         if (-not $deniedMessage.StartsWith("Fleet cannot read the profiles folder $deniedProfiles, so it cannot tell whether a launch is still running there:", [StringComparison]::Ordinal)) {
             throw "A profiles folder that cannot be listed did not stop the check with its name: '$deniedMessage'"
         }
