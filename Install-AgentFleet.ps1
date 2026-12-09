@@ -272,7 +272,7 @@ foreach ($target in $shortcutTargets) {
 # folder, so it skips the lock. Two installations already wait for each other through the launch lock.
 if (Test-Path -LiteralPath $installRoot -PathType Container) {
     $updateLock = Enter-FleetUpdateLock $installRoot 45000
-    if (-not $updateLock) { throw 'A Fleet update is still running. Wait before trying again.' }
+    if (-not $updateLock) { throw 'Another Fleet update, rollback or installation is still running. Wait before trying again.' }
 }
 if ($ownedInstall) {
     $previous = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json

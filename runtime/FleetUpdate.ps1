@@ -373,6 +373,14 @@ function Exit-FleetUpdateLock($Mutex) {
 # A state or profiles folder that cannot be listed stops the check, because a marker in it can be live. A folder that does
 # not exist, or a file in its place, is skipped. Test-Path cannot tell a folder that it cannot read from a missing one: it
 # answers no, or raises an error that does not name the folder, so the listing itself decides.
+# The error of a state or profiles folder that cannot be listed. The update check defers on it, and reports any other
+# error of the listing as an error.
+function New-FleetStateReadError([string]$Message) {
+    $exception = [InvalidOperationException]::new($Message)
+    $exception.Data['FleetStateUnreadable'] = $true
+    $exception
+}
+
 function Get-FleetLivePendingLaunch([string]$InstallRoot) {
     $currentBoot = try {
         [string](Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name BootId -ErrorAction Stop)
@@ -383,7 +391,7 @@ function Get-FleetLivePendingLaunch([string]$InstallRoot) {
     $profileDirectories = @()
     try { $profileDirectories = [IO.DirectoryInfo]::new($profiles).GetDirectories() } catch [IO.DirectoryNotFoundException] {
     } catch {
-        if ([IO.File]::Exists($profiles)) { $profileDirectories = @() } else { throw "Fleet cannot read the profiles folder $profiles, so it cannot tell whether a launch is still running there: $(Get-FleetInnerMessage $_) Fix the permissions of the folder." }
+        if ([IO.File]::Exists($profiles)) { $profileDirectories = @() } else { throw (New-FleetStateReadError "Fleet cannot read the profiles folder $profiles, so it cannot tell whether a launch is still running there: $(Get-FleetInnerMessage $_) Fix the permissions of the folder.") }
     }
     foreach ($profileDirectory in $profileDirectories) {
         $stateDirectories.Add([pscustomobject]@{ Profile = $profileDirectory.Name; Root = $profileDirectory.FullName })
@@ -394,7 +402,7 @@ function Get-FleetLivePendingLaunch([string]$InstallRoot) {
         $files = $null
         try { $files = [IO.DirectoryInfo]::new($statePath).GetFiles('job-*.pending.json') } catch [IO.DirectoryNotFoundException] {
         } catch {
-            if (-not [IO.File]::Exists($statePath)) { throw "Fleet cannot read the launch state in $statePath, so it cannot tell whether a launch is still running: $(Get-FleetInnerMessage $_) Fix the permissions of the folder, or remove the folder of a profile that you no longer use." }
+            if (-not [IO.File]::Exists($statePath)) { throw (New-FleetStateReadError "Fleet cannot read the launch state in $statePath, so it cannot tell whether a launch is still running: $(Get-FleetInnerMessage $_) Fix the permissions of the folder, or remove the folder of a profile that you no longer use.") }
         }
         if ($null -eq $files) { continue }
         # -ResetPending reads the manifest of its profile first, so it cannot clear a launch of a profile whose manifest is gone.
@@ -464,14 +472,13 @@ function Get-FleetUpdateSkip([string]$InstallRoot, [switch]$Force) {
     $null
 }
 
-# The update check holds the update lock. A daily check that would not run answers before it takes the lock, so that it
-# does not hold the lock, even for a moment, and asks again under it. The daily check does not wait for the lock: while
-# another process updates, rolls back or installs, it returns 'busy' and leaves status.json alone, so the next launch
-# checks again. -Update (-Force) waits up to a minute. When the lock cannot be taken at all, the check returns 'error' and
-# also leaves status.json alone, because only the holder of the lock writes it.
+# The update check holds the update lock, and decides under it whether it is due. It does not ask before the lock: a
+# check that holds the lock first writes a status of now, so a check that asked first would answer 'not-due' while an
+# update runs. The daily check does not wait for the lock: while another process updates, rolls back or installs, it
+# returns 'busy' and leaves status.json alone, so the next launch checks again. -Update (-Force) waits up to a minute.
+# When the lock cannot be taken at all, the check returns 'error' and also leaves status.json alone, because only the
+# holder of the lock writes it.
 function Invoke-FleetUpdate([string]$InstallRoot, [switch]$Force) {
-    $skip = Get-FleetUpdateSkip $InstallRoot -Force:$Force
-    if ($skip) { return $skip }
     try { $lock = Enter-FleetUpdateLock $InstallRoot $(if ($Force) { 60000 } else { 0 }) }
     catch {
         return [pscustomobject]@{ Result = 'error'; Message = "Fleet could not take the update lock of $InstallRoot`: $(Get-FleetInnerMessage $_)" }
@@ -526,14 +533,19 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
         # A state folder that cannot be listed defers the update as a pending launch does, because a marker in it can be
         # live, so the check is due again after an hour.
         $pending = @()
+        $pendingUnreadable = $false
         $pendingError = ''
         if ($candidate -gt $current) {
-            try { $pending = @(Get-FleetLivePendingLaunch $InstallRoot) } catch { $pendingError = $_.Exception.Message }
+            try { $pending = @(Get-FleetLivePendingLaunch $InstallRoot) } catch {
+                if (-not $_.Exception.Data['FleetStateUnreadable']) { throw }
+                $pendingUnreadable = $true
+                $pendingError = $_.Exception.Message
+            }
         }
         if ($candidate -le $current) {
             $status.Result = 'current'
             $status.Message = 'Fleet is current; no newer compatible release is available.'
-        } elseif ($pendingError) {
+        } elseif ($pendingUnreadable) {
             $status.Result = 'deferred'
             $status.Message = "Fleet update waits. $pendingError"
         } elseif ($pending.Count -gt 0) {

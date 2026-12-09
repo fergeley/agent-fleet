@@ -945,11 +945,17 @@ fi
     }
     # A state folder that cannot be listed defers the update, so the check is due again after an hour, and names the folder.
     $savedLive = ${function:Get-FleetLivePendingLaunch}
-    ${function:Get-FleetLivePendingLaunch} = { param([string]$InstallRoot) throw 'Fleet cannot read the launch state in C:\x\state, so it cannot tell whether a launch is still running.' }
+    ${function:Get-FleetLivePendingLaunch} = { param([string]$InstallRoot) throw (New-FleetStateReadError 'Fleet cannot read the launch state in C:\x\state, so it cannot tell whether a launch is still running.') }
     try { $unlistedUpdate = Invoke-FleetUpdate $profileRoot -Force } finally { ${function:Get-FleetLivePendingLaunch} = $savedLive }
     $unlistedStatus = Get-Content -LiteralPath $profileStatusPath -Raw | ConvertFrom-Json
     if ($unlistedUpdate.Result -cne 'deferred' -or $unlistedStatus.Result -cne 'deferred' -or $unlistedUpdate.Message -cne 'Fleet update waits. Fleet cannot read the launch state in C:\x\state, so it cannot tell whether a launch is still running.') {
         throw "A state folder that could not be listed did not defer the update: $($unlistedUpdate | ConvertTo-Json -Compress)"
+    }
+    # Any other error of the listing is an error, not a deferral.
+    ${function:Get-FleetLivePendingLaunch} = { param([string]$InstallRoot) throw 'An unexpected test error.' }
+    try { $unexpectedUpdate = Invoke-FleetUpdate $profileRoot -Force } finally { ${function:Get-FleetLivePendingLaunch} = $savedLive }
+    if ($unexpectedUpdate.Result -cne 'error' -or $unexpectedUpdate.Message -cne 'An unexpected test error.') {
+        throw "An unexpected error of the pending-launch listing was not reported as an error: $($unexpectedUpdate | ConvertTo-Json -Compress)"
     }
     # Releasing the lock disposes it even when the release throws, as it does for a mutex that this thread does not hold.
     $unheldLock = [Threading.Mutex]::new($false)
@@ -1103,12 +1109,14 @@ fi
             if ($lockUpdate.HasExited -or $lockWait.ElapsedMilliseconds -gt 30000) { throw "The gated update did not start: $([IO.File]::ReadAllText($lockUpdateOut))" }
             Start-Sleep -Milliseconds 100
         }
-        # A daily check that is not due answers so without the lock, so a check of another profile at this moment does
-        # not report 'busy'.
+        # While the update runs, its provisional status says that a check ran just now. The daily check of another profile
+        # still reports 'busy', so a launch that failed meanwhile is not told to roll back.
         $lockStatusPath = Join-Path $lockRoot 'status.json'
-        [IO.File]::WriteAllText($lockStatusPath, ([ordered]@{ LastAttemptUtc = [DateTime]::UtcNow.AddHours(-2).ToString('o'); Result = 'current'; Message = 'x'; SourceCommit = $null } | ConvertTo-Json))
-        $lockNotDue = Invoke-FleetUpdate $lockRoot
-        if ($lockNotDue.Result -cne 'not-due') { throw "A daily check that was not due did not say so while another process updated: $($lockNotDue | ConvertTo-Json -Compress)" }
+        $lockProvisional = Get-Content -LiteralPath $lockStatusPath -Raw | ConvertFrom-Json
+        $lockFresh = Invoke-FleetUpdate $lockRoot
+        if ($lockProvisional.Result -cne 'error' -or $lockFresh.Result -cne 'busy') {
+            throw "A daily check did not report a running update as busy: status $($lockProvisional | ConvertTo-Json -Compress), result $($lockFresh | ConvertTo-Json -Compress)"
+        }
         # An attempt two days ago makes the daily check due, so only the lock keeps it from running.
         $lockStatusText = [ordered]@{ LastAttemptUtc = [DateTime]::UtcNow.AddDays(-2).ToString('o'); Result = 'current'; Message = 'x'; SourceCommit = $null } | ConvertTo-Json
         [IO.File]::WriteAllText($lockStatusPath, $lockStatusText)
@@ -1734,12 +1742,18 @@ public static class FleetTestWindows {
     [IO.File]::WriteAllText((Join-Path $fileRoot 'profiles'), 'x')
     if (@(Get-FleetLivePendingLaunch $fileRoot).Count -ne 0) { throw 'A file named state or profiles held back the update.' }
     # A marker that its launch removed after the listing holds nothing back. A link to a missing file is listed and then
-    # cannot be found, as such a marker is.
+    # cannot be found, as such a marker is. Making the link needs an elevated shell or Developer Mode.
     $goneRoot = Join-Path $tmpRoot 'update-gone-marker'
-    [void][IO.Directory]::CreateDirectory((Join-Path $goneRoot 'state'))
-    [void](New-Item -ItemType SymbolicLink -Path (Join-Path $goneRoot 'state\job-job-1.pending.json') -Target (Join-Path $goneRoot 'missing.json') -ErrorAction Stop)
-    $goneLive = @(Get-FleetLivePendingLaunch $goneRoot)
-    if ($goneLive.Count -ne 0) { throw "A marker that was removed after the listing held back the update: $($goneLive | ConvertTo-Json -Compress)" }
+    $goneState = Join-Path $goneRoot 'state'
+    [void][IO.Directory]::CreateDirectory($goneState)
+    $goneLinked = try { [void](New-Item -ItemType SymbolicLink -Path (Join-Path $goneState 'job-job-1.pending.json') -Target (Join-Path $goneRoot 'missing.json') -ErrorAction Stop); $true } catch { $false }
+    if ($goneLinked) {
+        if (@([IO.DirectoryInfo]::new($goneState).GetFiles('job-*.pending.json')).Count -ne 1) { throw 'The link that stands for a removed marker was not listed.' }
+        $goneLive = @(Get-FleetLivePendingLaunch $goneRoot)
+        if ($goneLive.Count -ne 0) { throw "A marker that was removed after the listing held back the update: $($goneLive | ConvertTo-Json -Compress)" }
+    } else {
+        Write-Output 'SKIP: F6-4: this account cannot make a symbolic link, so a marker removed after the listing is not tested here.'
+    }
     $deniedProfiles = Join-Path $tmpRoot 'update-denied-profiles\profiles'
     [void][IO.Directory]::CreateDirectory($deniedProfiles)
     & icacls.exe $deniedProfiles /deny "${deniedSid}:(RD)" | Out-Null
