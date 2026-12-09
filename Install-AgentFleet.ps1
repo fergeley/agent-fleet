@@ -134,13 +134,6 @@ try {
     try { $acquired = $mutex.WaitOne(45000) }
     catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (-not $acquired) { throw 'Another Fleet launch or installation is still running. Wait before trying again.' }
-    # An update check of a profile writes installation.json too, so the installation also waits for the update lock. A first
-    # installation has no installation.json for an update, a rollback or -AutoUpdate to write, and the name of the lock
-    # needs an existing folder, so it skips the lock. Two installations already wait for each other through the launch lock.
-    if (Test-Path -LiteralPath $installRoot -PathType Container) {
-        $updateLock = Enter-FleetUpdateLock $installRoot 45000
-        if (-not $updateLock) { throw 'A Fleet update is still running. Wait before trying again.' }
-    }
 $commandDirectory = Join-Path $env:USERPROFILE '.local/bin'
 $commandPath = Join-Path $commandDirectory 'agent-fleet.cmd'
 $aliasPath = Join-Path $commandDirectory 'fleet.cmd'
@@ -271,6 +264,20 @@ foreach ($target in $shortcutTargets) {
         if (-not $ForceTakeover -and (-not $ownedInstall -or $existing.Arguments -ne $shortcutArguments)) {
             throw "An unrelated shortcut already exists: $target (pass -ForceTakeover to replace existing shortcuts)."
         }
+    }
+}
+# An update check of a profile, -Rollback and -AutoUpdate write installation.json too, so the installation waits for the
+# update lock before it reads the receipt that it writes back, and not earlier: the questions of -Init can wait for a long
+# time. A first installation has no installation.json for them to write, and the name of the lock needs an existing
+# folder, so it skips the lock. Two installations already wait for each other through the launch lock.
+if (Test-Path -LiteralPath $installRoot -PathType Container) {
+    $updateLock = Enter-FleetUpdateLock $installRoot 45000
+    if (-not $updateLock) { throw 'A Fleet update is still running. Wait before trying again.' }
+}
+if ($ownedInstall) {
+    $previous = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+    if ($previous.ReleaseVersion -and ([Version]$release.Version -lt [Version]$previous.ReleaseVersion)) {
+        throw 'This checkout release is older than the selected runtime. Use a newer checkout, or use agent-fleet -Rollback explicitly.'
     }
 }
 $receipt = [ordered]@{

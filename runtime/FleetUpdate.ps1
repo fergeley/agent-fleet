@@ -351,6 +351,13 @@ function Enter-FleetUpdateLock([string]$InstallRoot, [int]$TimeoutMilliseconds) 
     $null
 }
 
+# The message of an exception that a .NET method threw, without the "Exception calling" wrapper of PowerShell.
+function Get-FleetInnerMessage($ErrorRecord) {
+    $exception = $ErrorRecord.Exception
+    if ($exception -is [Management.Automation.MethodInvocationException] -and $exception.InnerException) { $exception = $exception.InnerException }
+    $exception.Message
+}
+
 function Exit-FleetUpdateLock($Mutex) {
     if (-not $Mutex) { return }
     $Mutex.ReleaseMutex()
@@ -363,7 +370,9 @@ function Exit-FleetUpdateLock($Mutex) {
 # Each profile has its own launch lock, so a launch of another profile can write its marker just after this check. That
 # launch keeps running: an update only adds a folder under versions, which nothing removes, and the panes of a launch load
 # the files of the folder that started them. What changes under it is installation.json and the shared notifications folder.
-# A state folder that cannot be listed stops the check, because a marker in it can be live.
+# A state or profiles folder that cannot be listed stops the check, because a marker in it can be live. A folder that does
+# not exist, or a file in its place, is skipped. Test-Path cannot tell a folder that it cannot read from a missing one: it
+# answers no, or raises an error that does not name the folder, so the listing itself decides.
 function Get-FleetLivePendingLaunch([string]$InstallRoot) {
     $currentBoot = try {
         [string](Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name BootId -ErrorAction Stop)
@@ -371,31 +380,33 @@ function Get-FleetLivePendingLaunch([string]$InstallRoot) {
     $stateDirectories = [Collections.Generic.List[object]]::new()
     $stateDirectories.Add([pscustomobject]@{ Profile = ''; Root = $InstallRoot })
     $profiles = Join-Path $InstallRoot 'profiles'
-    if (Test-Path -LiteralPath $profiles -PathType Container) {
-        $profileDirectories = try { @(Get-ChildItem -LiteralPath $profiles -Directory -Force -ErrorAction Stop) } catch {
-            throw "Fleet cannot read the profiles folder $profiles, so it cannot tell whether a launch is still running there: $($_.Exception.Message) Fix the permissions of the folder."
-        }
-        foreach ($profileDirectory in $profileDirectories) {
-            $stateDirectories.Add([pscustomobject]@{ Profile = $profileDirectory.Name; Root = $profileDirectory.FullName })
-        }
+    $profileDirectories = @()
+    try { $profileDirectories = [IO.DirectoryInfo]::new($profiles).GetDirectories() } catch [IO.DirectoryNotFoundException] {
+    } catch {
+        if ([IO.File]::Exists($profiles)) { $profileDirectories = @() } else { throw "Fleet cannot read the profiles folder $profiles, so it cannot tell whether a launch is still running there: $(Get-FleetInnerMessage $_) Fix the permissions of the folder." }
+    }
+    foreach ($profileDirectory in $profileDirectories) {
+        $stateDirectories.Add([pscustomobject]@{ Profile = $profileDirectory.Name; Root = $profileDirectory.FullName })
     }
     $live = [Collections.Generic.List[object]]::new()
     foreach ($stateDirectory in $stateDirectories) {
         $statePath = Join-Path $stateDirectory.Root 'state'
-        if (-not (Test-Path -LiteralPath $statePath -PathType Container)) { continue }
+        $files = $null
+        try { $files = [IO.DirectoryInfo]::new($statePath).GetFiles('job-*.pending.json') } catch [IO.DirectoryNotFoundException] {
+        } catch {
+            if (-not [IO.File]::Exists($statePath)) { throw "Fleet cannot read the launch state in $statePath, so it cannot tell whether a launch is still running: $(Get-FleetInnerMessage $_) Fix the permissions of the folder, or remove the folder of a profile that you no longer use." }
+        }
+        if ($null -eq $files) { continue }
         # -ResetPending reads the manifest of its profile first, so it cannot clear a launch of a profile whose manifest is gone.
         $resettable = (Test-Path -LiteralPath (Join-Path $stateDirectory.Root 'manifest.json') -PathType Leaf) -and
             (-not $stateDirectory.Profile -or $stateDirectory.Profile -cmatch '^[a-z][a-z0-9-]{0,31}\z')
-        # No -Filter: with a filter, Get-ChildItem returns nothing and no error for a folder that it cannot list.
-        $files = try { @(Get-ChildItem -LiteralPath $statePath -File -Force -ErrorAction Stop | Where-Object { $_.Name -like 'job-*.pending.json' }) } catch {
-            throw "Fleet cannot read the launch state in $statePath, so it cannot tell whether a launch is still running: $($_.Exception.Message) Fix the permissions of the folder, or remove the folder of a profile that you no longer use."
-        }
         foreach ($file in $files) {
             $marker = try { [IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -ErrorAction Stop } catch { $null }
             $bootId = if ($marker -is [Management.Automation.PSCustomObject]) { [string]$marker.BootId } else { '' }
             if ([string]::IsNullOrWhiteSpace($currentBoot) -or [string]::IsNullOrWhiteSpace($bootId) -or $bootId -ceq 'unknown' -or $bootId -ceq $currentBoot) {
                 $jobId = if ($file.Name -cmatch '^job-(?<id>[a-z][a-z0-9-]{0,31})\.pending\.json\z') { $Matches.id } else { '' }
-                # -ResetPending refuses a marker that it cannot read, so only a marker that parses gets the command.
+                # -ResetPending cannot clear a marker that does not parse, so only a marker that parses gets the command. It can
+                # still refuse one that parses, for example one with an incomplete record, so each step also names the file.
                 $live.Add([pscustomobject]@{
                     Profile = $stateDirectory.Profile; JobId = $jobId; Path = $file.FullName
                     Resettable = ($resettable -and [bool]$jobId -and $marker -is [Management.Automation.PSCustomObject])
@@ -407,13 +418,14 @@ function Get-FleetLivePendingLaunch([string]$InstallRoot) {
 }
 
 # The message of a deferred update: for each pending launch, the command that clears it and the file to delete if the
-# command refuses, or only the file when no command can clear it. -ResetPending also refuses while any state file of its
-# profile is uncertain, which this check does not test.
+# command refuses, or only the file when no command can clear it. -ResetPending also refuses a marker with an incomplete
+# record, and while any state file of its profile is uncertain, which this check does not test. A refusal because a window
+# of the launch is still open is not a reason to delete the file.
 function Format-FleetDeferredUpdateMessage([object[]]$Pending) {
     $steps = foreach ($launch in $Pending) {
         if ($launch.Resettable) {
             $profileArgument = if ($launch.Profile) { " -Profile $($launch.Profile)" } else { '' }
-            "agent-fleet -Job $($launch.JobId) -ResetPending$profileArgument, or if that refuses, delete `"$($launch.Path)`""
+            "agent-fleet -Job $($launch.JobId) -ResetPending$profileArgument, or if that refuses for a reason other than an open window, delete `"$($launch.Path)`""
         } else {
             "delete `"$($launch.Path)`""
         }
@@ -534,7 +546,11 @@ function Invoke-FleetUpdateLocked([string]$InstallRoot, [switch]$Force) {
         $status.Result = 'error'
         $status.Message = $_.Exception.Message
     } finally {
-        if ($download -and (Test-Path -LiteralPath $download)) { Remove-FleetPackageFiles $download }
+        # A download folder that cannot be removed does not change the result: the receipt can already name the new version,
+        # and nothing reads that folder. The status names it, and is written in any case.
+        try { if ($download -and (Test-Path -LiteralPath $download)) { Remove-FleetPackageFiles $download } } catch {
+            $status.Message = "$($status.Message) Fleet could not remove the download folder $download`: $($_.Exception.Message)"
+        }
         Write-FleetUpdateJson $statusPath $status
     }
     return [pscustomobject]$status

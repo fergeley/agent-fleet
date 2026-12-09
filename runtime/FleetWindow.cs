@@ -256,37 +256,57 @@ public static class FleetWindow
         } finally { CloseHandle(token); }
     }
 
-    // Replaces each %NAME% in a value with the value of the variable NAME of the same block. A pass repeats until nothing
-    // changes, so that a reference to a variable that holds a reference itself expands whatever the order of the block.
-    // At most 8 passes run, which stops references that loop. A variable never expands a reference to itself.
+    // Replaces each %NAME% in a value with the expanded value of the variable NAME of the same block, whatever the order of
+    // the block. Text that a reference brings in is not read again, and a reference to a variable that is being expanded
+    // stays as it is: a variable keeps a reference to itself, such as Path=%Path%;C:\x, and a variable that refers to
+    // it gets that value once. A loop of references stops at the variable where it started. Names compare as the dictionary
+    // compares them. A value that did not stop at a loop does not depend on where its expansion started, so it is kept and
+    // reused: each variable then expands once, also when many references reach it.
     public static void ExpandReferences(Dictionary<string, string> variables)
     {
-        for (int pass = 0; pass < 8; pass++) {
-            bool changed = false;
-            foreach (var name in new List<string>(variables.Keys)) {
-                string value = variables[name];
-                if (value.IndexOf('%') < 0) continue;
-                foreach (var reference in new List<KeyValuePair<string, string>>(variables)) {
-                    if (!String.Equals(reference.Key, name, StringComparison.OrdinalIgnoreCase))
-                        value = ReplaceIgnoreCase(value, "%" + reference.Key + "%", reference.Value);
-                }
-                if (!String.Equals(value, variables[name], StringComparison.Ordinal)) {
-                    variables[name] = value;
-                    changed = true;
-                }
-            }
-            if (!changed) return;
+        var done = new Dictionary<string, string>(variables.Comparer);
+        var results = new List<KeyValuePair<string, string>>();
+        foreach (var name in variables.Keys) {
+            bool stopped;
+            results.Add(new KeyValuePair<string, string>(name, Expand(variables, name, new HashSet<string>(variables.Comparer), done, out stopped)));
         }
+        foreach (var pair in results) variables[pair.Key] = pair.Value;
     }
 
-    private static string ReplaceIgnoreCase(string text, string find, string replacement)
+    private static string Expand(Dictionary<string, string> variables, string name, HashSet<string> path, Dictionary<string, string> done, out bool stopped)
     {
-        int start = text.IndexOf(find, StringComparison.OrdinalIgnoreCase);
-        while (start >= 0) {
-            text = text.Substring(0, start) + replacement + text.Substring(start + find.Length);
-            start = text.IndexOf(find, start + replacement.Length, StringComparison.OrdinalIgnoreCase);
+        stopped = false;
+        string known;
+        if (done.TryGetValue(name, out known)) return known;
+        string value = variables[name];
+        if (value.IndexOf('%') < 0) return value;
+        path.Add(name);
+        var result = new StringBuilder(value.Length);
+        int index = 0;
+        while (index < value.Length) {
+            if (value[index] == '%') {
+                int close = value.IndexOf('%', index + 1);
+                if (close > index + 1) {
+                    string reference = value.Substring(index + 1, close - index - 1);
+                    if (variables.ContainsKey(reference)) {
+                        if (!path.Contains(reference)) {
+                            bool inner;
+                            result.Append(Expand(variables, reference, path, done, out inner));
+                            stopped |= inner;
+                            index = close + 1;
+                            continue;
+                        }
+                        stopped = true;
+                    }
+                }
+            }
+            result.Append(value[index]);
+            index++;
         }
-        return text;
+        path.Remove(name);
+        string expanded = result.ToString();
+        if (!stopped) done[name] = expanded;
+        return expanded;
     }
 
     public static bool Register(long handle, string property)

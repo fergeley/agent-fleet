@@ -908,7 +908,7 @@ fi
     if (-not $profileUpdate.Message.Contains("delete `"$(Join-Path $profileState 'job-job-1.pending.json')`".") -or $profileUpdate.Message.Contains('-ResetPending')) { throw "The deferred update of a profile without a manifest does not name the file: $($profileUpdate.Message)" }
     [IO.File]::WriteAllText((Join-Path $profileRoot 'profiles\work\manifest.json'), '{}')
     $profileUpdate = Invoke-FleetUpdate $profileRoot -Force
-    if ($profileUpdate.Result -cne 'deferred' -or -not $profileUpdate.Message.Contains('agent-fleet -Job job-1 -ResetPending -Profile work, or if that refuses, delete "')) {
+    if ($profileUpdate.Result -cne 'deferred' -or -not $profileUpdate.Message.Contains('agent-fleet -Job job-1 -ResetPending -Profile work, or if that refuses for a reason other than an open window, delete "')) {
         throw "The deferred update does not name the command that clears it: $($profileUpdate.Message)"
     }
     # A deferred -Update (-Force) is not the daily check either: no check counted before it, so none is recorded, and the
@@ -986,8 +986,8 @@ fi
         '& $StartCommand -Quiet',
         'exit $LASTEXITCODE'))
     $throwingFleet = "throw 'The test launch failed.'`n"
-    # The third case writes the new receipt and then fails in the cleanup of the update, so the check throws instead of
-    # returning 'updated'. The notice follows the receipt, not the result.
+    # The second case writes the new receipt and then fails in the cleanup of the update. The notice follows the receipt,
+    # and the status still records the update.
     $failingCleanup = @('function Remove-FleetPackageFiles([string]$Directory, [int]$Protocol = 3) { throw ''The test cleanup failed.'' }')
     foreach ($quietCase in @(
         @{ Name = 'quiet-updated'; Repo = 'fergeley/agent-fleet'; Updated = $true; MoreMock = @() },
@@ -1007,6 +1007,10 @@ fi
             if ($quietVersion -cne '2.2.0' -or $quietNotice.Contains('-Rollback') -or -not $quietNotice.Contains('Fleet now uses version 2.2.0. Run agent-fleet again to use it.')) {
                 throw "A quiet launch that failed and then updated gave the wrong advice ($($quietCase.Name), version $quietVersion): '$quietNotice'"
             }
+            # A cleanup that fails after the receipt names the new version still records the update, or -UpdateStatus would
+            # report an error and the next check would wait a day.
+            $quietStatus = Get-Content -LiteralPath (Join-Path $quietRoot 'status.json') -Raw | ConvertFrom-Json
+            if ($quietStatus.Result -cne 'updated') { throw "The status of an update did not record it ($($quietCase.Name)): $($quietStatus | ConvertTo-Json -Compress)" }
         } elseif ($quietVersion -cne '2.1.0' -or -not $quietNotice.Contains('If an update damaged this version, run agent-fleet -Rollback.')) {
             throw "A quiet launch that failed without an update lost its rollback advice (version $quietVersion): '$quietNotice'"
         }
@@ -1409,16 +1413,14 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
     $expandBlock['A'] = '%B%\x'
     $expandBlock['C'] = 'c'
     $expandBlock['B'] = '%c%'
-    $expandBlock['Self'] = '%Self%'
-    $expandBlock['Loop1'] = '%Loop2%'
-    $expandBlock['Loop2'] = '%Loop1%'
     [FleetWindow]::ExpandReferences($expandBlock)
-    if ($expandBlock['A'] -cne 'c\x' -or $expandBlock['B'] -cne 'c' -or $expandBlock['Self'] -cne '%Self%') {
+    if ($expandBlock['A'] -cne 'c\x' -or $expandBlock['B'] -cne 'c') {
         throw "The sign-in environment depends on the order of its references: $($expandBlock | ConvertTo-Json -Compress)"
     }
-    # A reference to itself never expands, so a Path that holds %Path% does not double on every pass. A chain that needs
-    # three passes expands fully. A cycle stops after 8 passes. The cases run in a child process, because a .NET loop
-    # cannot be stopped inside this one: without the limit the child is killed and the check fails instead of hanging.
+    # A reference to itself never expands, so a Path that holds %Path% keeps it, and a variable that refers to that Path
+    # gets its value once. A chain of four references expands fully. A loop of references stops where it started, also
+    # when each side doubles the other. The cases run in a child process, because a .NET loop cannot be stopped inside
+    # this one: a loop that does not stop is killed and the check fails instead of hanging.
     $expandScript = Join-Path $tmpRoot 'expand-references.ps1'
     [IO.File]::WriteAllLines($expandScript, @(
         'param([string]$Source)',
@@ -1426,13 +1428,22 @@ param([string]$Client, [string]$Event, [string]$Message, [string]$Root)
         '$block = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)',
         '$block[''Grow''] = ''%Grow%;x''; $block[''N''] = ''%Z%''; $block[''C''] = ''c''; $block[''P''] = ''%Q%\x''',
         '$block[''Q''] = ''%c%''; $block[''Z''] = ''%P%''; $block[''G1''] = ''%G2%a''; $block[''G2''] = ''%G1%b''',
+        '$block[''FromGrow''] = ''%grow%''; $block[''DA''] = ''%DB%%DB%''; $block[''DB''] = ''%DA%%DA%''',
+        '$block[''Self''] = ''%Self%''; $block[''L1''] = ''%L2%''; $block[''L2''] = ''%L1%''',
+        '$block[''E1''] = ''%E2%%E2%''; for ($i = 2; $i -lt 40; $i++) { $block["E$i"] = "%E$($i + 1)%%E$($i + 1)%" }; $block[''E40''] = ''''',
+        '$sensitive = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)',
+        '$sensitive[''Path''] = ''%x%;1''; $sensitive[''PATH''] = ''%x%;2''; $sensitive[''x''] = ''X''',
+        '[FleetWindow]::ExpandReferences($sensitive)',
+        '$block[''Sensitive''] = $sensitive[''Path''] + ''|'' + $sensitive[''PATH'']',
         '[FleetWindow]::ExpandReferences($block)',
         '$block | ConvertTo-Json -Compress'))
     $expandOut = Join-Path $tmpRoot 'expand-references.txt'
     $expandRun = Start-Process -FilePath $pwshExe -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $expandScript, (Join-Path $runtimeRoot 'FleetWindow.cs')) -NoNewWindow -PassThru -RedirectStandardOutput $expandOut
     if (-not $expandRun.WaitForExit(60000)) { $expandRun.Kill(); $expandRun.WaitForExit(); throw 'ExpandReferences did not stop on a cycle of references.' }
     $expandBlock = [IO.File]::ReadAllText($expandOut) | ConvertFrom-Json
-    if ($expandRun.ExitCode -ne 0 -or $expandBlock.Grow -cne '%Grow%;x' -or $expandBlock.N -cne 'c\x' -or $expandBlock.G2.Length -ge 64) {
+    if ($expandRun.ExitCode -ne 0 -or $expandBlock.Grow -cne '%Grow%;x' -or $expandBlock.FromGrow -cne '%Grow%;x' -or $expandBlock.N -cne 'c\x' -or
+        $expandBlock.G1 -cne '%G1%ba' -or $expandBlock.G2 -cne '%G2%ab' -or $expandBlock.DA -cne '%DA%%DA%%DA%%DA%' -or
+        $expandBlock.Self -cne '%Self%' -or $expandBlock.L1 -cne '%L1%' -or $expandBlock.E1 -cne '' -or $expandBlock.Sensitive -cne 'X;1|X;2') {
         throw "The sign-in environment expanded a reference to itself, stopped a chain early, or grew a cycle: $([IO.File]::ReadAllText($expandOut))"
     }
 
@@ -1600,8 +1611,8 @@ public static class FleetTestWindows {
         [pscustomobject]@{ Profile = 'work'; JobId = 'job-1'; Path = 'C:\i\profiles\work\state\job-job-1.pending.json'; Resettable = $true },
         [pscustomobject]@{ Profile = 'gone'; JobId = 'job-1'; Path = 'C:\i\profiles\gone\state\job-job-1.pending.json'; Resettable = $false })
     $expectedDeferred = 'Fleet update waits for pending launches to finish. When no window or client of a launch is still running, clear it: ' +
-        'agent-fleet -Job job-2 -ResetPending, or if that refuses, delete "C:\i\state\job-job-2.pending.json"; ' +
-        'agent-fleet -Job job-1 -ResetPending -Profile work, or if that refuses, delete "C:\i\profiles\work\state\job-job-1.pending.json"; ' +
+        'agent-fleet -Job job-2 -ResetPending, or if that refuses for a reason other than an open window, delete "C:\i\state\job-job-2.pending.json"; ' +
+        'agent-fleet -Job job-1 -ResetPending -Profile work, or if that refuses for a reason other than an open window, delete "C:\i\profiles\work\state\job-job-1.pending.json"; ' +
         'delete "C:\i\profiles\gone\state\job-job-1.pending.json".'
     if ($deferredMessage -cne $expectedDeferred) { throw "The deferred update message is wrong: $deferredMessage" }
     # A state folder that cannot be listed stops the check with a message that names it, because a marker in it can be live.
@@ -1619,6 +1630,36 @@ public static class FleetTestWindows {
     } finally {
         & icacls.exe $deniedState /remove:d $deniedSid | Out-Null
     }
+    # When the attributes of a state or profiles folder cannot be read either, Test-Path cannot tell it from a missing
+    # folder, so only an error of the listing itself names the folder. The message holds the error without the wrapper of
+    # PowerShell. A file in place of the folder is skipped, as a missing folder is.
+    foreach ($hidden in @(
+        @{ Root = 'update-hidden-state'; Parent = 'profiles\locked'; Folder = 'profiles\locked\state'; Prefix = 'Fleet cannot read the launch state in {0}, so it cannot tell whether a launch is still running: ' },
+        @{ Root = 'update-hidden-profiles'; Parent = ''; Folder = 'profiles'; Prefix = 'Fleet cannot read the profiles folder {0}, so it cannot tell whether a launch is still running there: ' })) {
+        $hiddenRoot = Join-Path $tmpRoot $hidden.Root
+        $hiddenParent = if ($hidden.Parent) { Join-Path $hiddenRoot $hidden.Parent } else { $hiddenRoot }
+        $hiddenFolder = Join-Path $hiddenRoot $hidden.Folder
+        [void][IO.Directory]::CreateDirectory($hiddenFolder)
+        try {
+            & icacls.exe $hiddenFolder /deny "${deniedSid}:(RA)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls could not deny the attributes of $hiddenFolder." }
+            & icacls.exe $hiddenParent /deny "${deniedSid}:(RD)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls could not deny the listing of $hiddenParent." }
+            $deniedMessage = ''
+            try { [void](Get-FleetLivePendingLaunch $hiddenRoot) } catch { $deniedMessage = $_.Exception.Message }
+            if (-not $deniedMessage.StartsWith(($hidden.Prefix -f $hiddenFolder), [StringComparison]::Ordinal) -or $deniedMessage.Contains('Exception calling')) {
+                throw "A folder whose attributes cannot be read did not stop the check with its name: '$deniedMessage'"
+            }
+        } finally {
+            & icacls.exe $hiddenParent /remove:d $deniedSid | Out-Null
+            & icacls.exe $hiddenFolder /remove:d $deniedSid | Out-Null
+        }
+    }
+    $fileRoot = Join-Path $tmpRoot 'update-file-folders'
+    [void][IO.Directory]::CreateDirectory($fileRoot)
+    [IO.File]::WriteAllText((Join-Path $fileRoot 'state'), 'x')
+    [IO.File]::WriteAllText((Join-Path $fileRoot 'profiles'), 'x')
+    if (@(Get-FleetLivePendingLaunch $fileRoot).Count -ne 0) { throw 'A file named state or profiles held back the update.' }
     $deniedProfiles = Join-Path $tmpRoot 'update-denied-profiles\profiles'
     [void][IO.Directory]::CreateDirectory($deniedProfiles)
     & icacls.exe $deniedProfiles /deny "${deniedSid}:(RD)" | Out-Null
